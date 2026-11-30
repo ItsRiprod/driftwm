@@ -1082,29 +1082,11 @@ fn probe_gfx(node: DrmNode, drm_fd: &DrmDeviceFd) -> Option<DeviceGfx> {
         .dmabuf_render_formats()
         .iter()
         .copied()
-        .filter(|f| {
-            // Intel CCS modifiers increase display link bandwidth, which can
-            // prevent high-res/high-refresh modes from working (e.g. ultrawides
-            // that need DSC). Filter them out — the GPU falls back to
-            // uncompressed framebuffers with no visual difference.
-            let is_ccs = matches!(
-                f.modifier,
-                Modifier::I915_y_tiled_ccs
-                    | Modifier::I915_y_tiled_gen12_rc_ccs
-                    | Modifier::I915_y_tiled_gen12_mc_ccs
-                    // Yf_TILED_CCS
-                    | Modifier::Unrecognized(0x100000000000005)
-                    // Y_TILED_GEN12_RC_CCS_CC
-                    | Modifier::Unrecognized(0x100000000000008)
-                    // 4_TILED_DG2_RC_CCS
-                    | Modifier::Unrecognized(0x10000000000000a)
-                    // 4_TILED_DG2_MC_CCS
-                    | Modifier::Unrecognized(0x10000000000000b)
-                    // 4_TILED_DG2_RC_CCS_CC
-                    | Modifier::Unrecognized(0x10000000000000c)
-            );
-            !is_ccs
-        })
+        // Intel CCS modifiers increase display link bandwidth, which can
+        // prevent high-res/high-refresh modes from working (e.g. ultrawides
+        // that need DSC). Filter them out — the GPU falls back to
+        // uncompressed framebuffers with no visual difference.
+        .filter(|f| !is_intel_ccs(f.modifier))
         .collect();
     // Ask EGL/Mesa for the actual rendering device — on split-DRM
     // systems the KMS node we opened has no render node, but Mesa
@@ -1134,6 +1116,15 @@ fn probe_gfx(node: DrmNode, drm_fd: &DrmDeviceFd) -> Option<DeviceGfx> {
         render_node,
         render_formats,
     })
+}
+
+/// Every `I915_FORMAT_MOD_*_CCS*` modifier in the kernel's `drm_fourcc.h`, up to
+/// the Xe2 ones (`4_TILED_LNL_CCS`, `4_TILED_BMG_CCS`). Code 9 is plain
+/// `4_TILED`, which stays.
+fn is_intel_ccs(modifier: Modifier) -> bool {
+    const VENDOR_INTEL: u64 = 0x01;
+    let raw = u64::from(modifier);
+    raw >> 56 == VENDOR_INTEL && matches!(raw & 0x00ff_ffff_ffff_ffff, 4..=8 | 10..=17)
 }
 
 /// Register an already-probed GBM device's render node with the GPU manager
@@ -2694,6 +2685,21 @@ fn convert_subpixel(sp: connector::SubPixel) -> Subpixel {
 mod tests {
     use super::*;
     use std::num::NonZeroU32;
+
+    #[test]
+    fn every_intel_ccs_modifier_is_filtered_and_the_uncompressed_ones_are_kept() {
+        let intel = |code: u64| Modifier::from((0x01 << 56) | code);
+        for code in [4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17] {
+            assert!(is_intel_ccs(intel(code)), "I915 modifier {code}");
+        }
+        for code in [1, 2, 3, 9] {
+            assert!(!is_intel_ccs(intel(code)), "I915 modifier {code}");
+        }
+        assert!(!is_intel_ccs(Modifier::Linear));
+        assert!(!is_intel_ccs(Modifier::Invalid));
+        // AMD_FMT_MOD with the same low bits as an Intel CCS code.
+        assert!(!is_intel_ccs(Modifier::from((0x02 << 56) | 17)));
+    }
 
     #[test]
     fn only_einval_is_einval() {
