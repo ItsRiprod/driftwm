@@ -174,6 +174,16 @@ struct SurfaceData {
     /// Per-surface dmabuf feedback sent to clients shown on this output.
     /// `None` if building it failed — clients fall back to the default global.
     dmabuf_feedback: Option<SurfaceDmabufFeedback>,
+    first_frame: FirstFrame,
+}
+
+/// How far this surface's first frame got, so the log shows once per output
+/// whether it was queued and whether the kernel flipped to it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FirstFrame {
+    Pending,
+    Queued,
+    Flipped,
 }
 
 /// Per-surface dmabuf feedback. `render` steers clients toward the primary
@@ -1041,6 +1051,14 @@ fn open_drm(session: &mut LibSeatSession, path: &Path) -> Option<OpenedGpu> {
         }
     };
 
+    let driver = {
+        use smithay::reexports::drm::Device as _;
+        drm.get_driver()
+            .map(|d| d.name().to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "unknown".to_owned())
+    };
+    tracing::info!("Opened {} as {node} (driver {driver})", path.display());
+
     Some(OpenedGpu {
         node,
         drm,
@@ -1100,16 +1118,21 @@ fn probe_gfx(node: DrmNode, drm_fd: &DrmDeviceFd) -> Option<DeviceGfx> {
             return None;
         }
     };
-    let render_formats: Vec<Format> = egl_context
-        .dmabuf_render_formats()
+    let egl_render_formats = egl_context.dmabuf_render_formats();
+    // Intel CCS modifiers increase display link bandwidth, which can
+    // prevent high-res/high-refresh modes from working (e.g. ultrawides
+    // that need DSC). Filter them out — the GPU falls back to
+    // uncompressed framebuffers with no visual difference.
+    let render_formats: Vec<Format> = egl_render_formats
         .iter()
         .copied()
-        // Intel CCS modifiers increase display link bandwidth, which can
-        // prevent high-res/high-refresh modes from working (e.g. ultrawides
-        // that need DSC). Filter them out — the GPU falls back to
-        // uncompressed framebuffers with no visual difference.
         .filter(|f| !is_intel_ccs(f.modifier))
         .collect();
+    tracing::info!(
+        "{node}: {} render formats, {} left after dropping Intel CCS modifiers",
+        egl_render_formats.iter().count(),
+        render_formats.len(),
+    );
     // Ask EGL/Mesa for the actual rendering device — on split-DRM
     // systems the KMS node we opened has no render node, but Mesa
     // routes rendering through the right GPU under the hood. We need
@@ -1194,7 +1217,7 @@ fn attach_gpu(data: &mut DriftWm, gpu: OpenedGpu) {
         gfx,
     } = gpu;
 
-    log_drm_connectors(&drm);
+    log_drm_connectors(node, &drm);
 
     let device = UdevDevice(Rc::new(RefCell::new(DeviceData {
         kms_node: node,
@@ -1229,6 +1252,13 @@ fn attach_gpu(data: &mut DriftWm, gpu: OpenedGpu) {
                             Ok(None) => {}
                             Err(e) => tracing::warn!("frame_submitted error: {e:?}"),
                         }
+                        if surface.first_frame == FirstFrame::Queued {
+                            surface.first_frame = FirstFrame::Flipped;
+                            tracing::info!(
+                                "Output {}: first page flip done",
+                                surface.output.name()
+                            );
+                        }
                         data.frames_pending.remove(&key);
                         // The VBlank event itself is the proof the frame flipped —
                         // `frame_submitted` returning `Ok(None)` is a real flip that
@@ -1248,7 +1278,7 @@ fn attach_gpu(data: &mut DriftWm, gpu: OpenedGpu) {
                         }
                     }
                     DrmEvent::Error(err) => {
-                        tracing::error!("DRM error: {err}");
+                        tracing::error!("{kms_node}: DRM error: {err}");
                     }
                 }
             });
@@ -1295,7 +1325,7 @@ fn scan_device_connectors(data: &mut DriftWm, device: &UdevDevice) {
                         continue;
                     }
                     tracing::info!(
-                        "Connector connected: {}-{} (CRTC {:?})",
+                        "{kms_node}: connector connected: {}-{} (CRTC {:?})",
                         connector.interface().as_str(),
                         connector.interface_id(),
                         crtc,
@@ -1342,8 +1372,6 @@ fn scan_device_connectors(data: &mut DriftWm, device: &UdevDevice) {
                         render_formats,
                     }) = gfx.as_ref()
                     else {
-                        tracing::warn!("{kms_node}: graphics init failed for this connector");
-                        retry = true;
                         continue;
                     };
                     let render_node = *render_node;
@@ -1371,6 +1399,11 @@ fn scan_device_connectors(data: &mut DriftWm, device: &UdevDevice) {
                         render_frame(data, surface, (kms_node, crtc), render_node);
                         *scan_retries = 0;
                     } else {
+                        tracing::warn!(
+                            "{kms_node}: no output created for {}-{}, rescanning shortly",
+                            connector.interface().as_str(),
+                            connector.interface_id(),
+                        );
                         retry = true;
                     }
                 }
@@ -1379,7 +1412,7 @@ fn scan_device_connectors(data: &mut DriftWm, device: &UdevDevice) {
                     crtc: None,
                 } => {
                     tracing::warn!(
-                        "Connector {}-{} has no available CRTC",
+                        "{kms_node}: connector {}-{} has no available CRTC",
                         connector.interface().as_str(),
                         connector.interface_id()
                     );
@@ -1387,7 +1420,7 @@ fn scan_device_connectors(data: &mut DriftWm, device: &UdevDevice) {
                 DrmScanEvent::Disconnected {
                     crtc: Some(crtc), ..
                 } => {
-                    tracing::info!("Hotplug: CRTC {crtc:?} disconnected");
+                    tracing::info!("{kms_node}: CRTC {crtc:?} disconnected");
                     if let Some(surface) = surfaces.remove(&crtc) {
                         // "Last output" spans all devices: another GPU's
                         // monitor keeps the canvas alive.
@@ -1439,6 +1472,11 @@ fn scan_device_connectors(data: &mut DriftWm, device: &UdevDevice) {
         // The scanner already recorded a failed connector as connected and
         // would never report it again (e.g. a dGPU still waking from runtime
         // suspend): forget its state and rescan shortly, a few times.
+        if retry && *scan_retries >= 5 {
+            tracing::warn!(
+                "{kms_node}: giving up on its pending connectors until the next hotplug"
+            );
+        }
         if retry && *scan_retries < 5 {
             *scan_retries += 1;
             *drm_scanner = DrmScanner::new();
@@ -1470,9 +1508,11 @@ fn scan_device_connectors(data: &mut DriftWm, device: &UdevDevice) {
 /// A whole GPU appeared at runtime (eGPU dock, driver rebind): open it and
 /// light up its outputs (graphics init happens on the first connected output).
 fn gpu_added(data: &mut DriftWm, path: &Path) {
-    if !matches!(data.backend, Some(Backend::Udev(_)))
-        || data.config.backend.gpus == GpuScope::RenderOnly
-    {
+    if !matches!(data.backend, Some(Backend::Udev(_))) {
+        return;
+    }
+    if data.config.backend.gpus == GpuScope::RenderOnly {
+        tracing::info!("gpus = \"render\": leaving {} unopened", path.display());
         return;
     }
     let Some(session) = data.session.as_mut() else {
@@ -1578,14 +1618,15 @@ fn gpu_removed(data: &mut DriftWm, node: DrmNode) {
     );
 }
 
-/// Log all connectors and their states for the selected GPU.
-fn log_drm_connectors(drm: &DrmDevice) {
+/// Log all connectors of one GPU and their states.
+fn log_drm_connectors(node: DrmNode, drm: &DrmDevice) {
     use smithay::reexports::drm::control::Device as ControlDevice;
     let Ok(res) = ControlDevice::resource_handles(drm) else {
+        tracing::warn!("{node}: cannot read DRM resources");
         return;
     };
     tracing::info!(
-        "DRM resources: {} connectors, {} CRTCs, {} encoders",
+        "{node}: DRM resources: {} connectors, {} CRTCs, {} encoders",
         res.connectors().len(),
         res.crtcs().len(),
         res.encoders().len(),
@@ -1593,7 +1634,7 @@ fn log_drm_connectors(drm: &DrmDevice) {
     for &handle in res.connectors() {
         if let Ok(info) = ControlDevice::get_connector(drm, handle, true) {
             tracing::info!(
-                "  connector {}-{}: state={:?}, modes={}",
+                "{node}:   connector {}-{}: state={:?}, modes={}",
                 info.interface().as_str(),
                 info.interface_id(),
                 info.state(),
@@ -1892,24 +1933,40 @@ fn create_surface(
         );
     }
 
+    tracing::info!(
+        "Output {connector_name} on {kms_node}: scanout buffers {:?}, modifiers {:?}",
+        compositor.format(),
+        compositor.modifiers(),
+    );
+
     let mut dmabuf_feedback = None;
     if let Some(crate::backend::Backend::Udev(udev)) = state.backend.as_mut() {
         let primary_render_node = udev.primary_render_node;
-        if let Ok(renderer) = udev.gpu_manager.single_renderer(&primary_render_node) {
-            let primary_formats = renderer.dmabuf_formats();
-            drop(renderer);
-            match surface_dmabuf_feedback(
-                &compositor,
-                primary_formats,
-                primary_render_node,
-                render_node,
-                kms_node,
-            ) {
-                Ok(f) => dmabuf_feedback = Some(f),
-                Err(e) => {
-                    tracing::warn!("Failed to build dmabuf feedback for {connector_name}: {e}");
+        if render_node == primary_render_node {
+            tracing::info!("Output {connector_name}: composited and scanned out on {render_node}");
+        } else {
+            log_cross_gpu_copy(udev, &connector_name, render_node, compositor.format());
+        }
+        match udev.gpu_manager.single_renderer(&primary_render_node) {
+            Ok(renderer) => {
+                let primary_formats = renderer.dmabuf_formats();
+                drop(renderer);
+                match surface_dmabuf_feedback(
+                    &compositor,
+                    primary_formats,
+                    primary_render_node,
+                    render_node,
+                    kms_node,
+                ) {
+                    Ok(f) => dmabuf_feedback = Some(f),
+                    Err(e) => {
+                        tracing::warn!("Failed to build dmabuf feedback for {connector_name}: {e}");
+                    }
                 }
             }
+            Err(e) => tracing::warn!(
+                "No dmabuf feedback for {connector_name}, primary renderer unavailable: {e:?}"
+            ),
         }
     }
 
@@ -1924,7 +1981,51 @@ fn create_surface(
         gamma_props,
         pending_gamma_change: None,
         dmabuf_feedback,
+        first_frame: FirstFrame::Pending,
     })
+}
+
+/// Say how frames reach an output on a secondary GPU. smithay allocates the
+/// shared buffer on the render GPU with a modifier both sides accept and has
+/// the scanout GPU draw it into its own swapchain; with nothing in common it
+/// reads the frame back and uploads it instead.
+fn log_cross_gpu_copy(udev: &mut UdevRenderer, output: &str, target: DrmNode, format: Fourcc) {
+    use smithay::backend::allocator::dmabuf::Dmabuf;
+    use smithay::backend::renderer::Bind;
+
+    let primary = udev.primary_render_node;
+    let renderable = udev
+        .gpu_manager
+        .single_renderer(&primary)
+        .ok()
+        .and_then(|r| Bind::<Dmabuf>::supported_formats(&r));
+    let importable = udev
+        .gpu_manager
+        .single_renderer(&target)
+        .map(|r| r.dmabuf_formats());
+    let (Some(renderable), Ok(importable)) = (renderable, importable) else {
+        tracing::warn!(
+            "Output {output}: composited on {primary}, copied to {target}; the shared formats \
+             could not be queried"
+        );
+        return;
+    };
+    let shared: Vec<Modifier> = importable
+        .intersection(&renderable)
+        .filter(|f| f.code == format && f.modifier != Modifier::Invalid)
+        .map(|f| f.modifier)
+        .collect();
+    if shared.is_empty() {
+        tracing::warn!(
+            "Output {output}: composited on {primary}, copied to {target} through system memory \
+             ({primary} can render no {format:?} modifier that {target} imports)"
+        );
+    } else {
+        tracing::info!(
+            "Output {output}: composited on {primary}, copied to {target} as a {format:?} dmabuf \
+             with one of {shared:?}"
+        );
+    }
 }
 
 /// Tear down a `wl_output` global. Disables it now so clients see the
@@ -2100,6 +2201,7 @@ fn render_frame_inner(
         compositor,
         output,
         dmabuf_feedback,
+        first_frame,
         ..
     } = surface;
     let output = &*output;
@@ -2178,7 +2280,10 @@ fn render_frame_inner(
     let mut renderer = match renderer {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!("Failed to acquire renderer for {render_node}: {e:?}");
+            tracing::warn!(
+                "Output {}: no renderer for {render_node}, frame skipped: {e:?}",
+                output.name()
+            );
             data.backend = Some(backend);
             queue_estimated_vblank_timer(data, output, key);
             return;
@@ -2293,6 +2398,18 @@ fn render_frame_inner(
             };
             match queue_result {
                 Ok(()) => {
+                    if *first_frame == FirstFrame::Pending {
+                        *first_frame = FirstFrame::Queued;
+                        tracing::info!(
+                            "Output {}: first frame queued ({})",
+                            output.name(),
+                            if data.render.frame_is_cross_gpu {
+                                "copied from the render GPU"
+                            } else {
+                                "rendered on its own GPU"
+                            },
+                        );
+                    }
                     data.frames_pending.insert(key);
                     data.rejected_flip_retried.remove(&key);
                     if lock_frame {
@@ -2324,7 +2441,7 @@ fn render_frame_inner(
                     queue_estimated_vblank_timer(data, output, key);
                 }
                 Err(e) => {
-                    tracing::warn!("Failed to queue frame: {e:?}");
+                    tracing::warn!("Failed to queue frame on {}: {e:?}", output.name());
                     if flip_rejected(&e) {
                         // Smithay advanced its damage and buffer ages before the
                         // commit failed and nothing rewinds them, so this frame's
@@ -2345,7 +2462,7 @@ fn render_frame_inner(
             }
         }
         Err(e) => {
-            tracing::warn!("Render frame error: {e:?}");
+            tracing::warn!("Render frame error on {}: {e:?}", output.name());
             retry_dropped_lock_frame(data, output);
             queue_estimated_vblank_timer(data, output, key);
         }

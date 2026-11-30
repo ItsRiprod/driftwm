@@ -1060,7 +1060,11 @@ pub(crate) fn process_blur_requests<R: DriftRenderer>(
     if state.render.frame_is_cross_gpu {
         static CROSS_GPU_BLUR: std::sync::Once = std::sync::Once::new();
         CROSS_GPU_BLUR.call_once(|| {
-            tracing::info!("blur is unavailable on outputs driven by a secondary GPU");
+            tracing::info!(
+                "blur is not implemented for outputs on a secondary GPU; windows on {} render \
+                 without it",
+                output.name()
+            );
         });
         return;
     }
