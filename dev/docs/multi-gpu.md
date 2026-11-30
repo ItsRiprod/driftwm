@@ -112,11 +112,16 @@ consequences:
   framebuffer/mapping. Never read an `R`-bound texture back through
   `as_gles_renderer()`. The dmabuf capture path (`render_to_dmabuf`) has no
   readback and is naturally cross-GPU-safe.
-- **Blur is skipped on cross-GPU frames** (`frame_is_cross_gpu`, set per frame
-  by the udev render loop). The blur pipeline interleaves frame-renderer binds
-  with raw GLES passes on the primary context; smithay exposes no handle to
-  the target GPU's `GlesRenderer`, so there is currently no correct way to run
-  it for a secondary-GPU output. Windows on such outputs render without blur.
+- **Blur is not yet implemented on cross-GPU frames** (`frame_is_cross_gpu`,
+  set per frame by the udev render loop): a wiring gap, not a structural
+  limit (#190). The blur passes and the blurred-texture element already run on
+  the primary `GlesRenderer` and composite via `as_gles_frame()`; only the
+  blur *source* offscreen still binds through the frame renderer, which on a
+  cross-GPU frame is the target GPU. The elements it draws are typed to that
+  renderer, so moving the source render to the primary needs either a second
+  composition on a primary-only renderer or elements that are not tied to the
+  renderer's borrow. Until then `process_blur_requests` returns early and
+  windows on secondary-GPU outputs render without blur.
 
 ## Per-surface dmabuf feedback
 
@@ -147,7 +152,33 @@ To keep the copy off the hot path, `Backend::early_import` runs on every
 surface commit (`CompositorHandler::commit`) and starts the buffer import on
 the primary GPU immediately, overlapping it with the client's remaining work.
 
+## Buffers that cross the GPU boundary
+
+No buffer with a vendor modifier reaches another vendor's KMS device:
+
+- The frame copy: smithay's `MultiRenderer::render` allocates one buffer per
+  (render, target) pair on the *render* GPU, with a modifier taken from the
+  target's importable formats ∩ the render GPU's renderable formats, minus
+  `Invalid`. Modifiers carry a vendor byte, so across vendors that set is
+  `Linear` or empty. The target GPU imports that buffer as a texture and
+  draws it into its own swapchain (allocated on its own GBM device); with an
+  empty set the frame is read back and uploaded instead.
+  `log_cross_gpu_copy` logs which of the two applies per output.
+- Client buffers: `GbmFramebufferExporter` only scans out a client dmabuf that
+  was allocated on the output's own render node, and the cross-GPU scanout
+  tranche lists `Linear` only.
+- The swapchain of each device comes from `probe_gfx`'s render formats, which
+  drop every Intel CCS modifier (`is_intel_ccs`: the i915, DG2, MTL, LNL and
+  BMG ones in the kernel's `drm_fourcc.h`).
+
 ## Debugging notes
+
+- Startup logs, in order: `Opened <path> as <node> (driver …)` per GPU,
+  `Primary render GPU`, `Secondary GPU`, then per device its connectors,
+  `connector connected`, `Output <name>: mode …`, `Output <name> on <node>:
+  scanout buffers …, modifiers …`, and either `composited and scanned out on`
+  or `composited on <primary>, copied to <node> as …`. Each output then logs
+  `first frame queued` and `first page flip done` once.
 
 - driftwm's tracing goes to **stdout**; capture logs with `> log 2>&1`.
 - At output creation, an info log prints the feedback tranche sizes:
@@ -159,7 +190,7 @@ the primary GPU immediately, overlapping it with the client's remaining work.
 
 ## Lazy secondary-GPU init and per-device CRTC keys
 
-- Only the primary render GPU creates its GBM device, EGL context and GLES renderer at startup. Secondary GPUs keep just their DRM fd and connector scanner open; `init_gfx` runs when the first connector on them is connected, and the render node is removed from the `GpuManager` again once their last output disconnects. An idle NVIDIA dGPU can therefore runtime-suspend (check `/sys/bus/pci/devices/<addr>/power/runtime_status`). Hotplug detection on a runtime-suspended dGPU is driver-dependent.
+- A secondary GPU has a GBM device, EGL context and GLES renderer only while one of its connectors is connected; the render node is removed from the `GpuManager` again once its last output disconnects. At startup that bring-up is synchronous (`init_udev` step 8: nothing renders yet, and the outputs must exist before the no-display check); at runtime it runs on a probe thread and `scan_device_connectors` picks the result up from a channel. An idle NVIDIA dGPU can therefore runtime-suspend (check `/sys/bus/pci/devices/<addr>/power/runtime_status`). Hotplug detection on a runtime-suspended dGPU is driver-dependent.
 - CRTC handles are only unique per device, so per-output bookkeeping (`frames_pending`, `fence_failures`, estimated-VBlank timers, lock-frame tracking) is keyed by `CrtcKey = (DrmNode, crtc::Handle)`.
 
 ## Choosing the GPUs (`[backend] render_gpu`, `gpus`)

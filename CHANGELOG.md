@@ -6,6 +6,5 @@
 - Screencopy and image-copy-capture to shm buffers now read pixels back on the
   GPU that owns the offscreen texture, fixing captures of secondary-GPU
   outputs.
-- Blur is disabled on outputs driven by a secondary GPU: its render passes
-  cannot span two GPU contexts, so those windows render without blur instead
-  of with a broken one.
+- Blur is not yet implemented on outputs driven by a secondary GPU (#190):
+  windows there render without blur instead of with a broken one.
