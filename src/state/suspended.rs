@@ -1300,12 +1300,12 @@ impl DriftWm {
         let Some(mut backend) = self.backend.take() else {
             return;
         };
-        if let Some(pixels) = crate::render::capture_close_pixels(
-            backend.renderer(),
-            surface,
-            geometry,
-            Instant::now(),
-        ) {
+        if let Some(pixels) = backend
+            .with_renderer(|r| {
+                crate::render::capture_close_pixels(r, surface, geometry, Instant::now())
+            })
+            .flatten()
+        {
             self.close_pixels.insert(id, pixels);
         }
         self.backend = Some(backend);

@@ -649,6 +649,19 @@
                                      # gaming and streaming); screenshots are
                                      # never capped
 
+# # Multi-GPU: every frame is composited on one GPU (render_gpu); a monitor
+# # wired to another GPU shows a copy of that frame. Restart required.
+# render_gpu = "auto"                # "auto" (the boot GPU), "integrated",
+                                     # "discrete", or a node path like
+                                     # "/dev/dri/card1"; an unavailable choice
+                                     # falls back to auto
+# gpus = "all"                       # "all" drives the monitors of every GPU;
+                                     # "render" drives only the render GPU's and
+                                     # never opens the others
+# keep_secondary_gpu_awake = false   # keep a secondary GPU's renderer after its
+                                     # last monitor disconnects instead of
+                                     # letting the GPU power down
+
 [output.outline]
 # color = "#ffffff"           # outline color for other monitors' viewports
 # thickness = 1               # pixels (0 to disable)

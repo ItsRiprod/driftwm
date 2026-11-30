@@ -1215,6 +1215,26 @@ Default: `0`
 
 FPS cap for screen recording and casting (0 = none; 30 or 60 trims the cost while gaming and streaming); screenshots are never capped
 
+### `render_gpu`
+
+Default: `"auto"`
+
+Multi-GPU: every frame is composited on one GPU (render_gpu); a monitor wired to another GPU shows a copy of that frame. Restart required.
+
+"auto" (the boot GPU), "integrated", "discrete", or a node path like "/dev/dri/card1"; an unavailable choice falls back to auto
+
+### `gpus`
+
+Default: `"all"`
+
+"all" drives the monitors of every GPU; "render" drives only the render GPU's and never opens the others
+
+### `keep_secondary_gpu_awake`
+
+Default: `false`
+
+keep a secondary GPU's renderer after its last monitor disconnects instead of letting the GPU power down
+
 ## `[output.outline]`
 
 ### `color`
