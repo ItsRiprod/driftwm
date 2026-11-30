@@ -110,6 +110,14 @@ pub struct UdevRenderer {
     gfx_probe_sender: Sender<GfxProbeResult>,
 }
 
+impl UdevRenderer {
+    fn track_render_node(&mut self, render_node: DrmNode) {
+        if render_node != self.primary_render_node {
+            self.secondary_render_nodes.insert(render_node);
+        }
+    }
+}
+
 /// Result of a secondary GPU's GBM/EGL bring-up, run off the main thread so a
 /// dGPU waking from runtime suspend (power-up + possible firmware reload)
 /// never blocks rendering or input on other outputs. `None` means the probe
@@ -683,11 +691,15 @@ pub fn init_udev(
     if let Some(msg) = unmatched {
         tracing::warn!("{msg}");
     }
-    let mut primary: Option<OpenedGpu> = None;
+    let mut primary: Option<(OpenedGpu, DrmNode, Vec<Format>)> = None;
     let mut secondary: Vec<OpenedGpu> = Vec::new();
     for path in &gpu_paths {
         if primary.is_some() && render_only {
-            break;
+            tracing::info!(
+                "gpus = \"render\": leaving {} unopened, its monitors stay dark",
+                path.display()
+            );
+            continue;
         }
         let Some(mut gpu) = open_drm(&mut session, path) else {
             continue;
@@ -700,41 +712,40 @@ pub fn init_udev(
                         gpu.node,
                         gfx.render_node
                     );
+                    let (render_node, render_formats) =
+                        (gfx.render_node, gfx.render_formats.clone());
                     gpu.gfx = Some(gfx);
-                    primary = Some(gpu);
+                    primary = Some((gpu, render_node, render_formats));
                     continue;
                 }
                 None if render_only => continue,
-                None => {}
+                None => tracing::warn!(
+                    "{}: cannot render on this GPU, trying the next one as render GPU",
+                    path.display()
+                ),
             }
         }
-        tracing::info!("Secondary GPU: {}", path.display());
+        tracing::info!("Secondary GPU: {} ({})", path.display(), gpu.node);
         secondary.push(gpu);
     }
-    let Some(primary) = primary else {
+    let Some((primary, primary_render_node, primary_render_formats)) = primary else {
         return Err("No usable GPU found (are you running from a TTY?)".into());
     };
     let mut opened = vec![primary];
     opened.extend(secondary);
-    let primary_gfx = opened[0].gfx.as_ref().unwrap();
-    let primary_render_node = primary_gfx.render_node;
-    let primary_render_formats = primary_gfx.render_formats.clone();
 
     // 4. Store renderer on state + create DMA-BUF global
     let (gfx_probe_sender, gfx_probe_channel) = channel::<GfxProbeResult>();
-    data.backend = Some(Backend::Udev(Box::new(UdevRenderer {
+    let mut backend = Backend::Udev(Box::new(UdevRenderer {
         gpu_manager,
         primary_render_node,
         secondary_render_nodes: HashSet::new(),
         gfx_probes_in_flight: HashSet::new(),
         gfx_probe_sender,
-    })));
-    let formats = data
-        .backend
-        .as_mut()
-        .unwrap()
+    }));
+    let formats = backend
         .with_renderer(|r| r.dmabuf_formats())
-        .expect("primary renderer available at init");
+        .ok_or("Primary GPU renderer unavailable")?;
     data.render_device = Some(primary_render_node.dev_id());
     // Capture clients allocate buffers we render INTO, so advertise the
     // render-target set (already CCS-filtered above) — not the wider
@@ -742,7 +753,7 @@ pub fn init_udev(
     data.render_dmabuf_formats = Some(primary_render_formats.iter().copied().collect());
     let default_feedback = DmabufFeedbackBuilder::new(primary_render_node.dev_id(), formats)
         .build()
-        .expect("failed to build dmabuf feedback");
+        .map_err(|e| format!("Failed to build dmabuf feedback: {e}"))?;
     let dmabuf_global = data
         .dmabuf_state
         .create_global_with_default_feedback::<DriftWm>(&data.display_handle, &default_feedback);
@@ -750,24 +761,21 @@ pub fn init_udev(
 
     // Compile background/effect shaders on the primary renderer before any
     // frame renders (attach_gpu below queues the first frames).
-    {
-        let mut backend = data.backend.take().unwrap();
-        backend
-            .with_renderer(|r| {
-                data.render.shadow_shader = crate::render::compile_shadow_shader(r);
-                data.render.border_shader = crate::render::compile_border_shader(r);
-                data.render.corner_clip_shader = crate::render::compile_corner_clip_shader(r);
-                let (blur_down, blur_up, blur_mask) = crate::render::compile_blur_shaders(r);
-                data.render.blur_down_shader = blur_down;
-                data.render.blur_up_shader = blur_up;
-                data.render.blur_mask_shader = blur_mask;
-                // The blur's wrap mode is a property of the GL context, and this is a
-                // new one.
-                data.render.blur_wrap_mode = None;
-            })
-            .expect("primary renderer available at init");
-        data.backend = Some(backend);
-    }
+    backend
+        .with_renderer(|r| {
+            data.render.shadow_shader = crate::render::compile_shadow_shader(r);
+            data.render.border_shader = crate::render::compile_border_shader(r);
+            data.render.corner_clip_shader = crate::render::compile_corner_clip_shader(r);
+            let (blur_down, blur_up, blur_mask) = crate::render::compile_blur_shaders(r);
+            data.render.blur_down_shader = blur_down;
+            data.render.blur_up_shader = blur_up;
+            data.render.blur_mask_shader = blur_mask;
+            // The blur's wrap mode is a property of the GL context, and this is a
+            // new one.
+            data.render.blur_wrap_mode = None;
+        })
+        .ok_or("Primary GPU renderer unavailable")?;
+    data.backend = Some(backend);
 
     // 5. Set up libinput
     let libinput_session = LibinputSessionInterface::from(session.clone());
@@ -909,9 +917,7 @@ pub fn init_udev(
                     return;
                 };
                 if let Some(ready) = register_gfx(&mut udev.gpu_manager, node, probed) {
-                    if ready.render_node != udev.primary_render_node {
-                        udev.secondary_render_nodes.insert(ready.render_node);
-                    }
+                    udev.track_render_node(ready.render_node);
                     device.0.borrow_mut().gfx = Some(ready);
                 }
             }
@@ -957,7 +963,23 @@ pub fn init_udev(
 
     // 8. Attach every opened GPU: registers its VBlank source, scans its
     // connectors, creates outputs and queues their first frames.
-    for gpu in opened {
+    for mut gpu in opened {
+        // Nothing renders yet, so a secondary GPU with a monitor is brought up
+        // here rather than on the probe thread: its outputs then exist before
+        // the no-display check below and before the first client connects.
+        if gpu.gfx.is_none()
+            && has_connected_connector(&gpu.drm)
+            && let Some(Backend::Udev(udev)) = data.backend.as_mut()
+        {
+            gpu.gfx = init_gfx(&mut udev.gpu_manager, gpu.node, &gpu.drm_fd);
+            match &gpu.gfx {
+                Some(gfx) => udev.track_render_node(gfx.render_node),
+                None => tracing::warn!(
+                    "{}: graphics init failed at startup, retrying in the background",
+                    gpu.node
+                ),
+            }
+        }
         attach_gpu(data, gpu);
     }
 
@@ -1283,16 +1305,26 @@ fn scan_device_connectors(data: &mut DriftWm, device: &UdevDevice) {
                             continue;
                         };
                         if !udev.gfx_probes_in_flight.contains(&kms_node) {
-                            udev.gfx_probes_in_flight.insert(kms_node);
+                            tracing::info!("{kms_node}: bringing up graphics in the background");
                             let sender = udev.gfx_probe_sender.clone();
                             let probe_drm_fd = drm_fd.clone();
-                            std::thread::spawn(move || {
-                                let gfx = probe_gfx(kms_node, &probe_drm_fd);
-                                let _ = sender.send(GfxProbeResult {
-                                    node: kms_node,
-                                    gfx,
+                            let spawned = std::thread::Builder::new()
+                                .name("driftwm-gfx-probe".to_owned())
+                                .spawn(move || {
+                                    let gfx = probe_gfx(kms_node, &probe_drm_fd);
+                                    let _ = sender.send(GfxProbeResult {
+                                        node: kms_node,
+                                        gfx,
+                                    });
                                 });
-                            });
+                            match spawned {
+                                Ok(_) => {
+                                    udev.gfx_probes_in_flight.insert(kms_node);
+                                }
+                                Err(e) => tracing::warn!(
+                                    "{kms_node}: cannot start the graphics probe thread ({e})"
+                                ),
+                            }
                         }
                         // Bring-up (GBM/EGL, and on a dGPU waking from runtime
                         // suspend possibly a firmware reload) runs on that
@@ -1569,6 +1601,16 @@ fn log_drm_connectors(drm: &DrmDevice) {
             );
         }
     }
+}
+
+fn has_connected_connector(drm: &DrmDevice) -> bool {
+    use smithay::reexports::drm::control::Device as ControlDevice;
+    ControlDevice::resource_handles(drm).is_ok_and(|res| {
+        res.connectors().iter().any(|&handle| {
+            ControlDevice::get_connector(drm, handle, true)
+                .is_ok_and(|info| info.state() == connector::State::Connected)
+        })
+    })
 }
 
 /// Pick the mode with the highest resolution (w*h), then highest refresh.
