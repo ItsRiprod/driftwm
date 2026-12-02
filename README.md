@@ -20,6 +20,48 @@ Built on [smithay](https://github.com/Smithay/smithay). Inspired by [vxwm](https
 > [!WARNING]
 > This is experimental software, primarily built with AI.
 
+## This fork
+
+A personal fork of [driftwm](https://github.com/malbiruk/driftwm) `v0.21.1`, on the branch `riprod`. It adds:
+
+- **Multi-GPU (PRIME)**: outputs on a secondary GPU, on its own branch `multigpu` ([dev/docs/multi-gpu.md](dev/docs/multi-gpu.md)).
+- **`focus_warps_pointer`**: the pointer follows keyboard focus ([docs/config.md](docs/config.md#focus_warps_pointer)).
+- **`is_dialog`** on every window in the IPC state ([docs/ipc.md](docs/ipc.md)).
+- **driftmark**: a whiteboard on the canvas. Marks, arrows, notes and code blocks around real windows; frames that work as numbered workspaces and tile their windows; saved sessions. The compositor draws it and the `driftmark` daemon owns it ([driftmark/README.md](driftmark/README.md)).
+
+### Build the fork
+
+Install Rust 1.88 or newer and the build dependencies listed under [Build from source](#build-from-source). The session tools also need `python3`.
+
+```bash
+git clone https://github.com/ItsRiprod/driftwm.git
+cd driftwm
+cargo build --release
+```
+
+This builds `driftwm` and `driftmark` into `target/release`.
+
+### Run the fork
+
+The fork runs as its own login session, "driftwm (driftmark fork)", next to a normal driftwm install.
+
+1. Install driftwm and make its session work with your own `~/.config/driftwm/config.toml`. Either the stock package or this fork (`sudo make install`) will do; the fork session uses its systemd units and your config. The config needs a `[keybindings]` table and an `autostart` list written over several lines, starting with the line `autostart = [`.
+2. Install the build and the session entry:
+
+   ```bash
+   cd driftmark
+   dev/install
+   sed "s|@SESSION@|$PWD/dev/session|" dev/driftwm-fork.desktop | sudo install -Dm644 /dev/stdin /usr/share/wayland-sessions/driftwm-fork.desktop
+   ```
+
+3. Log out and pick "driftwm (driftmark fork)" at the login screen.
+
+At login the session starts the `driftmark` daemon and adds the keys from `driftmark/dev/bindings.toml` (whiteboard, on `mod+alt`) and `driftmark/dev/spaces.toml` (workspaces) to a copy of your config. Your own config file is not changed. A key of yours that clashes with `bindings.toml` stops the session from starting, so check before you log out: `dev/session-config > /dev/null` prints nothing when the config merges cleanly and names the clashing keys otherwise.
+
+After `git pull`, run `cargo build --release` and `dev/install` again, then log out and in.
+
+The whiteboard menu (`mod+alt+space`) needs the `rofi-driftmark` script, which is not in this repository. Everything else works from the keys and the `driftmark` command.
+
 ## Features
 
 ### Pan & zoom
