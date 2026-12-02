@@ -1,5 +1,6 @@
 #[macro_use]
 mod render_elements_macro;
+mod annotations;
 mod background;
 mod blur;
 mod bridge;
@@ -753,6 +754,8 @@ where
         state.dnd_icon = None;
     }
 
+    annotations::prepare(state, renderer.as_gles_renderer());
+
     if state.session_lock.renders_lock_frame() {
         // No blur draws in a lock frame, and the eviction sweep that frees it
         // sits past this return — so a lock would otherwise hold every blurred
@@ -911,6 +914,25 @@ where
                         }
                     })
                 });
+                let content = element_id
+                    .and_then(|id| state.annotation_window(id.0))
+                    .map(|(_, content, _)| content);
+                if let (Some(id), Some(content)) = (element_id, content) {
+                    annotations::push_attached(
+                        &mut zoomed_normal,
+                        &mut state.annotations,
+                        renderer,
+                        id.0,
+                        &annotations::Placement {
+                            origin: Point::from((content.x - camera.x, content.y - camera.y)),
+                            zoom,
+                            animation,
+                        },
+                        &name,
+                        scale,
+                        state.decoration_scale,
+                    );
+                }
                 let focused = state.gated_suspended_focus() == Some(s.id);
                 let launching = state.is_suspended_launching(s.id);
                 let border_shader = state.render.border_shader.clone();
@@ -1259,6 +1281,22 @@ where
         } else {
             &mut zoomed_normal
         };
+        if let Some(id) = element_id {
+            annotations::push_attached(
+                target,
+                &mut state.annotations,
+                renderer,
+                id.0,
+                &annotations::Placement {
+                    origin: render_loc + geom_loc.to_f64(),
+                    zoom,
+                    animation: window_animation,
+                },
+                &name,
+                scale,
+                state.decoration_scale,
+            );
+        }
         let elem_start = target.len();
         let mut shadow_count = 0usize;
 
@@ -1823,10 +1861,22 @@ where
     // Prefix offsets locate each group in all_elements for blur insertion. The
     // closing bucket sits between pinned and normal, so `normal_prefix` counts
     // it and the normal windows' blur indices stay correct.
+    let (annotations_above, annotations_below) = if output_fullscreen {
+        (Vec::new(), Vec::new())
+    } else {
+        let mut layer = |layer| {
+            annotations::layer_elements(state, renderer, output, layer, camera, zoom, scale)
+        };
+        (
+            layer(driftmark_core::model::Layer::Above),
+            layer(driftmark_core::model::Layer::Below),
+        )
+    };
     let overlay_prefix = cursor_elements.len();
     let top_prefix = overlay_prefix + overlay_elements.len();
     let pinned_prefix = top_prefix + top_elements.len();
-    let normal_prefix = pinned_prefix + zoomed_pinned.len() + zoomed_closing.len();
+    let normal_prefix =
+        pinned_prefix + zoomed_pinned.len() + zoomed_closing.len() + annotations_above.len();
     let widget_prefix = normal_prefix + zoomed_normal.len() + canvas_layer_elements.len();
 
     // Layer surfaces first (front-to-back), then windows.
@@ -1841,9 +1891,11 @@ where
             + top_elements.len()
             + zoomed_pinned.len()
             + zoomed_closing.len()
+            + annotations_above.len()
             + zoomed_normal.len()
             + canvas_layer_elements.len()
             + zoomed_widgets.len()
+            + annotations_below.len()
             + bottom_elements.len()
             + outline_elements.len()
             + bg_elements.len()
@@ -1861,9 +1913,11 @@ where
     all_elements.extend(top_elements);
     all_elements.extend(zoomed_pinned);
     all_elements.extend(zoomed_closing);
+    all_elements.extend(annotations_above);
     all_elements.extend(zoomed_normal);
     all_elements.extend(canvas_layer_elements);
     all_elements.extend(zoomed_widgets);
+    all_elements.extend(annotations_below);
     all_elements.extend(bottom_elements);
     all_elements.extend(outline_elements);
     all_elements.extend(bg_elements);

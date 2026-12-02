@@ -131,6 +131,11 @@ impl DriftWm {
                     return FilterResult::Intercept(None);
                 }
 
+                if state.annotation_key(modifiers, sym, keycode_u32) {
+                    state.suppressed_keys.insert(keycode_u32);
+                    return FilterResult::Intercept(None);
+                }
+
                 // pass_keys: forward compositor keybindings to the focused window.
                 // PassKeys::All  — forward everything (game-friendly).
                 // PassKeys::Only — forward only the listed combos; rest stay active.

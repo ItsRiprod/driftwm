@@ -622,6 +622,9 @@ fn print_response(response: Response) {
         Response::Camera { x, y } => println!("{x} {y}"),
         Response::Zoom(zoom) => println!("{zoom}"),
         Response::Layout(layout) => println!("{layout}"),
+        Response::Annotations(response) => {
+            println!("{}", serde_json::to_string(&response).unwrap_or_default())
+        }
         Response::Cursor { x, y, output } => println!("{x} {y} {output}"),
         Response::Focused(Some(w)) => {
             println!("#{} {}", w.id, w.app_id.as_deref().unwrap_or("(no app_id)"))

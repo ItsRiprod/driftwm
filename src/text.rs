@@ -99,6 +99,10 @@ fn with_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> Option<R> {
 /// finishes, and on systems with no fonts installed (hermetic build sandboxes);
 /// shaping in that state panics ("no default font found") deep inside
 /// cosmic-text, so the public functions below short-circuit instead.
+pub fn with_text_engine<R>(f: impl FnOnce(&mut FontSystem, &mut SwashCache) -> R) -> Option<R> {
+    with_font_system(|fs| SWASH_CACHE.with_borrow_mut(|cache| f(fs, cache)))
+}
+
 fn fonts_available() -> bool {
     with_font_system(|fs| fs.db().faces().next().is_some()).unwrap_or(false)
 }

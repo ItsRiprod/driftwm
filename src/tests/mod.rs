@@ -19,6 +19,7 @@ mod input_backend;
 mod real;
 mod server;
 
+mod annotations;
 mod auto_navigate_click;
 mod auto_placement;
 mod blur_pixels;

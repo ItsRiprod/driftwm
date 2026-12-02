@@ -221,6 +221,9 @@ impl DriftWm {
         if self.space.outputs().next().is_none() {
             return;
         }
+        if self.annotation_button(button, button_state, Event::time_msec(&event)) {
+            return;
+        }
         // A scene change and this press can share one dispatch — a bar unmaps,
         // the finger lands — and the routing below reads `pointer_over_layer`
         // and focus, which are only as fresh as the last pull.

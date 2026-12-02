@@ -1,3 +1,4 @@
+mod annotations;
 mod backend;
 mod decorations;
 mod grabs;

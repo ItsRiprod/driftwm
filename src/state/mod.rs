@@ -56,7 +56,7 @@ pub use persistence::{read_all_per_output_state, remove_state_file};
 pub use render_cache::{BorderCacheEntry, RenderCache, ShadowCacheEntry};
 pub(crate) use resize::{owes_a_configured_size, resize_constraints};
 pub(crate) use session_store::{
-    CAMERA_LIMIT, POSITION_LIMIT, valid_canvas_point, within_window_range,
+    CAMERA_LIMIT, POSITION_LIMIT, valid_canvas_point, valid_entry_geometry, within_window_range,
 };
 pub use session_store::{CameraSeed, SessionStore};
 pub use stage_window::{StageWindow, SuspendedId, SuspendedWindow};
@@ -724,6 +724,7 @@ pub struct DriftWm {
     /// (downscaling stays crisp; only upscaling blurs).
     pub decoration_scale: i32,
     pub render: RenderCache,
+    pub annotations: crate::annotations::Annotations,
     /// Per-window open/close/move/resize/fullscreen animation bookkeeping,
     /// keyed by stable `ElementId`. Render-only; the stage stays authoritative.
     pub(crate) window_animations: window_animation::WindowAnimations,

@@ -1,0 +1,606 @@
+pub mod editing;
+pub mod editor;
+pub mod highlight;
+pub mod input;
+pub mod ipc;
+pub mod standins;
+pub mod text;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::os::fd::RawFd;
+use std::os::unix::net::UnixStream;
+use std::time::Instant;
+
+use driftmark_core::edit::{self, Handle};
+use driftmark_core::model::{
+    Anchor, Id, Item, Layer, MAX_ITEMS, Point, Rect, Shape, bounds_of, validate_items,
+};
+use driftmark_core::outline::{Path, distance_to_path};
+use driftmark_core::protocol::{Pick, Resolved, WindowRef};
+use driftmark_core::route::{self, End, Obstacle, Plan, Routed, Target};
+use smithay::backend::renderer::gles::GlesPixelProgram;
+use smithay::backend::renderer::gles::element::PixelShaderElement;
+use smithay::utils::{Logical, Point as SmithayPoint};
+use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
+
+use crate::decorations::DecorationHit;
+use crate::input::{HitKind, PinnedChrome};
+use crate::state::{DriftWm, StageWindow};
+use driftwm::stage::ElementId;
+use driftwm::window_ext::WindowExt;
+
+pub const RESERVED_IDS: u64 = u64::MAX - 16;
+pub const SELECTION_ID: u64 = u64::MAX;
+pub const PICK_ID: u64 = u64::MAX - 1;
+pub const LASER_ID: u64 = u64::MAX - 2;
+pub const ACCENT: [u8; 4] = [10, 132, 255, 255];
+const HIT_REACH: f64 = 4.0;
+const HANDLE_REACH: f64 = 9.0;
+
+pub type ElementKey = (String, u64, u8, u32);
+
+pub fn placed(size: [f64; 2], at: Point) -> Rect {
+    Rect::new(
+        at[0] - size[0] / 2.0,
+        at[1] - size[1] / 2.0,
+        size[0],
+        size[1],
+    )
+}
+
+pub(crate) fn shows_at(_: &StageWindow, hit: HitKind) -> bool {
+    !matches!(hit, HitKind::Decoration(DecorationHit::ResizeBorder(_)))
+}
+
+pub struct Shaders {
+    pub stroke: GlesPixelProgram,
+    pub fill: GlesPixelProgram,
+    pub head: GlesPixelProgram,
+}
+
+#[derive(Default)]
+pub struct RenderCache {
+    pub shaders: Option<Option<Shaders>>,
+    pub elements: HashMap<ElementKey, (PixelShaderElement, Vec<u32>)>,
+    pub counts: HashMap<(String, u64, u8), u32>,
+    pub labels: text::Labels,
+}
+
+pub struct Drag {
+    pub id: Id,
+    pub shape: Shape,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Candidate {
+    Item(Id),
+    Window(WindowRef),
+}
+
+pub struct PickState {
+    pub pick: Pick,
+    pub cursor: Point,
+    pub press: Option<Point>,
+    pub press_window: Option<WindowRef>,
+    pub stroke: Vec<Point>,
+    pub from: Option<Anchor>,
+    pub candidate: Option<Candidate>,
+    pub chosen: Vec<WindowRef>,
+}
+
+pub struct Editing {
+    pub id: Id,
+    pub repeat: Option<smithay::reexports::calloop::RegistrationToken>,
+}
+
+pub struct Laser {
+    pub trail: VecDeque<(Point, Instant)>,
+    pub timer: smithay::reexports::calloop::RegistrationToken,
+}
+
+pub struct Annotations {
+    pub items: Vec<Item>,
+    pub selected: Vec<Id>,
+    pub ui_scale: f64,
+    pub locked: bool,
+    pub drag: Vec<Drag>,
+    pub marquee: Option<Rect>,
+    pub pick: Option<PickState>,
+    pub editing: Option<Editing>,
+    pub laser: Option<Laser>,
+    pub grab_active: bool,
+    pub last_click: Option<(Id, Instant)>,
+    pub clipboard: String,
+    pub label_rects: HashMap<Id, Rect>,
+    pub texts: RefCell<editor::Texts>,
+    pub render: RenderCache,
+    subscribers: Vec<(RawFd, UnixStream)>,
+}
+
+impl Default for Annotations {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            selected: Vec::new(),
+            ui_scale: 1.0,
+            locked: false,
+            drag: Vec::new(),
+            marquee: None,
+            pick: None,
+            editing: None,
+            laser: None,
+            grab_active: false,
+            last_click: None,
+            clipboard: String::new(),
+            label_rects: HashMap::new(),
+            texts: RefCell::new(editor::Texts::default()),
+            render: RenderCache::default(),
+            subscribers: Vec::new(),
+        }
+    }
+}
+
+impl Annotations {
+    pub fn set(&mut self, items: Vec<Item>) -> Result<(), String> {
+        validate_items(&items)?;
+        if items.iter().any(|item| item.id >= RESERVED_IDS) {
+            return Err(format!("item ids must be below {RESERVED_IDS}"));
+        }
+        let previous = std::mem::take(&mut self.items);
+        let unchanged = |id: Id| {
+            let new = items.iter().find(|item| item.id == id);
+            new.is_some() && new == previous.iter().find(|item| item.id == id)
+        };
+        self.render
+            .elements
+            .retain(|(_, id, _, _), _| *id >= RESERVED_IDS || unchanged(*id));
+        self.render
+            .counts
+            .retain(|(_, id, _), _| *id >= RESERVED_IDS || unchanged(*id));
+        self.label_rects.retain(|id, _| unchanged(*id));
+        let exists = |id: &Id| items.iter().any(|item| item.id == *id);
+        self.selected.retain(exists);
+        self.drag.retain(|drag| exists(&drag.id));
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|editing| !exists(&editing.id))
+        {
+            self.editing = None;
+        }
+        self.texts.borrow_mut().retain(|id| exists(&id));
+        self.items = items;
+        self.drop_chrome();
+        Ok(())
+    }
+
+    pub fn select(&mut self, ids: Vec<Id>) -> Result<(), String> {
+        if ids.len() > MAX_ITEMS {
+            return Err(format!("at most {MAX_ITEMS} items can be selected"));
+        }
+        if let Some(missing) = ids.iter().find(|id| self.item(**id).is_none()) {
+            return Err(format!("there is no item {missing}"));
+        }
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err("an item is selected twice".into());
+        }
+        self.selected = ids;
+        self.drop_chrome();
+        Ok(())
+    }
+
+    pub fn chrome(&self) -> &[Id] {
+        if self.locked { &[] } else { &self.selected }
+    }
+
+    pub fn drop_chrome(&mut self) {
+        self.render
+            .elements
+            .retain(|(_, id, _, _), _| *id < RESERVED_IDS);
+        self.render
+            .counts
+            .retain(|(_, id, _), _| *id < RESERVED_IDS);
+    }
+
+    pub fn item(&self, id: Id) -> Option<&Item> {
+        self.items.iter().find(|item| item.id == id)
+    }
+
+    pub fn is_editing(&self, id: Id) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|editing| editing.id == id)
+    }
+
+    pub fn local_shape<'a>(&'a self, item: &'a Item) -> &'a Shape {
+        self.drag
+            .iter()
+            .find(|drag| drag.id == item.id)
+            .map_or(&item.shape, |drag| &drag.shape)
+    }
+}
+
+impl DriftWm {
+    pub(crate) fn annotation_window(&self, id: u64) -> Option<(&StageWindow, Rect, f64)> {
+        let element = self.stage.window_by_id(ElementId(id))?;
+        let position = self.stage.position_of(element)?;
+        let (x, y) = (f64::from(position.x), f64::from(position.y));
+        match element {
+            StageWindow::Client(window) => {
+                if self.is_pinned(window) {
+                    return None;
+                }
+                let size = window.geometry().size;
+                let rect = Rect::new(x, y, f64::from(size.w), f64::from(size.h));
+                Some((element, rect, f64::from(self.window_ssd_bar(element))))
+            }
+            StageWindow::Suspended(standin) => {
+                let size = standin.size.get();
+                let bar = f64::from(self.window_ssd_bar(element));
+                let body = Rect::new(x, y, f64::from(size.w), f64::from(size.h));
+                Some(if standin.csd {
+                    (element, Rect::new(x, y - bar, body.w, body.h + bar), 0.0)
+                } else {
+                    (element, body, bar)
+                })
+            }
+        }
+    }
+
+    pub(crate) fn annotation_window_ref(&self, id: u64) -> Option<WindowRef> {
+        let (element, rect, _) = self.annotation_window(id)?;
+        let csd = match element {
+            StageWindow::Client(window) => window
+                .wl_surface()
+                .is_some_and(|surface| self.surface_is_csd(&surface)),
+            StageWindow::Suspended(standin) => standin.csd,
+        };
+        Some(WindowRef {
+            id,
+            app_id: element.app_id_or_class().unwrap_or_default(),
+            title: element.window_title().unwrap_or_default(),
+            rect,
+            csd,
+        })
+    }
+
+    fn annotation_window_frame(&self, id: u64) -> Option<Rect> {
+        let (_, rect, bar) = self.annotation_window(id)?;
+        let visual = self.animated_visual(
+            ElementId(id),
+            SmithayPoint::<f64, Logical>::from((rect.x, rect.y)),
+            (rect.w, rect.h).into(),
+        );
+        Some(Rect::new(
+            visual.loc.x,
+            visual.loc.y - bar,
+            visual.size.w,
+            visual.size.h + bar,
+        ))
+    }
+
+    pub(crate) fn annotation_origin(&self, item: &Item) -> Option<Point> {
+        match item.layer {
+            Layer::Below | Layer::Above => Some([0.0, 0.0]),
+            Layer::Attached(window) => self
+                .annotation_window(window)
+                .map(|(_, rect, _)| [rect.x, rect.y]),
+        }
+    }
+
+    pub(crate) fn annotation_shape(&self, item: &Item) -> Option<Shape> {
+        let mut shape = self.annotations.local_shape(item).clone();
+        if let Shape::Frame {
+            rect, around, pad, ..
+        } = &mut shape
+            && !around.is_empty()
+        {
+            *rect = around
+                .iter()
+                .filter_map(|id| self.annotation_window_frame(*id))
+                .reduce(|a, b| a.union(&b))?
+                .inflate(*pad, *pad);
+        }
+        Some(shape)
+    }
+
+    pub(crate) fn annotation_canvas_shape(&self, item: &Item) -> Option<Shape> {
+        let origin = self.annotation_origin(item)?;
+        let mut shape = self.annotation_shape(item)?;
+        shape.translate(origin[0], origin[1]);
+        Some(shape)
+    }
+
+    pub(crate) fn annotation_rect(&self, item: &Item) -> Option<Rect> {
+        let shape = self.annotation_canvas_shape(item)?;
+        match &shape {
+            Shape::Connector { .. } => None,
+            Shape::Note { at, text, .. } => {
+                let (width, height) = self
+                    .annotations
+                    .texts
+                    .borrow_mut()
+                    .view(
+                        item.id,
+                        text,
+                        &editor::TextKind::of(&shape),
+                        item.style.font_size,
+                        self.decoration_scale,
+                        self.annotations.is_editing(item.id),
+                    )?
+                    .extent()?;
+                Some(Rect::new(at[0], at[1], width, height))
+            }
+            _ => {
+                let half = item.style.width / 2.0;
+                Some(shape.bounds().inflate(half, half))
+            }
+        }
+    }
+
+    fn annotation_end(&self, anchor: &Anchor) -> Option<End> {
+        match anchor {
+            Anchor::Point(p) => Some(End::Point(*p)),
+            Anchor::Window(id) => Some(End::Rect {
+                rect: self.annotation_window_frame(*id)?,
+                target: Target::Window(*id),
+            }),
+            Anchor::Item(id) => Some(End::Rect {
+                rect: self.annotation_rect(self.annotations.item(*id)?)?,
+                target: Target::Item(*id),
+            }),
+        }
+    }
+
+    pub(crate) fn annotation_obstacles(&self) -> Vec<Obstacle> {
+        self.stage
+            .entries()
+            .filter(|entry| !entry.pinned)
+            .filter_map(|entry| {
+                let id = self.stage.id_of(entry.window)?.0;
+                Some(Obstacle {
+                    rect: self.annotation_window_frame(id)?,
+                    target: Target::Window(id),
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn annotation_plan(&self, shape: &Shape, layer: Layer) -> Option<Plan> {
+        let Shape::Connector {
+            from, to, route, ..
+        } = shape
+        else {
+            return None;
+        };
+        Some(Plan {
+            from: self.annotation_end(from)?,
+            to: self.annotation_end(to)?,
+            route: *route,
+            avoid: layer == Layer::Below,
+        })
+    }
+
+    pub(crate) fn annotation_wires(&self) -> HashMap<Id, Routed> {
+        let planned: Vec<(Id, Plan)> = self
+            .annotations
+            .items
+            .iter()
+            .filter_map(|item| {
+                let shape = self.annotations.local_shape(item);
+                Some((item.id, self.annotation_plan(shape, item.layer)?))
+            })
+            .collect();
+        if planned.is_empty() {
+            return HashMap::new();
+        }
+        let plans: Vec<Plan> = planned.iter().map(|(_, plan)| *plan).collect();
+        let routed = route::route_all(&plans, &self.annotation_obstacles());
+        planned.into_iter().map(|(id, _)| id).zip(routed).collect()
+    }
+
+    pub(crate) fn annotation_bounds(
+        &self,
+        item: &Item,
+        wires: &HashMap<Id, Routed>,
+    ) -> Option<Rect> {
+        let half = item.style.width / 2.0;
+        let mut bounds = match &item.shape {
+            Shape::Connector { .. } => bounds_of(&wires.get(&item.id)?.points).inflate(half, half),
+            _ => self.annotation_rect(item)?,
+        };
+        if let (Some(label), Some(origin)) = (
+            self.annotations.label_rects.get(&item.id),
+            self.annotation_origin(item),
+        ) {
+            bounds = bounds.union(&label.translate(origin[0], origin[1]));
+        }
+        Some(bounds)
+    }
+
+    pub(crate) fn annotation_query(&self) -> Vec<Resolved> {
+        let wires = self.annotation_wires();
+        self.annotations
+            .items
+            .iter()
+            .map(|item| Resolved {
+                id: item.id,
+                origin: self.annotation_origin(item),
+                bounds: self.annotation_bounds(item, &wires),
+                ends: wires
+                    .get(&item.id)
+                    .and_then(|routed| match routed.points[..] {
+                        [first, .., last] => Some([first, last]),
+                        _ => None,
+                    }),
+                selected: self.annotations.selected.contains(&item.id),
+            })
+            .collect()
+    }
+
+    pub(crate) fn annotation_group_bounds(&self, wires: &HashMap<Id, Routed>) -> Option<Rect> {
+        let chosen = self.annotations.chrome();
+        if chosen.len() < 2 {
+            return None;
+        }
+        chosen
+            .iter()
+            .filter_map(|id| self.annotation_bounds(self.annotations.item(*id)?, wires))
+            .reduce(|a, b| a.union(&b))
+    }
+
+    fn stacking(&self, id: ElementId) -> Option<usize> {
+        self.stage
+            .entries()
+            .position(|entry| self.stage.id_of(entry.window) == Some(id))
+    }
+
+    fn annotation_layer_reachable(
+        &self,
+        layer: Layer,
+        screen: SmithayPoint<f64, Logical>,
+        canvas: SmithayPoint<f64, Logical>,
+    ) -> bool {
+        if self
+            .active_output()
+            .is_none_or(|output| self.is_output_fullscreen(&output))
+        {
+            return false;
+        }
+        if self
+            .layer_surface_under(screen, canvas, &[WlrLayer::Overlay, WlrLayer::Top])
+            .is_some()
+            || self.pinned_window_under(screen, canvas).is_some()
+            || !matches!(self.pinned_decoration_under(screen), PinnedChrome::Miss)
+            || self.pinned_resize_margin_under(screen).is_some()
+        {
+            return false;
+        }
+        let top = self
+            .topmost_under(canvas, shows_at)
+            .map(|(element, _)| self.stage.id_of(&element).and_then(|id| self.stacking(id)));
+        match layer {
+            Layer::Above => true,
+            Layer::Attached(window) => match top {
+                None => true,
+                Some(top) => self.stacking(ElementId(window)) >= top && top.is_some(),
+            },
+            Layer::Below => {
+                top.is_none()
+                    && self.canvas_layer_under(canvas).is_none()
+                    && self.surface_under(canvas, Some(true)).is_none()
+            }
+        }
+    }
+
+    fn annotation_paint_order(&self) -> Vec<&Item> {
+        let items = &self.annotations.items;
+        let mut attached: Vec<(usize, &Item)> = items
+            .iter()
+            .filter_map(|item| match item.layer {
+                Layer::Attached(window) => Some((self.stacking(ElementId(window))?, item)),
+                _ => None,
+            })
+            .collect();
+        attached.sort_by_key(|(stack, _)| *stack);
+        let layer = |wanted: Layer| items.iter().filter(move |item| item.layer == wanted);
+        layer(Layer::Below)
+            .chain(attached.into_iter().map(|(_, item)| item))
+            .chain(layer(Layer::Above))
+            .collect()
+    }
+
+    pub(crate) fn annotation_under(
+        &self,
+        screen: SmithayPoint<f64, Logical>,
+        canvas: SmithayPoint<f64, Logical>,
+    ) -> Option<Id> {
+        let reach = HIT_REACH / self.zoom();
+        let point = [canvas.x, canvas.y];
+        let wires = self.annotation_wires();
+        self.annotation_paint_order()
+            .into_iter()
+            .rev()
+            .find(|item| {
+                let Some(shape) = self.annotation_canvas_shape(item) else {
+                    return false;
+                };
+                let on_wire = wires.get(&item.id).is_some_and(|routed| {
+                    let path = Path {
+                        points: routed.points.clone(),
+                        closed: false,
+                    };
+                    distance_to_path(&path, point) <= item.style.width / 2.0 + reach
+                });
+                let on_note = matches!(item.shape, Shape::Note { .. })
+                    && self
+                        .annotation_rect(item)
+                        .is_some_and(|rect| rect.contains(point));
+                let on_label = self.annotation_origin(item).is_some_and(|origin| {
+                    self.annotations
+                        .label_rects
+                        .get(&item.id)
+                        .is_some_and(|rect| rect.translate(origin[0], origin[1]).contains(point))
+                });
+                (on_label || on_note || on_wire || edit::hit(&shape, &item.style, point, reach))
+                    && self.annotation_layer_reachable(item.layer, screen, canvas)
+            })
+            .map(|item| item.id)
+    }
+
+    pub(crate) fn annotation_containing(
+        &self,
+        screen: SmithayPoint<f64, Logical>,
+        canvas: SmithayPoint<f64, Logical>,
+        except: Id,
+    ) -> Option<Id> {
+        let reach = HIT_REACH / self.zoom();
+        self.annotations
+            .items
+            .iter()
+            .filter(|item| item.id != except)
+            .filter_map(|item| Some((item, self.annotation_rect(item)?.inflate(reach, reach))))
+            .filter(|(item, rect)| {
+                rect.contains([canvas.x, canvas.y])
+                    && self.annotation_layer_reachable(item.layer, screen, canvas)
+            })
+            .min_by(|a, b| (a.1.w * a.1.h).total_cmp(&(b.1.w * b.1.h)))
+            .map(|(item, _)| item.id)
+    }
+
+    pub(crate) fn annotation_handle_under(
+        &self,
+        screen: SmithayPoint<f64, Logical>,
+        canvas: SmithayPoint<f64, Logical>,
+    ) -> Option<(Id, Handle, Point)> {
+        let [id] = self.annotations.selected[..] else {
+            return None;
+        };
+        let item = self.annotations.item(id)?;
+        let shape = self.annotation_canvas_shape(item)?;
+        let reach = HANDLE_REACH * self.annotations.ui_scale / self.zoom();
+        let point = [canvas.x, canvas.y];
+        let handle = match self.annotation_wires().get(&item.id) {
+            Some(routed) => [
+                (Handle::End, routed.points.last()?),
+                (Handle::Start, routed.points.first()?),
+            ]
+            .into_iter()
+            .find(|(_, at)| (at[0] - point[0]).hypot(at[1] - point[1]) <= reach)
+            .map(|(handle, at)| (handle, *at))?,
+            None => {
+                let handle = edit::handle_at(&shape, point, reach)?;
+                let local = self.annotation_shape(item)?;
+                edit::handles(&local)
+                    .into_iter()
+                    .find(|(candidate, _)| *candidate == handle)?
+            }
+        };
+        self.annotation_layer_reachable(item.layer, screen, canvas)
+            .then_some((item.id, handle.0, handle.1))
+    }
+}

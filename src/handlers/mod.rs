@@ -134,6 +134,17 @@ impl SeatHandler for DriftWm {
 
 impl SelectionHandler for DriftWm {
     type SelectionUserData = ();
+
+    fn send_selection(
+        &mut self,
+        _ty: smithay::wayland::selection::SelectionTarget,
+        _mime_type: String,
+        fd: std::os::fd::OwnedFd,
+        _seat: Seat<Self>,
+        _user_data: &Self::SelectionUserData,
+    ) {
+        self.annotation_send_selection(fd);
+    }
 }
 
 impl DataDeviceHandler for DriftWm {
@@ -853,6 +864,9 @@ impl ExtWorkspaceHandler for DriftWm {
     }
 
     fn workspace_activate(&mut self, name: String) {
+        if self.annotation_workspace(&name) {
+            return;
+        }
         self.execute_action(&driftwm::config::Action::GoToBookmark(name));
     }
 

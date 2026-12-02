@@ -213,6 +213,9 @@ fn serve_connection(
             // Needs the raw stream to register a push channel, so it's
             // handled here rather than through the stream-less dispatch.
             Ok(Request::Subscribe) => subscribe(stream, state),
+            Ok(Request::Annotate(request)) => {
+                crate::annotations::ipc::serve(stream, request, state)
+            }
             Ok(request) => write_reply(stream, &dispatch(request, state)),
             Err(e) => write_reply(stream, &Err(format!("invalid request: {e}"))),
         };
@@ -233,6 +236,7 @@ fn serve_connection(
 fn disconnect(stream: &UnixStream, state: &mut DriftWm) -> PostAction {
     let fd = stream.as_raw_fd();
     state.ipc_subscribers.retain(|s| s.fd != fd);
+    state.annotation_client_gone(fd);
     PostAction::Remove
 }
 
@@ -272,6 +276,7 @@ pub(crate) fn dispatch(request: Request, state: &mut DriftWm) -> Reply {
         Request::DebugCounters => Ok(Response::DebugCounters(state.debug_counters())),
         // Handled in serve_connection, which has the raw stream Subscribe needs.
         Request::Subscribe => unreachable!("Subscribe is handled before dispatch"),
+        Request::Annotate(_) => unreachable!("Annotate is handled before dispatch"),
         Request::Focus(arg) => cmd_focus(arg, state),
         Request::Move { window, to } => cmd_move(window, to, state),
         Request::Resize { window, to } => cmd_resize(window, to, state),
@@ -1259,7 +1264,7 @@ fn union_rect(a: Rectangle<i32, Logical>, b: Rectangle<i32, Logical>) -> Rectang
 }
 
 /// Serialize and send a reply over `stream`, within [`WRITE_TIMEOUT`].
-fn write_reply(stream: &UnixStream, reply: &Reply) -> std::io::Result<()> {
+pub(crate) fn write_reply(stream: &UnixStream, reply: &Reply) -> std::io::Result<()> {
     let mut bytes = serde_json::to_vec(reply)?;
     bytes.push(b'\n');
     write_line(stream, &bytes, Instant::now() + WRITE_TIMEOUT)
@@ -1270,7 +1275,11 @@ fn write_reply(stream: &UnixStream, reply: &Reply) -> std::io::Result<()> {
 /// stream stays nonblocking: a blocking write's `SO_SNDTIMEO` bounds each wait
 /// for buffer space, so a reader draining a little at a time could hold one
 /// write for as long as it liked.
-fn write_line(mut stream: &UnixStream, mut bytes: &[u8], deadline: Instant) -> std::io::Result<()> {
+pub(crate) fn write_line(
+    mut stream: &UnixStream,
+    mut bytes: &[u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
     while !bytes.is_empty() {
         match stream.write(bytes) {
             Ok(0) => return Err(ErrorKind::WriteZero.into()),

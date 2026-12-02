@@ -1,0 +1,654 @@
+use driftmark_core::edit::{self, Handle};
+use driftmark_core::model::{Anchor, Id, Point, Rect, Shape};
+use driftmark_core::protocol::{Change, Event, Pick, PickMode, Picked, SelectMode, WindowRef};
+use driftmark_core::tools;
+use smithay::backend::input::ButtonState;
+use smithay::input::SeatHandler;
+use smithay::input::keyboard::{Keysym, ModifiersState, keysyms};
+use smithay::input::pointer::{
+    ButtonEvent, CursorIcon, CursorImageStatus, Focus, GrabStartData, MotionEvent, PointerGrab,
+    PointerInnerHandle,
+};
+use smithay::utils::{Logical, Point as SmithayPoint, SERIAL_COUNTER};
+
+use super::{Candidate, Drag, PickState};
+use crate::state::DriftWm;
+use driftwm::canvas::{CanvasPos, canvas_to_screen};
+use driftwm::config::{BTN_LEFT, BTN_RIGHT, ModKey, Modifiers};
+
+const DRAG_THRESHOLD: f64 = 3.0;
+const CONNECT_DRAG: f64 = 6.0;
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
+
+fn canvas_point(location: SmithayPoint<f64, Logical>) -> Point {
+    [location.x, location.y]
+}
+
+enum GrabMode {
+    Move {
+        originals: Vec<Drag>,
+        handle: Option<(Handle, Point)>,
+    },
+    Marquee {
+        mode: SelectMode,
+        under: Option<Id>,
+    },
+}
+
+pub struct ItemGrab {
+    pub start_data: GrabStartData<DriftWm>,
+    mode: GrabMode,
+    moved: bool,
+}
+
+fn moved_shape(original: &Shape, handle: Option<(Handle, Point)>, dx: f64, dy: f64) -> Shape {
+    match handle {
+        Some((handle, at)) => edit::reshape(original, handle, [at[0] + dx, at[1] + dy]),
+        None => {
+            let mut shape = original.clone();
+            if let Shape::Frame { around, .. } = &mut shape {
+                around.clear();
+            }
+            shape.translate(dx, dy);
+            shape
+        }
+    }
+}
+
+impl ItemGrab {
+    fn drop_moved(
+        &self,
+        data: &mut DriftWm,
+        originals: &[Drag],
+        handle: Option<(Handle, Point)>,
+        at: SmithayPoint<f64, Logical>,
+    ) {
+        let mut dragged = std::mem::take(&mut data.annotations.drag);
+        if let (Some((end, _)), [drag]) = (handle, &mut dragged[..])
+            && let Shape::Connector { from, to, .. } = &mut drag.shape
+        {
+            let dropped = data.anchor_under(at, drag.id);
+            let (moved, other) = match end {
+                Handle::Start => (from, *to),
+                _ => (to, *from),
+            };
+            if dropped != other || matches!(dropped, Anchor::Point(_)) {
+                *moved = dropped;
+            }
+        }
+        let changes: Vec<Change> = dragged
+            .into_iter()
+            .filter(|drag| {
+                originals
+                    .iter()
+                    .any(|original| original.id == drag.id && original.shape != drag.shape)
+            })
+            .map(|drag| Change {
+                id: drag.id,
+                shape: drag.shape,
+            })
+            .collect();
+        if changes.is_empty() {
+            return;
+        }
+        for change in &changes {
+            if let Some(item) = data
+                .annotations
+                .items
+                .iter_mut()
+                .find(|item| item.id == change.id)
+            {
+                item.shape = change.shape.clone();
+            }
+        }
+        data.emit_annotation(&Event::Changed { changes });
+    }
+
+    fn finish_marquee(
+        &self,
+        data: &mut DriftWm,
+        mode: SelectMode,
+        under: Option<Id>,
+        at: SmithayPoint<f64, Logical>,
+    ) {
+        if !self.moved {
+            if let Some(id) = under {
+                data.emit_annotation(&Event::Selected {
+                    ids: vec![id],
+                    mode: SelectMode::Toggle,
+                });
+            }
+            return;
+        }
+        let area = Rect::from_points(canvas_point(self.start_data.location), canvas_point(at));
+        let ids = data
+            .annotation_query()
+            .into_iter()
+            .filter(|resolved| {
+                resolved
+                    .bounds
+                    .is_some_and(|bounds| area.contains_rect(&bounds))
+            })
+            .map(|resolved| resolved.id)
+            .collect();
+        data.emit_annotation(&Event::Selected { ids, mode });
+    }
+}
+
+impl PointerGrab<DriftWm> for ItemGrab {
+    fn motion(
+        &mut self,
+        data: &mut DriftWm,
+        handle: &mut PointerInnerHandle<'_, DriftWm>,
+        _focus: Option<(
+            <DriftWm as SeatHandler>::PointerFocus,
+            SmithayPoint<f64, Logical>,
+        )>,
+        event: &MotionEvent,
+    ) {
+        handle.motion(data, None, event);
+        let start = self.start_data.location;
+        let (dx, dy) = (event.location.x - start.x, event.location.y - start.y);
+        if !self.moved && dx.hypot(dy) * data.zoom() < DRAG_THRESHOLD {
+            return;
+        }
+        self.moved = true;
+        match &self.mode {
+            GrabMode::Move { originals, handle } => {
+                data.annotations.drag = originals
+                    .iter()
+                    .map(|original| Drag {
+                        id: original.id,
+                        shape: moved_shape(&original.shape, *handle, dx, dy),
+                    })
+                    .collect();
+            }
+            GrabMode::Marquee { .. } => {
+                data.annotations.marquee = Some(Rect::from_points(
+                    canvas_point(start),
+                    canvas_point(event.location),
+                ));
+            }
+        }
+        data.mark_all_dirty();
+    }
+
+    fn button(
+        &mut self,
+        data: &mut DriftWm,
+        handle: &mut PointerInnerHandle<'_, DriftWm>,
+        event: &ButtonEvent,
+    ) {
+        handle.button(data, event);
+        if !handle.current_pressed().is_empty() {
+            return;
+        }
+        let at = handle.current_location();
+        match &self.mode {
+            GrabMode::Move { originals, handle } => {
+                self.drop_moved(data, originals, *handle, at);
+            }
+            GrabMode::Marquee { mode, under } => self.finish_marquee(data, *mode, *under, at),
+        }
+        handle.unset_grab(self, data, event.serial, event.time, true);
+    }
+
+    fn unset(&mut self, data: &mut DriftWm) {
+        data.annotations.grab_active = false;
+        data.annotations.drag.clear();
+        data.annotations.marquee = None;
+        data.cursor.grab_cursor = false;
+        data.cursor.cursor_status = CursorImageStatus::default_named();
+        data.mark_all_dirty();
+    }
+
+    crate::grabs::forward_pointer_grab_methods!();
+}
+
+pub struct PickGrab {
+    pub start_data: GrabStartData<DriftWm>,
+}
+
+impl PointerGrab<DriftWm> for PickGrab {
+    fn motion(
+        &mut self,
+        data: &mut DriftWm,
+        handle: &mut PointerInnerHandle<'_, DriftWm>,
+        _focus: Option<(
+            <DriftWm as SeatHandler>::PointerFocus,
+            SmithayPoint<f64, Logical>,
+        )>,
+        event: &MotionEvent,
+    ) {
+        handle.motion(data, None, event);
+        data.pick_moved(event.location);
+    }
+
+    fn button(
+        &mut self,
+        data: &mut DriftWm,
+        handle: &mut PointerInnerHandle<'_, DriftWm>,
+        event: &ButtonEvent,
+    ) {
+        handle.button(data, event);
+        let location = handle.current_location();
+        let picked = match (event.button, event.state) {
+            (BTN_RIGHT, ButtonState::Pressed) => {
+                handle.unset_grab(self, data, event.serial, event.time, true);
+                return;
+            }
+            (BTN_LEFT, ButtonState::Pressed) => data.pick_pressed(location),
+            (BTN_LEFT, ButtonState::Released) => data.pick_released(location),
+            _ => None,
+        };
+        if let Some(picked) = picked
+            && let Some(pick) = data.annotations.pick.take()
+        {
+            data.emit_annotation(&Event::Picked {
+                token: pick.pick.token,
+                picked,
+            });
+            handle.unset_grab(self, data, event.serial, event.time, true);
+        }
+    }
+
+    fn unset(&mut self, data: &mut DriftWm) {
+        data.annotations.grab_active = false;
+        data.cursor.grab_cursor = false;
+        data.cursor.cursor_status = CursorImageStatus::default_named();
+        data.annotations.drop_chrome();
+        if let Some(pick) = data.annotations.pick.take() {
+            data.emit_annotation(&Event::PickCancelled {
+                token: pick.pick.token,
+            });
+        }
+        data.mark_all_dirty();
+    }
+
+    crate::grabs::forward_pointer_grab_methods!();
+}
+
+impl DriftWm {
+    fn screen_of(&self, canvas: SmithayPoint<f64, Logical>) -> SmithayPoint<f64, Logical> {
+        canvas_to_screen(CanvasPos(canvas), self.camera(), self.zoom()).0
+    }
+
+    pub(crate) fn anchor_under(&self, canvas: SmithayPoint<f64, Logical>, except: Id) -> Anchor {
+        let screen = self.screen_of(canvas);
+        match (
+            self.annotation_containing(screen, canvas, except),
+            self.window_ref_under(canvas),
+        ) {
+            (Some(id), _) => Anchor::Item(id),
+            (None, Some(window)) => Anchor::Window(window.id),
+            (None, None) => Anchor::Point(canvas_point(canvas)),
+        }
+    }
+
+    pub(crate) fn window_ref_under(&self, canvas: SmithayPoint<f64, Logical>) -> Option<WindowRef> {
+        let (element, _) = self.topmost_under(canvas, super::shows_at)?;
+        self.annotation_window_ref(self.stage.id_of(&element)?.0)
+    }
+
+    pub(crate) fn annotation_button(&mut self, button: u32, state: ButtonState, time: u32) -> bool {
+        let pointer = self.seat.get_pointer().unwrap();
+        if self.annotations.grab_active {
+            let serial = SERIAL_COUNTER.next_serial();
+            pointer.button(
+                self,
+                &ButtonEvent {
+                    button,
+                    state,
+                    serial,
+                    time,
+                },
+            );
+            pointer.frame(self);
+            return true;
+        }
+        if state != ButtonState::Pressed || pointer.is_grabbed() {
+            return false;
+        }
+        let canvas = pointer.current_location();
+        if let Some(rect) = self.annotation_edit_rect() {
+            if button == BTN_LEFT && rect.contains(canvas_point(canvas)) {
+                let grab = self.edit_grab(rect, canvas, button);
+                self.annotations.grab_active = true;
+                let serial = SERIAL_COUNTER.next_serial();
+                pointer.set_grab(self, grab, serial, Focus::Clear);
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        button,
+                        state,
+                        serial,
+                        time,
+                    },
+                );
+                pointer.frame(self);
+                return true;
+            }
+            self.finish_annotation_edit();
+        }
+        let modifiers = self.seat.get_keyboard().unwrap().modifier_state();
+        if button != BTN_LEFT || self.annotations.locked || self.annotations.items.is_empty() {
+            return false;
+        }
+        let screen = self.screen_of(canvas);
+        if let Some(mode) = self.marquee_mode(&modifiers) {
+            let under = self.annotation_under(screen, canvas);
+            let grab = GrabMode::Marquee { mode, under };
+            self.start_item_grab(grab, CursorIcon::Crosshair, canvas, button, state, time);
+            return true;
+        }
+        if modifiers.ctrl || modifiers.alt || modifiers.logo {
+            return false;
+        }
+        let (id, handle) = match self.annotation_handle_under(screen, canvas) {
+            Some((id, handle, at)) => (id, Some((handle, at))),
+            None => match self.annotation_under(screen, canvas) {
+                Some(id) => (id, None),
+                None => return false,
+            },
+        };
+        let Some(clicked) = self
+            .annotations
+            .item(id)
+            .and_then(|item| self.annotation_shape(item))
+        else {
+            return false;
+        };
+        self.emit_annotation(&Event::Clicked { id });
+        let now = std::time::Instant::now();
+        let again = self
+            .annotations
+            .last_click
+            .replace((id, now))
+            .is_some_and(|(last, at)| last == id && now.duration_since(at) < DOUBLE_CLICK);
+        if again && handle.is_none() && clicked.text().is_some() {
+            self.annotations.last_click = None;
+            if let Err(error) = self.begin_annotation_edit(id) {
+                tracing::debug!("annotations: cannot edit item {id}: {error}");
+            }
+        }
+        let selected = &self.annotations.selected;
+        let originals = if handle.is_none() && selected.len() > 1 && selected.contains(&id) {
+            selected
+                .iter()
+                .filter_map(|id| {
+                    let item = self.annotations.item(*id)?;
+                    Some(Drag {
+                        id: *id,
+                        shape: self.annotation_shape(item)?,
+                    })
+                })
+                .collect()
+        } else {
+            vec![Drag { id, shape: clicked }]
+        };
+        let icon = if handle.is_some() {
+            CursorIcon::Crosshair
+        } else {
+            CursorIcon::Grabbing
+        };
+        let grab = GrabMode::Move { originals, handle };
+        self.start_item_grab(grab, icon, canvas, button, state, time);
+        true
+    }
+
+    fn marquee_mode(&self, modifiers: &ModifiersState) -> Option<SelectMode> {
+        let mod_key = self.config.mod_key;
+        let gesture = Modifiers {
+            alt: true,
+            logo: mod_key == ModKey::Super,
+            mod3: mod_key == ModKey::Mod3,
+            ..Modifiers::EMPTY
+        };
+        let held = Modifiers::from_state(modifiers);
+        if held == gesture {
+            Some(SelectMode::Replace)
+        } else if held
+            == (Modifiers {
+                shift: true,
+                ..gesture
+            })
+        {
+            Some(SelectMode::Add)
+        } else {
+            None
+        }
+    }
+
+    fn start_item_grab(
+        &mut self,
+        mode: GrabMode,
+        icon: CursorIcon,
+        canvas: SmithayPoint<f64, Logical>,
+        button: u32,
+        state: ButtonState,
+        time: u32,
+    ) {
+        let pointer = self.seat.get_pointer().unwrap();
+        self.annotations.grab_active = true;
+        self.cursor.grab_cursor = true;
+        self.cursor.cursor_status = CursorImageStatus::Named(icon);
+        let serial = SERIAL_COUNTER.next_serial();
+        let grab = ItemGrab {
+            start_data: GrabStartData {
+                focus: None,
+                button,
+                location: canvas,
+            },
+            mode,
+            moved: false,
+        };
+        pointer.set_grab(self, grab, serial, Focus::Clear);
+        pointer.button(
+            self,
+            &ButtonEvent {
+                button,
+                state,
+                serial,
+                time,
+            },
+        );
+        pointer.frame(self);
+    }
+
+    pub(crate) fn begin_annotation_pick(&mut self, pick: Pick) -> Result<(), String> {
+        self.finish_annotation_edit();
+        let pointer = self.seat.get_pointer().unwrap();
+        if self.annotations.grab_active {
+            self.cancel_annotation_pick();
+        }
+        if pointer.is_grabbed() {
+            return Err("the pointer is busy with another drag".into());
+        }
+        let location = pointer.current_location();
+        self.annotations.pick = Some(PickState {
+            pick,
+            cursor: canvas_point(location),
+            press: None,
+            press_window: None,
+            stroke: Vec::new(),
+            from: None,
+            candidate: None,
+            chosen: Vec::new(),
+        });
+        self.annotations.grab_active = true;
+        self.cursor.grab_cursor = true;
+        self.cursor.cursor_status = CursorImageStatus::Named(CursorIcon::Crosshair);
+        let serial = SERIAL_COUNTER.next_serial();
+        let grab = PickGrab {
+            start_data: GrabStartData {
+                focus: None,
+                button: 0,
+                location,
+            },
+        };
+        pointer.set_grab(self, grab, serial, Focus::Clear);
+        self.pick_moved(location);
+        Ok(())
+    }
+
+    pub(crate) fn cancel_annotation_pick(&mut self) {
+        if self.annotations.pick.is_none() {
+            return;
+        }
+        let pointer = self.seat.get_pointer().unwrap();
+        let serial = SERIAL_COUNTER.next_serial();
+        pointer.unset_grab(self, serial, crate::input::monotonic_msec());
+    }
+
+    fn finish_annotation_pick(&mut self, picked: Picked) {
+        if let Some(pick) = self.annotations.pick.take() {
+            self.emit_annotation(&Event::Picked {
+                token: pick.pick.token,
+                picked,
+            });
+        }
+        let pointer = self.seat.get_pointer().unwrap();
+        let serial = SERIAL_COUNTER.next_serial();
+        pointer.unset_grab(self, serial, crate::input::monotonic_msec());
+    }
+
+    pub(crate) fn annotation_key(
+        &mut self,
+        modifiers: &ModifiersState,
+        sym: Keysym,
+        keycode: u32,
+    ) -> bool {
+        let Some(pick) = &self.annotations.pick else {
+            return self.annotations.editing.is_some()
+                && self.annotation_edit_key(modifiers, sym, keycode);
+        };
+        match (sym.raw(), &pick.pick.mode) {
+            (keysyms::KEY_Escape, _) => {
+                self.cancel_annotation_pick();
+                true
+            }
+            (keysyms::KEY_Return | keysyms::KEY_KP_Enter, PickMode::Windows) => {
+                if pick.chosen.is_empty() {
+                    self.cancel_annotation_pick();
+                } else {
+                    let windows = pick.chosen.clone();
+                    self.finish_annotation_pick(Picked::Windows { windows });
+                }
+                true
+            }
+            (keysyms::KEY_Return | keysyms::KEY_KP_Enter, PickMode::Place { size }) => {
+                let at = super::placed(*size, pick.cursor);
+                self.finish_annotation_pick(Picked::Placed { at: [at.x, at.y] });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn pick_candidate(&self, canvas: SmithayPoint<f64, Logical>) -> Option<Candidate> {
+        let (items, windows) = match self.annotations.pick.as_ref()?.pick.mode {
+            PickMode::Target { items, windows } => (items, windows),
+            PickMode::Windows => (false, true),
+            PickMode::Connect { .. } => {
+                return match self.anchor_under(canvas, u64::MAX) {
+                    Anchor::Item(id) => Some(Candidate::Item(id)),
+                    Anchor::Window(id) => self.annotation_window_ref(id).map(Candidate::Window),
+                    Anchor::Point(_) => None,
+                };
+            }
+            PickMode::Draw { .. } | PickMode::Place { .. } => return None,
+        };
+        let item = items
+            .then(|| self.annotation_under(self.screen_of(canvas), canvas))
+            .flatten()
+            .map(Candidate::Item);
+        item.or_else(|| {
+            windows
+                .then(|| self.window_ref_under(canvas))
+                .flatten()
+                .map(Candidate::Window)
+        })
+    }
+
+    fn pick_moved(&mut self, location: SmithayPoint<f64, Logical>) {
+        let candidate = self.pick_candidate(location);
+        let Some(pick) = &mut self.annotations.pick else {
+            return;
+        };
+        pick.cursor = canvas_point(location);
+        pick.candidate = candidate;
+        if pick.press.is_some() && matches!(pick.pick.mode, PickMode::Draw { .. }) {
+            pick.stroke.push(pick.cursor);
+        }
+        self.mark_all_dirty();
+    }
+
+    fn pick_pressed(&mut self, location: SmithayPoint<f64, Logical>) -> Option<Picked> {
+        let window = self.window_ref_under(location);
+        let anchor = self.anchor_under(location, u64::MAX);
+        let pick = self.annotations.pick.as_mut()?;
+        self.redraws_needed.clone_from(&self.active_outputs);
+        match &pick.pick.mode {
+            PickMode::Draw { .. } => {
+                pick.press = Some(canvas_point(location));
+                pick.press_window = window;
+                pick.stroke = vec![canvas_point(location)];
+                None
+            }
+            PickMode::Connect { .. } => match pick.from {
+                None => {
+                    pick.from = Some(anchor);
+                    pick.press = Some(canvas_point(location));
+                    None
+                }
+                Some(from) if from == anchor && !matches!(anchor, Anchor::Point(_)) => None,
+                Some(from) => Some(Picked::Connected { from, to: anchor }),
+            },
+            PickMode::Place { size } => {
+                let at = super::placed(*size, canvas_point(location));
+                Some(Picked::Placed { at: [at.x, at.y] })
+            }
+            PickMode::Target { .. } => match pick.candidate.clone()? {
+                Candidate::Item(id) => Some(Picked::Item { id }),
+                Candidate::Window(window) => Some(Picked::Window { window }),
+            },
+            PickMode::Windows => {
+                if let Some(Candidate::Window(window)) = pick.candidate.clone() {
+                    match pick.chosen.iter().position(|chosen| chosen.id == window.id) {
+                        Some(index) => {
+                            pick.chosen.remove(index);
+                        }
+                        None => pick.chosen.push(window),
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn pick_released(&mut self, location: SmithayPoint<f64, Logical>) -> Option<Picked> {
+        let anchor = self.anchor_under(location, u64::MAX);
+        let zoom = self.zoom();
+        let pick = self.annotations.pick.as_mut()?;
+        if let PickMode::Connect { .. } = pick.pick.mode {
+            let (from, press) = (pick.from?, pick.press.take()?);
+            let dragged = (location.x - press[0]).hypot(location.y - press[1]) * zoom;
+            let same = from == anchor && !matches!(anchor, Anchor::Point(_));
+            return (dragged >= CONNECT_DRAG && !same)
+                .then_some(Picked::Connected { from, to: anchor });
+        }
+        let PickMode::Draw { tool, fill, .. } = pick.pick.mode else {
+            return None;
+        };
+        let from = pick.press.take()?;
+        let stroke = std::mem::take(&mut pick.stroke);
+        let window = pick.press_window.take();
+        self.redraws_needed.clone_from(&self.active_outputs);
+        let shape = if tool.is_stroke() {
+            tools::from_stroke(&stroke)
+        } else {
+            tools::from_drag(tool, from, canvas_point(location), fill)
+        }?;
+        Some(Picked::Drawn { shape, window })
+    }
+}

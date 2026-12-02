@@ -190,7 +190,7 @@ impl DriftWm {
     /// rect. A fresh per-process id is assigned — the durable record key is not
     /// reused across restarts, and nothing in this pass depends on it.
     /// `map_window` raises, so materializing bottom→top reproduces the z-order.
-    fn materialize_entry(&mut self, entry: SessionEntry) -> SuspendedId {
+    pub(crate) fn materialize_entry(&mut self, entry: SessionEntry) -> SuspendedId {
         // The record is a visual frame; the stand-in stores the body inside it.
         // Positioned from the record's own frame size rather than by re-inflating
         // the body: a frame smaller than its chrome floors to a 1px body, and
@@ -722,7 +722,7 @@ fn body_entry_to_frame(mut entry: SessionEntry, chrome: Chrome) -> SessionEntry 
 /// in `1..=MAX_BUFFER_EXTENT` (smithay's `Size::from` debug-asserts
 /// non-negative; the upper bound is the largest stand-in) and positions within
 /// [`POSITION_LIMIT`].
-fn valid_entry_geometry(entry: &SessionEntry) -> bool {
+pub(crate) fn valid_entry_geometry(entry: &SessionEntry) -> bool {
     let sizes = 1..=crate::decorations::MAX_BUFFER_EXTENT;
     let [w, h] = entry.size;
     let [x, y] = entry.position;

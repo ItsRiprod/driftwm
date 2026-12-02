@@ -43,6 +43,8 @@ calloop = { version = "0.14", features = ["signals"] }
 drm-ffi = "0.9"
 bytemuck = { version = "1.25", features = ["derive"] }
 cosmic-text = { version = "0.17.0", features = ["shape-run-cache"] }
+driftmark-core = { path = "driftmark/crates/driftmark-core" }
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 sd-notify = "0.4"
 tracy-client = { version = "0.18.4", default-features = false, optional = true }
 
