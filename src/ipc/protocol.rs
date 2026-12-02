@@ -308,6 +308,9 @@ pub struct WindowInfo {
     /// whose client is already gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// A window that should float rather than tile: it has a parent toplevel, or a fixed size (min size equals max size, both set).
+    #[serde(default)]
+    pub is_dialog: bool,
 }
 
 /// A fullscreen window in the IPC `state` reply — one per fullscreened output.
@@ -607,6 +610,7 @@ mod tests {
                 suspended: false,
                 mode: WindowMode::Normal,
                 pid: Some(4242),
+                is_dialog: false,
             }],
             fullscreen: vec![OutputFullscreen {
                 id: 2,
@@ -733,6 +737,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(older.pid, None);
+    }
+
+    #[test]
+    fn window_is_dialog_wire_contract() {
+        let mut state = sample_state();
+        state.windows[0].is_dialog = true;
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(json["windows"][0]["is_dialog"], true);
+
+        let older: WindowInfo = serde_json::from_str(
+            r#"{"id":1,"app_id":"foot","title":"~","position":[0,0],"size":[1,1],
+                "is_focused":false,"is_widget":false}"#,
+        )
+        .unwrap();
+        assert!(!older.is_dialog);
     }
 
     /// The documented wire contract for `mode`: `Fit`/`Fill` serialize to those

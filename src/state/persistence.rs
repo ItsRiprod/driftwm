@@ -6,8 +6,8 @@
 //!
 //! The `windows=` line is a JSON array of objects with fields `id` (stable
 //! per-session window handle), `app_id`, `title`, `position` ([x, y]), `size`
-//! ([w, h]), booleans `is_focused`/`is_widget`, and the client `pid` when there
-//! is one. Position/size match the window-rules format in config.toml: both
+//! ([w, h]), booleans `is_focused`/`is_widget`/`is_dialog`, and the client `pid`
+//! when there is one. Position/size match the window-rules format in config.toml: both
 //! describe the **visual frame** (content plus SSD title bar and border — see
 //! [`driftwm::canvas::Chrome`]), with position its **center** in the **Y-up**
 //! convention.
@@ -30,7 +30,7 @@ use smithay::wayland::seat::WaylandFocus;
 use std::collections::HashMap;
 use std::time::Instant;
 
-use driftwm::window_ext::WindowExt;
+use driftwm::window_ext::{WindowExt, is_dialog};
 
 use crate::ipc::protocol::{
     CanvasLayerInfo, OutputFullscreen, OutputPinned, WindowInfo, WindowMode,
@@ -194,6 +194,7 @@ impl DriftWm {
                     suspended: true,
                     mode: self.window_mode(window),
                     pid: None,
+                    is_dialog: false,
                 });
                 continue;
             }
@@ -239,6 +240,7 @@ impl DriftWm {
                 suspended: false,
                 mode: self.window_mode(window),
                 pid: self.client_pid(&surface),
+                is_dialog: window.client().is_some_and(is_dialog),
             });
         }
         // Focused window first, so consumers can read windows[0] as the focused one.
@@ -744,6 +746,7 @@ mod tests {
             suspended: false,
             mode: WindowMode::Normal,
             pid: None,
+            is_dialog: false,
         }
     }
 

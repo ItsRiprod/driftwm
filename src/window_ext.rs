@@ -64,6 +64,23 @@ pub fn decoration_mode_to_kde(
     }
 }
 
+pub fn is_dialog(window: &Window) -> bool {
+    if window.parent_surface().is_some() {
+        return true;
+    }
+    let Some(toplevel) = window.toplevel() else {
+        return false;
+    };
+    let (min, max) = smithay::wayland::compositor::with_states(toplevel.wl_surface(), |states| {
+        let mut cached = states
+            .cached_state
+            .get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
+        let current = cached.current();
+        (current.min_size, current.max_size)
+    });
+    min.w > 0 && min.h > 0 && min == max
+}
+
 /// Window operations not directly available on smithay's shape, or that
 /// need to read xdg-toplevel surface state.
 pub trait WindowExt {

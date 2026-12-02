@@ -223,7 +223,8 @@ A window can be targeted by a **selector**: a JSON number is its stable `id`
 {"Ok":{"State":{"camera":[-960.0,-600.0],"zoom":1.0,"layout":"English (US)",
   "layout_short":"us","windows":[
   {"id":3,"app_id":"foot","title":"~","position":[0,0],"size":[800,480],
-   "is_focused":true,"is_widget":false,"suspended":false,"mode":"Normal","pid":4242}
+   "is_focused":true,"is_widget":false,"suspended":false,"mode":"Normal","pid":4242,
+   "is_dialog":false}
 ]}}}
 {"Err":"no focused window"}
 ```
@@ -255,6 +256,10 @@ waypipe reports the proxy's. A sandboxed app connecting through a security
 context (Flatpak) reports its own process, numbered as seen from outside the
 sandbox. A stand-in, which has no client, has no `pid`, and neither has a window
 whose client has just exited; a compositor older than this field omits it too.
+`is_dialog` marks a window that should float rather than tile: one with a
+parent toplevel (a dialog, or an X11 window with a transient-for), or one whose
+minimum and maximum size are both set and equal. A stand-in is never one; a
+compositor older than this field omits it, so treat missing as `false`.
 The reply also carries `layout` (full XKB name) and `layout_short` (the
 configured code for the active group); `fullscreen` and `pinned` (screen-space
 windows, each carrying an `id` and `pid` too — a `pinned` entry's
