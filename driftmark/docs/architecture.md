@@ -1,0 +1,470 @@
+# driftmark native: architecture and plan
+
+Option B: a Rust daemon owns the board, and an annotation layer inside a driftwm fork owns
+drawing and interaction. The fork may stay a fork permanently; its change stays small and
+self-contained so each driftwm release rebases cheaply.
+
+Facts about driftwm are tagged VERIFIED (read in source at tag `v0.21.0`, commit
+`df3de27b26c7998e8a460cffd8a4925cbed3a322`, or seen live) or INFERRED. Re-check them when
+rebasing.
+
+## Why the annotation layer goes inside driftwm
+
+The Python version's limits all come from running outside the compositor (measured in
+`~/Documents/Claude/driftmark/docs/driftwm-facts.md`):
+
+- highlights live on a screen overlay and trail the canvas by 1 to 2 frames, about 200 px at
+  the peak of a fast camera jump
+- connectors follow a moved window one frame late
+- driftwm's state feed can drop the final state after motion, so the daemon re-queries
+- canvas annotations can only sit below windows
+- each annotation is its own window with its own GPU buffers
+
+Inside driftwm, annotations are resolved and drawn in the same frame as the windows they
+reference, at any z position.
+
+## Components
+
+| Component | Language | Lives in | Owns |
+|---|---|---|---|
+| `driftmark-core` | Rust | `driftmark/crates/driftmark-core` in this repo, no smithay | item model, IPC types, anchor resolution, connector routing, hit-testing, reveal timing; text measurement is passed in by the caller |
+| annotation glue (bin crate) | Rust | the compositor (`src/annotations`, `src/render/annotations.rs`) | render elements, text layout, input hit-testing and grabs, keyboard intercept for note editing, pick sessions, IPC dispatch, effects |
+| `driftmark` | Rust | `driftmark/crates/driftmark` in this repo | board, persistence, undo, selection, pen, config, CLI |
+
+Both the fork and the daemon depend on `driftmark-core`, so they share one definition of the
+protocol. VERIFIED: driftwm is a single package (`Cargo.toml` has no workspace), so importing its
+lib crate from the daemon would compile smithay and the whole compositor dependency tree into
+every `driftmark` command. The fork gains one path dependency line instead.
+
+The fork adds no config keys. VERIFIED: every driftwm config table is `deny_unknown_fields`
+(`src/config/toml.rs`), and stock driftwm reads the same `~/.config/driftwm/config.toml`, so one
+fork-only key would make the stock session reject the file. All annotation settings live in
+driftmark's own config and reach the compositor over IPC.
+
+The compositor holds only a transient display list, sent whole by the daemon after every change.
+The daemon exits when driftwm closes the connection: the IPC socket belongs to one compositor
+instance, and its exit ends the session the daemon was started in. On exit the daemon clears the
+list, so nothing stale stays on screen.
+
+A daemon crash leaves the compositor drawing the last list. A compositor crash ends the session,
+which is why the fork's part stays small and refuses bad input instead of panicking.
+
+## driftwm integration points
+
+| Concern | Where | Finding |
+|---|---|---|
+| Crate split | `src/lib.rs`, `src/main.rs` | VERIFIED. Lib: `canvas`, `config`, `desktop_entry`, `layout`, `protocols`, `session`, `stage`, `text`, `window_ext`. Bin: `backend`, `decorations`, `grabs`, `handlers`, `input`, `ipc`, `render`, `state`. IPC types are in the bin, so annotation IPC types must go in a new lib module for the daemon to import them. |
+| Draw order | `src/render/mod.rs` `compose_frame`, assembly near line 1847 | VERIFIED. Top first: cursor, Overlay layer, Top layer, pinned windows, closing windows, normal windows, canvas layers, widgets, Bottom layer, outlines, background, Background layer. `above` annotations become a bucket between closing and normal windows; `below` a bucket after `zoomed_widgets` and before `bottom_elements`. The blur pass locates groups by prefix offsets (line 1814): the `above` bucket must be added to `normal_prefix` the way `zoomed_closing` is; the `below` position shifts no offset. |
+| Per-window stacking | `compose_frame` loop `for element in state.stage.windows().rev()` (line 859) pushes each window's elements into its bucket | VERIFIED. `attached` annotations can be pushed into the same bucket right before their window's elements, so windows stacked above cover them. The push must happen before the window records `elem_start = target.len()` (line 1250), which its blur request indexes by. Windows outside the viewport are culled in this loop, so anchors are resolved from the stage and `animated_visual` in a pass before it, not inside it. |
+| Element types | `src/render/elements.rs` `render_elements!` | VERIFIED. Decorations are `MemoryRenderBuffer` elements (CPU-drawn pixels, uploaded). There are custom GLES pixel shaders for shadows, borders and corner clipping in `src/render/shaders.rs` and `shaders/*.glsl`. Either route is available for strokes. Shadows and borders are `PixelShaderElement`s pushed through the existing `Background` and `AnimatedChrome` variants and cached per key in `state.render`, so shader strokes need no new element variant. `border.glsl` is already a signed-distance rounded-rectangle stroke. |
+| Text | `src/text.rs` | VERIFIED. cosmic-text 0.17 with a shared `FontSystem` and `SwashCache`, `measure`, `fit_text`, `rasterize_into`; fonts load off the render thread (`warm_fonts`, `fonts_ready`). |
+| Text editing | cosmic-text `src/edit` | VERIFIED. `Editor` with `Action::{Motion, Insert, Enter, Backspace, Delete, Click, DoubleClick, TripleClick, Drag, Scroll, ...}`. No input-method composition. |
+| Keyboard | `src/input/keyboard.rs` filter closure | VERIFIED. Every key passes through one `keyboard.input` filter that returns `FilterResult::Forward` or `Intercept`; bindings and the suspended-window Enter are intercepted there, with releases of intercepted presses suppressed. Note editing adds one more intercept branch after compositor bindings. |
+| Pointer | `src/input/mod.rs` `focus_cascade`, `src/grabs/` | VERIFIED. Hit-testing walks the same z-order as drawing. Compositor chrome (title bars, resize borders) returns no client focus and is handled by grabs (`move_grab`, `resize_grab`, `pan_grab`, ...). Annotation handles follow that pattern with a new grab. |
+| IPC | `src/ipc/protocol.rs` | VERIFIED. `Request` enum of JSON requests, `Response`, and `Event::State` as the only subscription event. Annotation interaction events need their own subscription so existing subscribers never meet an unknown event variant. |
+| Capture | `src/render/capture.rs`, `src/backend/udev.rs` line 1649 | VERIFIED in source: both backends pass the element list `compose_frame` returned to `render_screencopy` and `render_capture_frames`, so whole-output capture (grim, wf-recorder, OBS screen capture) includes annotations. `render_toplevel_captures` draws a single window on its own, so single-window capture (`driftwm msg screenshot window`, an OBS window source) does not. S1 confirms the first live. |
+| Tests | `dev/docs/testing.md` | VERIFIED. In-process fixture: a headless `DriftWm` with real wayland-client test clients and deterministic dispatch; pixel tests on Mesa GLES (`src/tests/render_pixels.rs`); proptests for config and the stage. |
+| Rules | `dev/docs/caveats.md`, `AGENTS.md`, `CONTRIBUTING.md` | VERIFIED. Never block the event loop; client misbehavior must not crash the compositor; only state in `src/state/mod.rs`; CI runs fmt, clippy `--all-targets -D warnings`, and tests including ignored and soak; one concern per PR; open an issue before non-trivial changes. |
+| Build | `Cargo.toml` | VERIFIED. Rust 1.88 or newer (this machine has 1.100), edition 2024; system libraries already installed. |
+| Test stack reuse | `~/Documents/Claude/driftmark/dev/stack` | VERIFIED. Starts the first `driftwm` on `PATH`, so a fork binary is tested by putting its directory first on `PATH`. |
+
+## Upstream position
+
+- VERIFIED. In issue #155 (June 2026) the maintainer answered a request for canvas images by
+  recommending an external transparent widget window, and `AGENTS.md` says launchers, lock
+  screens and on-screen screenshots stay external programs.
+- VERIFIED. Draft PR #344 (compositor-drawn image decals, about 2,300 lines over 33 files) is open.
+  On 2026-11-23 a contributor asked why it should not stay an external window; the author replied
+  that decals as windows complicate every window operation. The maintainer has not responded yet.
+
+Decision: the fork may stay a fork permanently. Merging upstream is not a goal. The design still
+keeps the diff small, because every driftwm release has to be rebased onto:
+
+- fork changes live in a few new files plus small hook calls in `compose_frame`,
+  `focus_cascade`, the keyboard filter, IPC dispatch and `DriftWm` state
+- rebase onto each driftwm release with the fork's own CI (`dev/scripts/ci-local`)
+- optional: file the standalone feed dedupe fix upstream (draft in
+  `~/Documents/Claude/driftmark/docs/upstream-driftwm-feed-dedupe.md`), and the proposal in
+  `upstream.md` if the maintainer's stance changes
+
+## Protocol (as built)
+
+Types live in `driftmark_core::protocol`. A request travels as driftwm's `Request::Annotate(..)`
+on the normal IPC socket and is answered with `Response::Annotations(..)`. Every request refuses
+out-of-range input with a message and changes nothing.
+
+| Request | Effect |
+|---|---|
+| `set { items }` | replace the whole list; caches of unchanged items are kept |
+| `select { ids }` | the selected items; one shows its outline and handles, several share one dashed outline and show no handles |
+| `ui { scale }` | size of handles and the pick hint |
+| `pick { pick: { token, mode, hint } }` | start a pick session; the result arrives as an event |
+| `cancel_pick` | end the pick session |
+| `edit { id }` | start typing into a note, a frame's title or an arrow's label; `null` ends it |
+| `flags { locked }` | items ignore the pointer, picks draw no dim and no hint, selection handles are not drawn |
+| `laser { on }` | the pointer dot and trail |
+| `pointer` | where the pointer is on the canvas and the window under it |
+| `query` | each item's canvas origin, resolved bounds and, for a connector, its two routed ends |
+| `window { id }` | a window's app id, title, content rectangle and `csd` (client-decorated); a stand-in answers with its app id, an empty title, its `csd` origin and the content rectangle the launched window will have |
+| `standin { app_id, rect, csd }` | a dormant stand-in (driftwm's suspended window) whose visual frame is `rect` (canvas, Y down, top-left corner); answered with `standin { id }`, its window id |
+| `dismiss { ids }` | close those of the windows that are still stand-ins; answered with `dismissed { ids }`, the ones it closed; a live window is never closed |
+| `view` | the focused output: name, logical `size`, `zoom`, `usable` (the output minus layer-shell exclusive zones, output-local px, what driftwm's own fit uses) and `area` (that rectangle on the canvas, Y down), at the view an animation in flight lands on |
+| `subscribe` | turn the connection into the event stream |
+
+An `Item` has an id, a layer (`below`, `{attached: WINDOW}`, `above`), a style (color, width, font
+size) and a shape: `rect`, `ellipse`, `underline`, `freehand`, `frame` (title, optional `around`
+window ids and padding, optional space number `slot` 1 to 9, drawn as a badge), `connector` (two anchors, route, heads, dashed, label), `note` (top-left
+corner, text, style `plain`, `sticky` or `code`, and a code block's `lang`; a note written before
+styles carries `sticky: true` and still loads). An anchor is
+`{point: [x, y]}`, `{window: ID}` or `{item: ID}`; a connector is below or above, never attached,
+and cannot anchor to a connector. A below or above item is in canvas coordinates (Y down, as inside
+driftwm); an attached one is relative to its window's content origin. The compositor resolves the
+origin, and a frame's rectangle around windows, every frame.
+
+Pick modes: `draw { tool, style, fill }` (drag out a mark, or draw a freehand stroke, with a live
+preview), `connect { style, route, heads, dashed }` (drag, or click twice, from one end to the
+other; the result is `connected { from, to }` with anchors), `target { items, windows }` (click one, the candidate is outlined), `windows`
+(click to choose several, Enter finishes), `place { size }` (an outline of that size centered on
+the pointer; a click or Enter answers `placed { at }`, the outline's top-left corner).
+
+Events, each a line `{"Annotation": ...}`: `picked { token, picked }`, `pick_cancelled { token }`,
+`clicked { id }` on a plain press on an item, `selected { ids, mode }` from the selection gestures,
+`changed { changes: [{ id, shape }] }` at the end of a drag or reshape (one event for every item
+the drag moved), `edited { id, text }` when typing ends, `workspace { name }` when a bar
+activates a workspace.
+The token lets the daemon ignore the cancellation of a pick it has already replaced.
+
+Stand-ins (`src/annotations/standins.rs`, served from `ipc.rs`):
+
+- `standin` resolves the identity from the app id through driftwm's desktop-entry cache, the
+  way suspending does, and refuses an app with no launchable entry (none, or `Terminal=true`).
+  It builds a `SessionEntry` with origin `Explicit`: `position` is the frame's center Y-up,
+  `internal_to_rule` in `src/canvas.rs` (`(x + w / 2, -(y + h / 2))`, exact for integer
+  rectangles, the inverse `rule_to_internal` is what `materialize_entry` applies), checks it with
+  `valid_entry_geometry`, calls `materialize_entry`, arms the session-store write and redraws
+- `annotation_window` accepts stand-ins and reports the footprint the launched window will
+  take: an SSD-origin stand-in's body (its bar is the launched window's SSD bar), a CSD-origin
+  one's body plus the bar above it (the client draws its own). Attached marks stay put across a
+  launch because `Stage::replace` keeps the window id and the content origin
+- marks attached to a stand-in are pushed before its chrome in `compose_frame`; pick candidates,
+  arrow ends and arrow routing see stand-ins like windows
+
+Selection gestures, in `annotation_button` before the modifier check that hands other presses to
+driftwm (exactly the configured `mod_key` plus alt, left button, board not locked and not empty):
+
+- the press becomes an `ItemGrab` in marquee mode; while it drags past `DRAG_THRESHOLD` the
+  compositor draws the rectangle
+- released after a drag: `selected { ids, mode: replace }` (with shift `add`) listing the items
+  whose `query` bounds lie fully inside the rectangle
+- released without a drag over an item: `selected { ids: [id], mode: toggle }`; over open canvas
+  nothing is sent
+- a plain press on a member of a selection of several moves every selected item by the same
+  canvas delta; the grab keeps the list of original shapes, and the compositor's own copies
+  (`drag`) are what `local_shape` returns while it lasts, so attached arrows are routed against
+  them every frame
+
+The daemon owns the selection: it applies `mode` (replace, add, or toggle each id), keeps the
+selection on a `clicked` whose id is already in it, and answers with `select { ids }`.
+
+Ownership rules:
+
+- a pick needs a subscriber and ends when the last subscriber disconnects, so a daemon crash
+  cannot leave the screen dimmed
+- while the pointer drags items the compositor draws its own copies; the daemon's copies are
+  replaced by the `changed` event at the end of the drag, applied as one undo step
+
+Text editing lives in the compositor (`src/annotations/editor.rs`, `editing.rs`):
+
+- one cosmic-text `Editor` per note, and one per title or label while it is typed into, rastered
+  into a `MemoryRenderBuffer` at the decoration scale only when text, cursor or selection change
+- keys reach it through `annotation_key` in the keyboard filter; a key your driftwm config binds
+  is left alone, modifier keys pass through, everything else is intercepted, so the focused
+  application sees nothing and keyboard focus never moves
+- key repeat is a calloop timer that re-applies the key while smithay still reports it pressed
+- paste reads the selection through a pipe without blocking; copy and cut set a compositor-owned
+  selection served by `SelectionHandler::send_selection`
+- the item keeps its old text until typing ends, so the daemon and the compositor never disagree
+  mid-edit; the daemon gets one `edited` event and records one undo step
+- a code block's view is monospace and recolored on every text change (not on cursor moves) by
+  syntect (`src/annotations/highlight.rs`, pure-Rust regex, bundled grammars and the
+  base16-ocean.dark theme), each line's colors set as cosmic-text attribute spans; the grammars
+  load once on a worker thread at startup and code draws uncolored until they land, then the view
+  rebuilds because readiness is part of its cache key
+- the `edited` event carries the raw text; `Shape::set_text` in `driftmark-core` turns a leading
+  ` ```lang ` line or a shebang into the code block's `lang` on both sides, so the compositor's copy
+  and the daemon's agree without another round trip
+
+The laser is a calloop timer at 60 Hz that samples the pointer only while it is on; it asks for a
+frame when the pointer moved or the trail is still fading, so a resting laser costs no frames.
+
+Limits: 4096 items, 8192 points per stroke, coordinates within plus or minus 1e7, widths 0.5 to
+64, titles 256 characters, ids below `u64::MAX - 16`; a selection lists at most 4096 existing ids,
+each once.
+
+Routing (`driftmark_core::route`) is pure and runs in the compositor every frame for all
+connectors together:
+
+- each end is a point or a rectangle (a window's frame, or a shape's bounds including its stroke)
+- candidates in order: the direct line (straight route only), four elbows (HVH, HV, VH, VHV, the
+  order depending on which direction dominates), then a five-segment detour above and below (or
+  left and right of) each window the direct line crosses; the first candidate that crosses nothing
+  wins, otherwise the fewest crossings and then the shortest
+- a path may never cut through its own end rectangles; other windows count only for a below-layer
+  connector
+- ends that land on the same side of the same target are spread along it, ordered by where their
+  other ends are, so they do not cross
+- elbows get 10 px rounded corners; a curve is the same path with every corner rounded as far as
+  its segments allow
+- the label goes on the longest stretch whose middle no window covers, beside the line when a
+  horizontal stretch is shorter than the label
+
+Drawing notes from slice 2:
+
+- a stroke piece subtracts the previous piece exactly:
+  `(cover(min(d, d_prev)) - cover(d_prev)) / (1 - alpha * cover(d_prev))`. The division is what
+  makes two anti-aliased pieces composite to the same pixel as one shape, for opaque and
+  translucent strokes alike; without it thick curves show a seam at every joint.
+- annotations take the pointer in a window's invisible resize border, where an arrow end attached
+  to that window sits (`annotations::shows_at`)
+
+### Hooks in driftwm
+
+About 125 lines added and 10 changed across 16 upstream files; everything else is in new files
+(`src/annotations/`, `src/render/annotations.rs`, three shaders, `src/tests/annotations.rs`).
+
+| File | Hook |
+|---|---|
+| `Cargo.toml` | path dependency on `driftmark-core` |
+| `src/main.rs`, `src/render/mod.rs`, `src/tests/mod.rs` | `mod annotations;` |
+| `src/state/mod.rs`, `src/state/init.rs` | the `annotations` field |
+| `src/ipc/protocol.rs` | `Request::Annotate`, `Response::Annotations` |
+| `src/ipc/mod.rs` | route `Annotate` to `annotations::ipc::serve`; report a closed connection; `write_reply` and `write_line` made `pub(crate)` |
+| `src/ipc/client.rs` | print the new response |
+| `src/render/mod.rs` | compile shaders; push attached items before each window, and before each stand-in's chrome; the `above` and `below` buckets and the blur prefix |
+| `src/input/pointer.rs` | `annotation_button` first in `on_pointer_button` |
+| `src/input/keyboard.rs` | `annotation_key` in the key filter (Escape and Enter during a pick, every key while typing) |
+| `src/text.rs` | `with_text_engine` |
+| `src/handlers/mod.rs` | `send_selection` for text copied out of a note |
+| `src/state/session_store.rs` | `materialize_entry` and `valid_entry_geometry` made `pub(crate)` |
+| `src/state/mod.rs` | `valid_entry_geometry` added to the existing `pub(crate) use session_store::{..}` |
+| `src/tests/relaunch.rs` | `inject_cache`, `begin_window`, `finish_window`, `present_token` made `pub(super)` for the annotation tests |
+
+## Daemon
+
+- one thread owns the board and takes messages from a channel: commands from the control socket,
+  events from driftwm, window lists from driftwm's state feed, and a 300 ms autosave tick; std
+  Unix sockets, `serde_json`, `clap`, `toml`
+- a command that needs the pointer starts a pick and its reply is held until the pick's event
+  arrives
+- marks attach by window id at run time and by app id and title in the saved board; when the
+  window list changes the daemon rebinds, and an unbound mark is left out of the list it sends
+- the forgotten-key fallback is the whiteboard menu (`driftmark menu`, a rofi script mode in
+  `~/.local/bin/rofi-driftmark` that reuses the `mod+slash` cheatsheet's parsing of the driftwm
+  config) and the cheatsheet itself; the suggested bindings carry a comment each
+
+### Spaces
+
+The daemon owns spaces; the compositor only draws the badge and answers `view`.
+
+- the number lives on the frame shape (`slot`, omitted when empty, so boards written before keep
+  loading and saving byte for byte); `Board::number` and `Board::claim` keep one frame per number,
+  `insert_copies` clears it, `checkpoint` snapshots cover it, and a `changed` event keeps the
+  daemon's number whatever the compositor sends back
+- a space's rectangle comes from the board and driftwm's window list (a frame around windows from
+  their visual frames, an attached one from `window`), never from `query`, which is empty while
+  the board is hidden
+- `fit` and `space go` share one path: `view`, then IPC `Zoom` (capped at 1, the reply is the
+  zoom driftwm applied) and `Camera`, offset so the target sits in the middle of the usable area;
+  `space go` remembers per output the view it left and where it landed, so a second press while
+  the view is still there goes back (driftwm's own go-back is cleared by an IPC zoom)
+- every layout change places windows the same way: `Move` to the center that, after the
+  center-keeping `Resize`, puts the visual frame exactly on the target, sized from the committed
+  `State` geometry; inside a frame's `frame_padding`, `space_gap` apart
+- automatic tiling is a diff of consecutive window lists (`reflow`): an id that is new, and was
+  not fullscreen or pinned before, takes half of the window that was focused in the list before,
+  when that window is in a frame; an id that is gone, and is not fullscreen or pinned now, has its
+  hole filled by `space::heirs`, the windows on one side that together span it. A new window the
+  compositor has not put on screen yet refuses `Move`, so it waits in `arriving` and is tried
+  again on each list; before it is seated, the camera and zoom from the list before are restored
+  when the same output is still active, because the compositor's own placement may have panned
+  to where it first put the window. No layout
+  tree is kept: only `partners`, which window was split from which, to pick between two sides
+  that both fit
+- a window the compositor reports as `is_dialog`, a widget or a stand-in never tiles; a stand-in
+  that disappears as a window appears is a placeholder starting its app, and that list is skipped
+- with `focus_warps_pointer` the compositor moves the pointer to the focused window after an IPC
+  `Move` or `Resize` of it, so the pointer stays with a window the layout moves; a warp only leaves
+  the pointer's output for focus the user asked for (a bound action, IPC `Focus`, a taskbar or
+  switcher activation), never for a window that opened, closed or was moved
+- bookmark mirror: after every board change and every window list, each numbered frame's center
+  is sent as `Bookmark { name: "N", to }` when it moved by a pixel or more, and a number without
+  a frame has its bookmark deleted; the daemon lists the bookmarks once at startup, so the ones
+  the compositor seeded or restored for 1 to 9 go too
+- an ext-workspace activation reaches the daemon as `workspace { name }` while it is subscribed
+  (without a subscriber the compositor runs `go-to-bookmark`); a name that is a numbered frame is
+  visited without the toggle, any other name is passed back as `go-to-bookmark NAME`
+- `--create` puts a new frame, the usable view's size at zoom 1, 200 px right of everything
+  (windows and unattached annotations), level with the current view
+
+### Sessions
+
+A session is a saved frame (`driftmark session ...`), not driftwm's own session file.
+
+- `sessions/NAME.json` beside `boards/` is a `Snapshot`: the board's fields (`version`,
+  `next_id`, `objects`, the same `Object` type) plus `size` (the frame) and `windows` (`id` from
+  1, `app_id`, `title`, `frame` the visual frame, `content` the content rectangle, `csd`), all
+  relative to the frame's top-left corner, Y down. The frame is object 1 and ids run from 1.
+  `Store` is generic over a `Document` (`Board`, `Snapshot`), so both are read, written, listed,
+  renamed and moved aside when unreadable the same way
+- a `Binding` gains two fields, written only when set, so older boards load and save byte for
+  byte: `saved`, the session window a mark refers to (session files only), and `at`, the bound
+  window's frame center when it was last seen
+- membership (`snapshot::capture`) works on a `Resolution`: the `query` bounds, origins and
+  routed ends while the board is shown; while it is hidden (`query` is empty) the daemon resolves
+  from the board itself: shape bounds plus half the stroke, an attached mark through `window`, a
+  frame around windows through `frame_rect`, a note by its top-left corner only (its text extent
+  is measured by the compositor), arrow ends at the center of what they are attached to
+- windows come from driftwm's `State` (which already leaves out fullscreen and pinned windows),
+  without widgets and stand-ins, plus `window` for the content rectangle and `csd`
+- paste: one `standin` request per saved window (a refused one is skipped and its marks go to the
+  canvas), `snapshot::copies` translates and binds, `Board::insert_copies` gives fresh ids, joins
+  arrows and clears the space number, all in one `checkpoint`
+- undo (`history.rs`): a step is the board snapshot plus the placeholders the step created. Undo
+  sends `dismiss` with them and keeps for redo only those driftwm closed (still dormant); redo
+  creates those again with `standin` and rewires their new ids in that step and in every later
+  redo step
+- rebind never takes a title from a stand-in (its title is empty). A binding whose window is gone
+  takes an open window with its app id and title, else the stand-in of its app id nearest to
+  `at`, ties to the lowest id, so the choice is deterministic
+- `session launch` sends driftwm's `Relaunch` for each stand-in whose center is in the space
+  `space tile` would use
+
+## Plan
+
+### Phase 0: groundwork
+
+1. Fork driftwm at the newest tagged release (`v0.21.0`, the version installed on this machine).
+2. Build the fork and run it in the test stack through `PATH`.
+3. Baseline: one run of driftwm's `test` stage. The soak stage is skipped; upstream CI already
+   ran it on the tag, and it wants the machine to itself.
+
+Builds run as `nice -n 19 cargo build -j 8`, a third of the cores, so the desktop stays usable.
+
+### Phase 1: spikes (go or no-go before committing)
+
+| Spike | Question | Pass |
+|---|---|---|
+| S1 | One rectangle anchored to a window, layer `attached`, driven over IPC | No lag in screenshots during window drags and camera pans; covered by a window stacked above; present in a screencast |
+| S2 | Stroke rendering: CPU raster into `MemoryRenderBuffer` versus a GLES shader | Crisp at zoom 1 and 0.5 and at scale 1.5; frame time with 200 items; GPU memory versus the Python version, including a 4000 px diagonal connector |
+| S3 | Note editing through a keyboard intercept with cosmic-text `Editor` | Typing, selection, clipboard paste, focus handback without camera moves |
+| S4 | Draw-on reveal of an elbow connector | Smooth at 60 Hz, CPU back to zero after the animation |
+
+Expectations and fallbacks:
+
+- S2: a CPU buffer per item costs memory in proportion to the item's bounding box (the Python
+  version's problem) and has to be redrawn per zoom. Expected outcome: shaders for strokes and
+  shapes, CPU raster only for text. Fallback if a shader cannot express a kind (freehand):
+  CPU raster clipped to the viewport.
+- S3: if in-compositor editing fails on clipboard paste or focus handback, notes are still drawn
+  by the compositor and their text is edited in a small client popup that sends the result over
+  IPC.
+
+### Spike results (2026-11-23)
+
+All four passed. The spike code is kept for reference in `docs/spike/` (the patch to upstream
+files plus the new files); the fork's working tree now holds the slice 1 implementation instead.
+The note editor in `docs/spike/annotations/notes.rs` is the starting point for slice 3.
+Measured in the test stack: nested winit backend, 1600x900, AMD iGPU.
+
+| Spike | Result |
+|---|---|
+| S1 | Pass. A rectangle attached to a window kept the same pixel offset from it in every captured frame: mid camera animation, during a held pointer drag, and at zoom 0.5. A window stacked above covered it; an `above` item stayed on top; a `below` item was hidden under windows. Present in driftwm's own screencopy (grim inside the stack). |
+| S2 | Pass, shader route. 200 arrows (934 elements) cost 0.50 ms to compose and 0.37 ms to submit per frame while panning at 59 fps, against 0.004 ms and 0.06 ms empty. A 5657 px diagonal is 34 elements and added no GPU memory (56.0 MiB before and after). Idle: zero damaged frames. Crisp at zoom 1, 0.73 and 0.5. The CPU route was not built: its cost is the bounding box times 4 bytes per item (64 MiB for a 4000 px diagonal), the Python version's problem. |
+| S3 | Pass. Typing, shift-selection and replace, Enter, Backspace, Home and End, clipboard paste from a client, and Escape. The focused application received no key while a note was edited and received keys again after Escape; camera and zoom never changed. Typing 20 characters damaged 23 frames; an edited or shown note at rest damages none. A note attached to a window moves with it. |
+| S4 | Pass. An elbow connector and a dashed line drew themselves on over 900 ms (57 damaged frames including the settle), then zero damaged frames. |
+
+How each was built, for Phase 2:
+
+- Strokes: one `PixelShaderElement` per straight piece with a capsule signed-distance shader.
+  A piece whose bounding box would be large (a diagonal) is split so the smaller side of each
+  piece's box is at most 128 px, which keeps fill cost proportional to length. Uniforms carry the
+  arc length at the piece start, so dashes and the reveal front are continuous across pieces and
+  corners. Coordinates are converted the way `border_uniforms_precise` does, from the element's
+  rounded post-zoom rectangle, so pieces meet exactly at fractional zoom.
+- Translucent strokes: each piece subtracts the previous piece's coverage so joints do not
+  double-blend. At fractional zoom a faint mark remains at joints; computing the piece as
+  `coverage(min(d, d_prev)) - coverage(d_prev)` removes it.
+- Arrowheads in the spike are two short stroke pieces (an open chevron). A filled head needs a
+  triangle shader.
+- Reveal: `Annotations::finish_reveals` is called from `tick_window_animations_at`, the tick both
+  backends share, and marks outputs dirty while a reveal runs.
+- Notes: a cosmic-text `Editor` per note, drawn with `Editor::draw` into a `MemoryRenderBuffer`
+  (premultiplied Abgr8888) only when text, cursor or selection change, pushed as the existing
+  `Decoration` element. `driftwm::text` gained one public function, `with_text_engine`, exposing
+  the shared `FontSystem` and `SwashCache`.
+- Keyboard: one branch in the `keyboard.input` filter, after the compositor binding lookups, so
+  bindings keep working while a note is edited. Keyboard focus is not changed; keys are
+  intercepted and their releases suppressed through `suppressed_keys`.
+- Paste: `request_data_device_client_selection` into a pipe, read without blocking by a calloop
+  `Generic` source, capped at 1 MiB, tried for `text/plain;charset=utf-8`, `text/plain`,
+  `UTF8_STRING`, `STRING`.
+- The shader is compiled lazily from `compose_frame`, which avoids a hook in each backend.
+
+Not covered by the spikes, to do in Phase 2:
+
+- key repeat while editing a note (the compositor intercepts the key, so the client-side repeat
+  does not apply; driftwm's `held_action` repeat is the mechanism to extend)
+- copy and cut from a note (`set_data_device_selection` plus `SelectionHandler::send_selection`)
+- pointer hit-testing, clicking into a note, grabs and pick sessions
+- notes rastered at the output scale; the spike rasters at scale 1
+- output scale 1.5 was not run directly (the nested output follows its host's scale); zoom 0.73
+  and 0.5 exercise the same fractional scale path
+- GPU time was not measured, only CPU time per frame; fill is small by construction
+- `driftwm msg screenshot` (the canvas screenshot) builds its own element list at
+  `src/render/mod.rs` line 316 and does not include annotations
+- the frame counters added to `DebugCounters` and `src/backend/winit.rs` are test
+  instrumentation for the nested backend only
+
+Test stack notes:
+
+- VERIFIED on stock driftwm too: in the nested backend every grim capture logs `BAD_SURFACE
+  eglQuerySurface`, and a capture taken while frames are being presented logs `BAD_ALLOC` and
+  `Submit error: ContextLost`. It recovers on the next frame. Not caused by the fork.
+- A GTK text field with keyboard focus damages about 37 frames per second on its own (cursor
+  blink fade), so idle measurements use an empty canvas.
+
+### Phase 2: slices
+
+Each slice goes end to end (core types, compositor drawing and input, daemon command,
+persistence, undo) and is usable when it lands, so the protocol is exercised by its real
+consumer from the first slice:
+
+1. Marks: rectangle, ellipse, underline, frame, freehand; layers; pick sessions; selection, drag
+   and reshape; boards, undo, pen, config and scale. Done 2026-11-23: 22 core, 8 daemon and 7
+   in-compositor unit tests, 33 end-to-end tests. Owed to slice 3: typing a frame's title in place.
+2. Connectors: anchors, the three routes, labels, heads, dash. Done 2026-11-23: 34 core, 8 daemon
+   and 11 in-compositor unit tests, 45 end-to-end tests. Owed to slice 3: typing a label in place.
+3. Notes: drawing, in-place editing, both styles; typing titles and labels in place. Done
+   2026-11-23.
+4. Presenting: laser, lock, hide, fit. Done 2026-11-23: 34 core, 8 daemon and 16 in-compositor
+   unit tests, 58 end-to-end tests.
+
+Compositor parts get in-process fixture tests and pixel tests; the daemon gets unit tests; the
+Python repo's integration tests are ported per slice as black-box tests through
+`QueryAnnotations`.
+
+### Phase 3: switch over
+
+Install the fork as a separate session entry (`driftwm-dev`) next to stock driftwm and Hyprland,
+use it for real recordings, then retire the Python version.
+
+## Risks
+
+| Risk | Mitigation |
+|---|---|
+| The fork is permanent, so every driftwm release needs a rebase | narrow hook surface, rebase routine, stay on tagged releases |
+| A compositor bug ends the whole session | validation and limits on every request, no `unwrap` in the module, proptests on IPC input, daily use in the separate `driftwm-dev` session before it replaces stock driftwm |
+| Frequent driftwm releases (12 between July and late October 2026) conflict with the fork | rebase per release while the diff is small; stay on a tagged release, not `main` |
+| Stroke rendering cost at high item counts | S2 decides the technique; cache per item and zoom bucket |
+| No input-method composition in note editing | accepted; revisit if needed |
+| Building and testing load the machine | builds at low priority on 8 cores; one full test run per milestone, failing modules rerun alone; no soak, load or mutation runs |

@@ -1,0 +1,4 @@
+#!/bin/sh
+cd "$(dirname "$(readlink -f "$0")")" || exit 1
+cargo metadata --format-version 1 --no-deps --offline |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])'

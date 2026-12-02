@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "integration"))
+
+from harness import ROOT, STACK, Daemon, Stack, wait_for
+
+SHOTKIT = Path(os.environ.get("SHOTKIT", ROOT.parents[2] / "shotkit" / "shotkit"))
+INPUT_VERBS = {"move", "click", "down", "up", "drag", "scroll", "key", "type"}
+SPEC_KEYS = {"camera", "zoom", "config", "steps", "window"}
+WINDOW_KEYS = {"title", "size", "color", "at"}
+STEPS = """steps, one argument each (quote it):
+  move|click|down|up|drag|scroll|key|type ...   dev/stack input; waits until driftwm sees the pointer there
+  driftmark ARGS...                              a driftmark command; one that waits for the pointer (a pick)
+                                                 runs on while the next steps give it input, and finishes
+                                                 before the next driftmark step or at the end of do
+  camera X Y [ZOOM]                              view center on the canvas (Y up); waits until it is there
+  place TITLE X Y                                move a window's center to X,Y (Y up); waits until it is there
+  open TITLE [--size WxH] [--color C] [--at X,Y] open a fake window; the camera stays where it was
+  close TITLE                                    close a window; waits until it is gone
+  wait TEXT [--timeout S]                        wait until TEXT appears in the state text (default 5 s)
+  shot NAME [--crop X,Y,W,H [--scale N]] [--compare NAME|PATH]
+{Title} in a step becomes that window's id, for example "driftmark mark rect --window {Editor} ..."."""
+
+
+class Refusal(Exception):
+    pass
+
+
+def number(value):
+    value = round(value, 1)
+    return str(int(value)) if value == int(value) else str(value)
+
+
+def rect_text(rect):
+    x, y, w, h = rect
+    return f"{number(x)},{number(y)} {number(w)}x{number(h)}"
+
+
+def point_text(point):
+    return ",".join(number(v) for v in point)
+
+
+def anchor_text(anchor):
+    (kind, value), = anchor.items()
+    return {"window": f"w{value}", "item": f"#{value}"}.get(kind) or point_text(value)
+
+
+def step_parser(verb):
+    parser = argparse.ArgumentParser(prog=verb, add_help=False)
+    if verb == "open":
+        parser.add_argument("title")
+        parser.add_argument("--size", type=lambda text: tuple(int(v) for v in text.split("x")))
+        parser.add_argument("--color")
+        parser.add_argument("--at", type=lambda text: tuple(int(v) for v in text.split(",")))
+    elif verb == "wait":
+        parser.add_argument("text")
+        parser.add_argument("--timeout", type=float, default=5.0)
+    else:
+        parser.add_argument("name")
+        parser.add_argument("--crop")
+        parser.add_argument("--scale")
+        parser.add_argument("--compare")
+    return parser
+
+
+def load_spec(path):
+    try:
+        spec = tomllib.loads(Path(path).read_text())
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise Refusal(f"cannot read the spec {path}: {error}")
+    unknown = set(spec) - SPEC_KEYS
+    if unknown:
+        raise Refusal(f"unknown spec keys {sorted(unknown)}; a spec has {sorted(SPEC_KEYS)}")
+    for window in spec.get("window", []):
+        if "title" not in window or set(window) - WINDOW_KEYS:
+            raise Refusal(f"a [[window]] takes a title and optionally {sorted(WINDOW_KEYS - {'title'})}, got {window}")
+    return spec
+
+
+class Scene:
+    def __init__(self, name):
+        self.name = name
+        self.stack = Stack(f"scene-{name}")
+        self.home = self.stack.runtime / "daemon"
+        self.shots = Path(tempfile.gettempdir()) / f"driftmark-scene-{name}"
+        self.daemon = None
+        self.pending = []
+
+    def attach(self):
+        try:
+            self.stack.connect()
+        except AssertionError:
+            raise Refusal(f"scene '{self.name}' is not up, start it with: dev/scene up SPEC")
+        self.daemon = Daemon(self.stack, home=self.home)
+        return self
+
+    def up(self, path):
+        spec = load_spec(path)
+        try:
+            self.stack.start()
+        except AssertionError as error:
+            raise Refusal(
+                f"scene '{self.name}' is taken ({error}). Use another name (--name or DRIFTMARK_SCENE), "
+                "or run dev/scene down if the scene is yours"
+            )
+        try:
+            shutil.rmtree(self.shots, ignore_errors=True)
+            self.shots.mkdir(parents=True)
+            self.home.mkdir()
+            self.daemon = Daemon(self.stack, home=self.home, config=spec.get("config")).start()
+            for window in spec.get("window", []):
+                self.open(window["title"], window.get("size"), window.get("color"), window.get("at"))
+            self.stack.camera(*spec.get("camera", (0, 0)), spec.get("zoom", 1.0))
+            self.run(spec.get("steps", []))
+        except BaseException:
+            self.stack.stop()
+            raise
+        print(self.render(self.collect()))
+
+    def down(self):
+        self.stack.stop()
+        print(f"scene '{self.name}' is down")
+
+    def windows(self):
+        return self.stack.windows()
+
+    def window(self, title):
+        windows = self.windows()
+        if title not in windows:
+            raise Refusal(f"no window titled '{title}'; open: {', '.join(windows) or 'none'}")
+        return windows[title]
+
+    def substitute(self, text):
+        windows = self.windows()
+        return re.sub(r"\{([^{}]+)\}", lambda match: str(windows.get(match[1], match[0])), text)
+
+    def open(self, title, size=None, color=None, at=None):
+        if title in self.windows():
+            raise Refusal(f"a window titled '{title}' is already open")
+        view = self.stack.annotate("view")["view"]
+        options = {key: tuple(value) if isinstance(value, list) else value for key, value in
+                   (("size", size), ("color", color), ("at", at)) if value is not None}
+        self.stack.window(title, **options)
+        area = view["area"]
+        self.stack.camera(area["x"] + area["w"] / 2, -(area["y"] + area["h"] / 2), view["zoom"])
+
+    def run(self, steps):
+        try:
+            for text in steps:
+                words = shlex.split(self.substitute(text))
+                if not words:
+                    raise Refusal("an empty step")
+                self.step(text, words)
+        finally:
+            self.finish_picks()
+
+    def step(self, text, words):
+        verb, args = words[0], words[1:]
+        if verb in INPUT_VERBS:
+            self.stack.input(verb, *args)
+        elif verb == "driftmark":
+            self.finish_picks()
+            process = self.daemon.background(*args)
+            if process.poll() is None:
+                self.pending.append((text, process))
+                print(f"{text}: waiting for the pointer")
+            else:
+                self.report(text, process)
+        elif verb == "camera" and len(args) in (2, 3):
+            self.stack.camera(*map(float, args))
+        elif verb == "place" and len(args) == 3:
+            self.stack.move(self.window(args[0]), int(args[1]), int(args[2]))
+        elif verb == "close" and len(args) == 1:
+            self.stack.ipc({"Close": self.window(args[0])})
+            wait_for(lambda: args[0] not in self.windows(), what=f"window {args[0]} to close")
+        elif verb == "open":
+            options = step_parser(verb).parse_args(args)
+            self.open(options.title, options.size, options.color, options.at)
+        elif verb == "wait":
+            options = step_parser(verb).parse_args(args)
+            try:
+                wait_for(lambda: options.text in self.render(self.collect()), timeout=options.timeout)
+            except AssertionError:
+                raise Refusal(f"'{options.text}' did not appear in {options.timeout} s; the state is:\n{self.render(self.collect())}")
+        elif verb == "shot":
+            options = step_parser(verb).parse_args(args)
+            self.shot(options.name, options.crop, options.scale, options.compare)
+        else:
+            raise Refusal(f"cannot run step '{text}'\n{STEPS}")
+
+    def report(self, text, process):
+        out, err = process.communicate(timeout=5)
+        if process.returncode != 0:
+            raise Refusal(f"{text}: {err.strip().removeprefix('driftmark: ')}")
+        print(f"{text}: {json.dumps(json.loads(out), separators=(',', ':')) if out.strip() else 'ok'}")
+
+    def finish_picks(self):
+        while self.pending:
+            text, process = self.pending.pop(0)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.stack.input("key", "Escape")
+                process.communicate(timeout=5)
+                raise Refusal(f"{text}: still waiting for the pointer after the last step, cancelled with Escape")
+            self.report(text, process)
+
+    def path(self, name):
+        return Path(name) if "/" in name or name.endswith(".png") else self.shots / f"{name}.png"
+
+    def shot(self, name, crop=None, scale=None, compare=None):
+        path = self.path(name)
+        command = [STACK, "shot", path]
+        command += ["--crop", crop] if crop else []
+        command += ["--scale", scale] if scale else []
+        command += ["--compare", self.path(compare)] if compare else []
+        result = subprocess.run(command, env=self.stack.host_env, capture_output=True, text=True)
+        if result.returncode > 1 or result.stderr.strip():
+            raise Refusal(result.stderr.strip() or f"dev/stack shot exited {result.returncode}")
+        print("\n".join(filter(None, [str(path), result.stdout.strip()])))
+        return result.returncode
+
+    def sheet(self, names):
+        if names:
+            files = [self.path(name) for name in names]
+        else:
+            files = sorted(
+                (p for p in self.shots.glob("*.png") if not re.search(r"-crop|-diff$|^sheet$", p.stem)),
+                key=lambda p: p.stat().st_mtime,
+            )
+        if not files:
+            raise Refusal(f"no shots in {self.shots}")
+        result = subprocess.run([SHOTKIT, "sheet", self.shots / "sheet.png", *files], capture_output=True, text=True)
+        if result.returncode != 0:
+            raise Refusal(result.stderr.strip())
+        print(result.stdout.strip())
+
+    def collect(self):
+        stack = self.stack
+        view = stack.annotate("view")["view"]
+        area, zoom = view["area"], view["zoom"]
+
+        def placed(bounds):
+            x, y, w, h = bounds["x"], bounds["y"], bounds["w"], bounds["h"]
+            screen = [(x - area["x"]) * zoom, (y - area["y"]) * zoom, w * zoom, h * zoom]
+            visible = screen[0] < view["size"][0] and screen[1] < view["size"][1] and screen[0] + screen[2] > 0 and screen[1] + screen[3] > 0
+            return {"canvas": [x, -y, w, h], "screen": screen, "on_screen": visible}
+
+        windows = []
+        for window in stack.state()["windows"]:
+            info = stack.annotate({"window": {"id": window["id"]}})["window"]["window"]
+            windows.append({
+                "id": window["id"], "title": window["title"], "app_id": window["app_id"],
+                "center": window["position"], **placed(info["rect"]), "focused": window["is_focused"],
+            })
+        try:
+            status, objects = self.daemon.ok("status"), self.daemon.ok("list")["objects"]
+        except AssertionError:
+            status, objects = None, []
+        resolved = stack.resolved()
+        items = []
+        for item in objects:
+            (kind, shape), = item["shape"].items()
+            entry = {
+                "id": item["id"], "kind": item["kind"], "layer": item["layer"],
+                "window": item["window"]["id"] if item["window"] else None,
+                "color": item["color"], "selected": item["selected"], "shown": item["shown"],
+            }
+            if item["id"] in resolved:
+                entry.update(placed(resolved[item["id"]]["bounds"]))
+                ends = resolved[item["id"]]["ends"]
+                if ends:
+                    entry["ends"] = [[x, -y] for x, y in ends]
+            if kind == "note":
+                entry.update(text=shape["text"], style=shape["style"])
+            elif kind == "frame":
+                entry.update(title=shape["title"], around=item["around"], space=shape.get("slot"))
+            elif kind == "connector":
+                entry.update(label=shape["label"], start=anchor_text(shape["from"]), end=anchor_text(shape["to"]))
+            items.append(entry)
+        return {
+            "view": {
+                "camera": [area["x"] + area["w"] / 2 + 0.0, 0.0 - (area["y"] + area["h"] / 2)], "zoom": zoom,
+                "canvas": [area["x"], -area["y"], area["w"], area["h"]], "size": view["size"],
+            },
+            "daemon": status and {key: status[key] for key in (
+                "board", "selection", "picking", "locked", "hide", "laser", "undo", "redo", "warnings")},
+            "windows": windows,
+            "items": items,
+        }
+
+    def render(self, state):
+        view, daemon = state["view"], state["daemon"]
+        lines = [f"camera {point_text(view['camera'])} zoom {number(view['zoom'])}, view {rect_text(view['canvas'])} on the canvas"]
+        if daemon:
+            modes = [mode for mode in ("picking", "locked", "hide", "laser") if daemon[mode]] or ["idle"]
+            lines.append(
+                f"board {daemon['board']}, selection {daemon['selection']}, mode {'+'.join(modes)}, "
+                f"undo {daemon['undo']} redo {daemon['redo']}"
+            )
+            lines += [f"warning: {warning}" for warning in daemon["warnings"]]
+        else:
+            lines.append(f"daemon not running, log: {self.home / 'daemon.log'}")
+        lines.append("windows (id, title, center as place takes it, canvas rect, screen rect):" if state["windows"] else "windows: none")
+        for window in state["windows"]:
+            lines.append(
+                f"  w{window['id']} {json.dumps(window['title'])} center {point_text(window['center'])} "
+                f"canvas {rect_text(window['canvas'])} screen {self.screen_text(window)}{' focused' if window['focused'] else ''}"
+            )
+        lines.append("items (id, kind, layer, color, canvas rect, screen rect):" if state["items"] else "items: none")
+        for item in state["items"]:
+            layer = item["layer"] if item["layer"] != "attached" else "on a closed window" if item["window"] is None else f"on w{item['window']}"
+            parts = [f"  #{item['id']} {item['kind']} {layer} {item['color']}"]
+            if "canvas" in item:
+                parts.append(f"canvas {rect_text(item['canvas'])} screen {self.screen_text(item)}")
+            else:
+                parts.append("hidden (its window is closed)")
+            if "start" in item:
+                parts.append(f"{item['start']} -> {item['end']}")
+            if "ends" in item:
+                parts.append(f"ends {point_text(item['ends'][0])} -> {point_text(item['ends'][1])}")
+            for key in ("text", "title", "label"):
+                if item.get(key):
+                    parts.append(f"{key} {json.dumps(item[key])}")
+            if item.get("around"):
+                parts.append("around " + ",".join("closed" if window is None else f"w{window}" for window in item["around"]))
+            if item.get("space"):
+                parts.append(f"space {item['space']}")
+            if item["selected"]:
+                parts.append("selected")
+            lines.append(" ".join(parts))
+        return "\n".join(lines)
+
+    @staticmethod
+    def screen_text(entry):
+        return rect_text(entry["screen"]) + ("" if entry["on_screen"] else " (off screen)")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="dev/scene",
+        description="Stage a driftwm scene in a nested test stack, act on it, and check the result as text.",
+        epilog="The scene is named by --name or DRIFTMARK_SCENE (default 'default'); its stack instance is "
+               "scene-NAME and its shots go to $TMPDIR/driftmark-scene-NAME.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--name", default=os.environ.get("DRIFTMARK_SCENE", "default"))
+    commands = parser.add_subparsers(dest="command", required=True)
+    p = commands.add_parser("up", help="start the stack, open the spec's windows, start the daemon, run its steps")
+    p.add_argument("spec", help="a TOML spec, see the README")
+    p = commands.add_parser("do", help="run steps in order", epilog=STEPS, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--state", action="store_true", help="print the state after the last step")
+    p.add_argument("steps", nargs="+")
+    p = commands.add_parser("state", help="camera, windows, annotations, selection and mode as text")
+    p.add_argument("--json", action="store_true")
+    p = commands.add_parser("shot", help="screenshot; exit 1 when --compare finds a change")
+    p.add_argument("shot", metavar="NAME", help="a name in the scene's shot folder, or a path ending in .png")
+    p.add_argument("--crop", metavar="X,Y,W,H", help="also cut this screen region out")
+    p.add_argument("--scale", metavar="N", help="enlarge the crop N times")
+    p.add_argument("--compare", metavar="NAME|PATH", help="report the regions changed since that shot")
+    p = commands.add_parser("sheet", help="one contact sheet of the named shots, or of every shot")
+    p.add_argument("names", nargs="*")
+    commands.add_parser("down", help="stop everything the scene started")
+    args = parser.parse_args()
+    sys.stdout.reconfigure(line_buffering=True)
+
+    scene = Scene(args.name)
+    try:
+        if args.command == "up":
+            scene.up(args.spec)
+        elif args.command == "down":
+            scene.down()
+        elif args.command == "sheet":
+            scene.sheet(args.names)
+        elif args.command == "shot":
+            return scene.attach().shot(args.shot, args.crop, args.scale, args.compare)
+        elif args.command == "do":
+            scene.attach().run(args.steps)
+            if args.state:
+                print(scene.render(scene.collect()))
+        else:
+            state = scene.attach().collect()
+            print(json.dumps(state, indent=1) if args.json else scene.render(state))
+    except (Refusal, AssertionError) as error:
+        print(f"scene: {error}", file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(
+            f"scene: driftwm in scene '{args.name}' does not answer ({error}); "
+            f"DRIFTMARK_NESTED={scene.stack.name} {STACK} log shows why, dev/scene down cleans up",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

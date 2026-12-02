@@ -1,0 +1,309 @@
+use serde::{Deserialize, Serialize};
+
+use crate::model::{Anchor, Heads, Id, Item, Point, Rect, Route, Shape, Style};
+use crate::tools::Tool;
+
+pub const MAX_HINT: usize = 200;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Request {
+    Set {
+        items: Vec<Item>,
+    },
+    Select {
+        ids: Vec<Id>,
+    },
+    Ui {
+        scale: f64,
+    },
+    Pick {
+        pick: Pick,
+    },
+    CancelPick,
+    Edit {
+        id: Option<Id>,
+    },
+    Flags {
+        locked: bool,
+    },
+    Laser {
+        on: bool,
+    },
+    Query,
+    Window {
+        id: u64,
+    },
+    Pointer,
+    View,
+    Standin {
+        app_id: String,
+        rect: Rect,
+        #[serde(default)]
+        csd: bool,
+    },
+    Dismiss {
+        ids: Vec<u64>,
+    },
+    Subscribe,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pick {
+    pub token: u64,
+    pub mode: PickMode,
+    pub hint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PickMode {
+    Draw {
+        tool: Tool,
+        style: Style,
+        #[serde(default)]
+        fill: bool,
+    },
+    Connect {
+        style: Style,
+        route: Route,
+        heads: Heads,
+        #[serde(default)]
+        dashed: bool,
+    },
+    Target {
+        items: bool,
+        windows: bool,
+    },
+    Windows,
+    Place {
+        size: [f64; 2],
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Response {
+    Done,
+    Items {
+        items: Vec<Resolved>,
+    },
+    Window {
+        window: Option<WindowRef>,
+    },
+    Pointer {
+        at: Point,
+        window: Option<WindowRef>,
+    },
+    View {
+        output: String,
+        size: [f64; 2],
+        zoom: f64,
+        usable: Rect,
+        area: Rect,
+    },
+    Standin {
+        id: u64,
+    },
+    Dismissed {
+        ids: Vec<u64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Resolved {
+    pub id: Id,
+    pub origin: Option<Point>,
+    pub bounds: Option<Rect>,
+    pub ends: Option<[Point; 2]>,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowRef {
+    pub id: u64,
+    pub app_id: String,
+    pub title: String,
+    pub rect: Rect,
+    #[serde(default)]
+    pub csd: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Picked {
+    Drawn {
+        shape: Shape,
+        window: Option<WindowRef>,
+    },
+    Connected {
+        from: Anchor,
+        to: Anchor,
+    },
+    Item {
+        id: Id,
+    },
+    Window {
+        window: WindowRef,
+    },
+    Windows {
+        windows: Vec<WindowRef>,
+    },
+    Placed {
+        at: Point,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectMode {
+    Replace,
+    Add,
+    Toggle,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    pub id: Id,
+    pub shape: Shape,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Event {
+    Picked { token: u64, picked: Picked },
+    PickCancelled { token: u64 },
+    Clicked { id: Id },
+    Selected { ids: Vec<Id>, mode: SelectMode },
+    Changed { changes: Vec<Change> },
+    Edited { id: Id, text: String },
+    Workspace { name: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Color, Layer, NoteStyle};
+
+    #[test]
+    fn requests_have_a_stable_wire_form() {
+        let request = Request::Set {
+            items: vec![Item {
+                id: 3,
+                layer: Layer::Attached(12),
+                shape: Shape::Underline {
+                    from: [0.0, 1.0],
+                    to: [5.0, 1.0],
+                },
+                style: Style {
+                    color: Color([255, 214, 10, 255]),
+                    width: 4.0,
+                    font_size: 16.0,
+                },
+            }],
+        };
+        let text = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            text,
+            "{\"set\":{\"items\":[{\"id\":3,\"layer\":{\"attached\":12},\"shape\":{\"underline\":{\"from\":[0.0,1.0],\"to\":[5.0,1.0]}},\"style\":{\"color\":\"#ffd60a\",\"width\":4.0,\"font_size\":16.0}}]}}"
+        );
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+        assert_eq!(serde_json::to_string(&Request::Query).unwrap(), "\"query\"");
+        assert_eq!(serde_json::to_string(&Request::View).unwrap(), "\"view\"");
+    }
+
+    #[test]
+    fn placeholder_requests_and_the_place_pick_have_a_stable_wire_form() {
+        let request = Request::Standin {
+            app_id: "org.gnome.TextEditor".into(),
+            rect: Rect::new(10.0, -20.0, 800.0, 600.0),
+            csd: true,
+        };
+        let text = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            text,
+            "{\"standin\":{\"app_id\":\"org.gnome.TextEditor\",\"rect\":{\"x\":10.0,\"y\":-20.0,\"w\":800.0,\"h\":600.0},\"csd\":true}}"
+        );
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+        let place = PickMode::Place {
+            size: [640.0, 480.0],
+        };
+        let text = serde_json::to_string(&place).unwrap();
+        assert_eq!(text, "{\"place\":{\"size\":[640.0,480.0]}}");
+        let placed = Event::Picked {
+            token: 2,
+            picked: Picked::Placed { at: [5.0, 6.0] },
+        };
+        let text = serde_json::to_string(&placed).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), placed);
+        let old = "{\"id\":4,\"app_id\":\"code\",\"title\":\"x\",\"rect\":{\"x\":0.0,\"y\":0.0,\"w\":1.0,\"h\":1.0}}";
+        assert!(!serde_json::from_str::<WindowRef>(old).unwrap().csd);
+    }
+
+    #[test]
+    fn events_round_trip() {
+        let event = Event::Picked {
+            token: 7,
+            picked: Picked::Window {
+                window: WindowRef {
+                    id: 4,
+                    app_id: "code".into(),
+                    title: "main.java".into(),
+                    rect: Rect::new(0.0, 0.0, 800.0, 600.0),
+                    csd: true,
+                },
+            },
+        };
+        let text = serde_json::to_string(&event).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
+    }
+
+    #[test]
+    fn selection_requests_and_events_carry_lists() {
+        let select = Request::Select { ids: vec![2, 5] };
+        let text = serde_json::to_string(&select).unwrap();
+        assert_eq!(text, "{\"select\":{\"ids\":[2,5]}}");
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), select);
+        assert!(serde_json::from_str::<Request>("{\"select\":{\"id\":5}}").is_err());
+
+        let selected = Event::Selected {
+            ids: vec![3],
+            mode: SelectMode::Toggle,
+        };
+        let text = serde_json::to_string(&selected).unwrap();
+        assert_eq!(text, "{\"selected\":{\"ids\":[3],\"mode\":\"toggle\"}}");
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), selected);
+
+        let workspace = Event::Workspace { name: "3".into() };
+        let text = serde_json::to_string(&workspace).unwrap();
+        assert_eq!(text, "{\"workspace\":{\"name\":\"3\"}}");
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), workspace);
+
+        let changed = Event::Changed {
+            changes: vec![
+                Change {
+                    id: 1,
+                    shape: Shape::Note {
+                        at: [4.0, 8.0],
+                        text: "hi".into(),
+                        style: NoteStyle::Code,
+                        lang: Some("rust".into()),
+                    },
+                },
+                Change {
+                    id: 2,
+                    shape: Shape::Underline {
+                        from: [0.0, 0.0],
+                        to: [9.0, 0.0],
+                    },
+                },
+            ],
+        };
+        let text = serde_json::to_string(&changed).unwrap();
+        assert!(
+            text.starts_with("{\"changed\":{\"changes\":[{\"id\":1,"),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), changed);
+    }
+}

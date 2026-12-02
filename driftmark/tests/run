@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+jobs=${DRIFTMARK_JOBS:-8}
+nice -n 19 cargo build --release -j "$jobs"
+nice -n 19 cargo test -q -j "$jobs" -p driftmark-core -p driftmark
+cd tests/integration
+exec python3 -m unittest "${@:-discover}" -v

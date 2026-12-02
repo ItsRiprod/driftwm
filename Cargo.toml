@@ -96,3 +96,19 @@ profile-with-tracy-allocations = ["profile-with-tracy"]
 [profile.release]
 lto = "thin"
 debug = "line-tables-only"
+
+[workspace]
+members = ["driftmark/crates/driftmark-core", "driftmark/crates/driftmark"]
+default-members = [".", "driftmark/crates/driftmark"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+toml = "0.8"

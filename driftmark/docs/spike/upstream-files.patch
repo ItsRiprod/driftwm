@@ -1,0 +1,314 @@
+diff --git a/src/backend/winit.rs b/src/backend/winit.rs
+index b686508..2487c09 100644
+--- a/src/backend/winit.rs
++++ b/src/backend/winit.rs
+@@ -251,8 +251,10 @@ pub fn init_winit(
+             }
+             let submit_damage = match backend.bind() {
+                 Ok((renderer, mut framebuffer)) => {
++                    let frame_start = std::time::Instant::now();
+                     let all_elements =
+                         crate::render::compose_frame(data, renderer, &output, cursor_elements);
++                    let composed = frame_start.elapsed();
+                     let damage = match damage_tracker.render_output(
+                         renderer,
+                         &mut framebuffer,
+@@ -266,6 +268,12 @@ pub fn init_winit(
+                             None
+                         }
+                     };
++                    let rendered = frame_start.elapsed() - composed;
++                    data.frame_stats[0] += 1;
++                    data.frame_stats[1] += u64::from(damage.is_some());
++                    data.frame_stats[2] += composed.as_micros() as u64;
++                    data.frame_stats[3] += rendered.as_micros() as u64;
++                    data.frame_stats[4] = all_elements.len() as u64;
+                     crate::render::render_screencopy(data, renderer, &output, &all_elements);
+                     crate::render::render_capture_frames(data, renderer, &output, &all_elements);
+                     crate::render::render_toplevel_captures(data, renderer);
+diff --git a/src/input/keyboard.rs b/src/input/keyboard.rs
+index 9210f38..c4497da 100644
+--- a/src/input/keyboard.rs
++++ b/src/input/keyboard.rs
+@@ -166,6 +166,12 @@ impl DriftWm {
+                     return FilterResult::Intercept(Some(action.clone()));
+                 }
+ 
++                if state.annotations.editing.is_some() {
++                    state.suppressed_keys.insert(keycode_u32);
++                    state.note_key(modifiers, sym);
++                    return FilterResult::Intercept(None);
++                }
++
+                 // Enter over a focused suspended window relaunches it (bindings
+                 // above keep precedence). Suppress the release too so the
+                 // adopted client never sees a stray key-up. (The release path
+diff --git a/src/ipc/client.rs b/src/ipc/client.rs
+index afc51fd..3c405a4 100644
+--- a/src/ipc/client.rs
++++ b/src/ipc/client.rs
+@@ -622,6 +622,7 @@ fn print_response(response: Response) {
+         Response::Camera { x, y } => println!("{x} {y}"),
+         Response::Zoom(zoom) => println!("{zoom}"),
+         Response::Layout(layout) => println!("{layout}"),
++        Response::Text(text) => println!("{text}"),
+         Response::Cursor { x, y, output } => println!("{x} {y} {output}"),
+         Response::Focused(Some(w)) => {
+             println!("#{} {}", w.id, w.app_id.as_deref().unwrap_or("(no app_id)"))
+diff --git a/src/ipc/mod.rs b/src/ipc/mod.rs
+index 36ad97d..a7c0d7e 100644
+--- a/src/ipc/mod.rs
++++ b/src/ipc/mod.rs
+@@ -264,6 +264,13 @@ pub(crate) fn dispatch(request: Request, state: &mut DriftWm) -> Reply {
+     }
+ 
+     match request {
++        Request::Annotations { set } => state.annotations.set(set).map(|()| Response::Ok),
++        Request::AnnotationEdit(id) => state.annotations.edit(id).map(|()| Response::Ok),
++        Request::AnnotationText(id) => state
++            .annotations
++            .note_text(id)
++            .map(Response::Text)
++            .ok_or_else(|| format!("item {id} is not a note")),
+         Request::Camera(arg) => cmd_camera(arg, state),
+         Request::Zoom(arg) => cmd_zoom(arg, state),
+         Request::Layout { short } => cmd_layout(short, state),
+@@ -293,7 +300,9 @@ pub(crate) fn dispatch(request: Request, state: &mut DriftWm) -> Reply {
+ fn is_mutating(request: &Request) -> bool {
+     matches!(
+         request,
+-        Request::Camera(Some(_))
++        Request::Annotations { .. }
++            | Request::AnnotationEdit(_)
++            | Request::Camera(Some(_))
+             | Request::Zoom(Some(_))
+             | Request::Focus(Some(_))
+             | Request::Move { to: Some(_), .. }
+diff --git a/src/ipc/protocol.rs b/src/ipc/protocol.rs
+index 9e402cd..6765294 100644
+--- a/src/ipc/protocol.rs
++++ b/src/ipc/protocol.rs
+@@ -22,6 +22,11 @@ pub enum WindowSelector {
+ /// when `None` and write when `Some`.
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub enum Request {
++    Annotations {
++        set: Vec<crate::annotations::Item>,
++    },
++    AnnotationEdit(Option<u64>),
++    AnnotationText(u64),
+     /// Coordinates are the viewport center, Y-up.
+     Camera(Option<(f64, f64)>),
+     /// Set value is clamped to the supported range (out to fit-all, in to native
+@@ -193,6 +198,7 @@ pub enum Response {
+         x: f64,
+         y: f64,
+     },
++    Text(String),
+     Ok,
+ }
+ 
+diff --git a/src/main.rs b/src/main.rs
+index f75f748..a0246e7 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,3 +1,4 @@
++mod annotations;
+ mod backend;
+ mod decorations;
+ mod grabs;
+diff --git a/src/render/mod.rs b/src/render/mod.rs
+index d1f9374..fe4a60e 100644
+--- a/src/render/mod.rs
++++ b/src/render/mod.rs
+@@ -1,3 +1,4 @@
++mod annotations;
+ mod background;
+ mod blur;
+ mod capture;
+@@ -741,6 +742,8 @@ pub fn compose_frame(
+         state.dnd_icon = None;
+     }
+ 
++    annotations::prepare(state, renderer);
++
+     if state.session_lock.renders_lock_frame() {
+         // No blur draws in a lock frame, and the eviction sweep that frees it
+         // sits past this return — so a lock would otherwise hold every blurred
+@@ -1247,6 +1250,27 @@ pub fn compose_frame(
+         } else {
+             &mut zoomed_normal
+         };
++        if let Some(id) = element_id
++            && let Some(shader) = state.render.border_shader.clone()
++        {
++            annotations::push_attached(
++                target,
++                &mut state.annotations,
++                id,
++                &annotations::Placement {
++                    origin: render_loc + geom_loc.to_f64(),
++                    zoom,
++                    animation: window_animation,
++                },
++                &mut annotations::View {
++                    renderer,
++                    border_shader: &shader,
++                    output_name: &name,
++                    scale,
++                    now: std::time::Instant::now(),
++                },
++            );
++        }
+         let elem_start = target.len();
+         let mut shadow_count = 0usize;
+ 
+@@ -1811,10 +1835,35 @@ pub fn compose_frame(
+     // Prefix offsets locate each group in all_elements for blur insertion. The
+     // closing bucket sits between pinned and normal, so `normal_prefix` counts
+     // it and the normal windows' blur indices stay correct.
++    let (annotations_above, annotations_below) = if output_fullscreen {
++        (Vec::new(), Vec::new())
++    } else {
++        (
++            annotations::layer_elements(
++                state,
++                renderer,
++                output,
++                crate::annotations::Layer::Above,
++                camera,
++                zoom,
++                scale,
++            ),
++            annotations::layer_elements(
++                state,
++                renderer,
++                output,
++                crate::annotations::Layer::Below,
++                camera,
++                zoom,
++                scale,
++            ),
++        )
++    };
+     let overlay_prefix = cursor_elements.len();
+     let top_prefix = overlay_prefix + overlay_elements.len();
+     let pinned_prefix = top_prefix + top_elements.len();
+-    let normal_prefix = pinned_prefix + zoomed_pinned.len() + zoomed_closing.len();
++    let normal_prefix =
++        pinned_prefix + zoomed_pinned.len() + zoomed_closing.len() + annotations_above.len();
+     let widget_prefix = normal_prefix + zoomed_normal.len() + canvas_layer_elements.len();
+ 
+     // Layer surfaces first (front-to-back), then windows.
+@@ -1829,9 +1878,11 @@ pub fn compose_frame(
+             + top_elements.len()
+             + zoomed_pinned.len()
+             + zoomed_closing.len()
++            + annotations_above.len()
+             + zoomed_normal.len()
+             + canvas_layer_elements.len()
+             + zoomed_widgets.len()
++            + annotations_below.len()
+             + bottom_elements.len()
+             + outline_elements.len()
+             + bg_elements.len()
+@@ -1849,9 +1900,11 @@ pub fn compose_frame(
+     all_elements.extend(top_elements);
+     all_elements.extend(zoomed_pinned);
+     all_elements.extend(zoomed_closing);
++    all_elements.extend(annotations_above);
+     all_elements.extend(zoomed_normal);
+     all_elements.extend(canvas_layer_elements);
+     all_elements.extend(zoomed_widgets);
++    all_elements.extend(annotations_below);
+     all_elements.extend(bottom_elements);
+     all_elements.extend(outline_elements);
+     all_elements.extend(bg_elements);
+diff --git a/src/render/shaders.rs b/src/render/shaders.rs
+index 366caaa..c32a9b0 100644
+--- a/src/render/shaders.rs
++++ b/src/render/shaders.rs
+@@ -492,13 +492,10 @@ fn border_uniforms_precise(
+ /// content rect the border wraps; the border element extends
+ /// `border_width_logical` outside it on every side.
+ #[allow(clippy::too_many_arguments)]
+-pub(super) fn push_border_element(
++pub(super) fn push_border_element<K: Eq + std::hash::Hash>(
+     target: &mut Vec<OutputRenderElements>,
+-    cache: &mut std::collections::HashMap<
+-        crate::decorations::DecorationKey,
+-        crate::state::BorderCacheEntry,
+-    >,
+-    surface_id: crate::decorations::DecorationKey,
++    cache: &mut std::collections::HashMap<K, crate::state::BorderCacheEntry>,
++    surface_id: K,
+     shader: &GlesPixelProgram,
+     inner_logical: Rectangle<f64, Logical>,
+     inner_radius_logical: f32,
+diff --git a/src/state/init.rs b/src/state/init.rs
+index ac424f3..5486264 100644
+--- a/src/state/init.rs
++++ b/src/state/init.rs
+@@ -297,6 +297,8 @@ impl DriftWm {
+             pending_ssd: HashSet::new(),
+             decoration_scale: 1,
+             render: RenderCache::new(),
++            annotations: Default::default(),
++            frame_stats: [0; 5],
+             window_animations: Default::default(),
+             closing_snapshots: Vec::new(),
+             standin_fades: Vec::new(),
+diff --git a/src/state/mod.rs b/src/state/mod.rs
+index 4ee2e30..89c6c79 100644
+--- a/src/state/mod.rs
++++ b/src/state/mod.rs
+@@ -718,6 +718,8 @@ pub struct DriftWm {
+     /// (downscaling stays crisp; only upscaling blurs).
+     pub decoration_scale: i32,
+     pub render: RenderCache,
++    pub annotations: crate::annotations::Annotations,
++    pub frame_stats: [u64; 5],
+     /// Per-window open/close/move/resize/fullscreen animation bookkeeping,
+     /// keyed by stable `ElementId`. Render-only; the stage stays authoritative.
+     pub(crate) window_animations: window_animation::WindowAnimations,
+@@ -1407,6 +1409,11 @@ impl DriftWm {
+     /// interface.
+     pub fn debug_counters(&self) -> BTreeMap<String, usize> {
+         [
++            ("frames", self.frame_stats[0] as usize),
++            ("frames_damaged", self.frame_stats[1] as usize),
++            ("compose_us", self.frame_stats[2] as usize),
++            ("render_us", self.frame_stats[3] as usize),
++            ("elements", self.frame_stats[4] as usize),
+             ("stage_entries", self.stage.windows().len()),
+             ("stage_focus_history", self.stage.focus_history().len()),
+             ("stage_fullscreen", self.stage.fullscreen_entries().count()),
+diff --git a/src/state/window_animation_driver.rs b/src/state/window_animation_driver.rs
+index 1f09626..0cebd85 100644
+--- a/src/state/window_animation_driver.rs
++++ b/src/state/window_animation_driver.rs
+@@ -712,6 +712,9 @@ impl DriftWm {
+     /// Advance every window animation, closing snapshot, and adoption fade.
+     /// `now` is injectable so tests drive endpoint-hold deadlines deterministically.
+     pub(crate) fn tick_window_animations_at(&mut self, dt: Duration, now: Instant) {
++        if self.annotations.finish_reveals(now) {
++            self.mark_all_dirty();
++        }
+         let speed = self.config.effects.animation_speed;
+         let frame_factor = 1.0 - (1.0 - speed).powf(dt.as_secs_f64() * 60.0);
+ 
+diff --git a/src/text.rs b/src/text.rs
+index d1f4cd3..694684f 100644
+--- a/src/text.rs
++++ b/src/text.rs
+@@ -99,6 +99,10 @@ fn with_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> Option<R> {
+ /// finishes, and on systems with no fonts installed (hermetic build sandboxes);
+ /// shaping in that state panics ("no default font found") deep inside
+ /// cosmic-text, so the public functions below short-circuit instead.
++pub fn with_text_engine<R>(f: impl FnOnce(&mut FontSystem, &mut SwashCache) -> R) -> Option<R> {
++    with_font_system(|fs| SWASH_CACHE.with_borrow_mut(|cache| f(fs, cache)))
++}
++
+ fn fonts_available() -> bool {
+     with_font_system(|fs| fs.db().faces().next().is_some()).unwrap_or(false)
+ }

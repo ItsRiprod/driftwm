@@ -1,0 +1,14 @@
+[package]
+name = "driftmark"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+driftmark-core = { path = "../driftmark-core" }
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+toml.workspace = true
+libc = "0.2"
