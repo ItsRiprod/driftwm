@@ -38,6 +38,7 @@ mod focus_center;
 mod focus_nearest;
 mod focus_placement;
 mod focus_timing;
+mod focus_warp;
 mod frame_space;
 mod fullscreen_centering;
 mod fullscreen_exit_cost;

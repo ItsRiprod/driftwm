@@ -23,6 +23,12 @@ Default: `false`
 
 Keyboard focus follows the pointer onto windows, also when a pan or zoom slides a window under a resting cursor; navigation actions keep the focus they set. Empty canvas keeps focus; click it to unfocus.
 
+### `focus_warps_pointer`
+
+Default: `false`
+
+The pointer follows keyboard focus: when focus moves to another window by keyboard, IPC, activation, a new window or a close, the cursor jumps to the center of that window where it lands on screen, onto its monitor if needed. Focus set by the pointer (hover, a click, touch, a mouse binding) never moves it, and neither does focus that lands while a drag or other pointer grab is active.
+
 ### `focus_placement`
 
 Default: `"center"`

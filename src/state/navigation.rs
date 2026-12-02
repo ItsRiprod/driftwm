@@ -272,7 +272,7 @@ impl DriftWm {
     /// The frame a minimal reveal brings into view: sized as configured, not
     /// as committed, the way the park measures it, so a window riding an
     /// unacked configure lands where it is about to be.
-    fn reveal_frame(&self, element: &StageWindow) -> Option<SnapRect> {
+    pub(super) fn reveal_frame(&self, element: &StageWindow) -> Option<SnapRect> {
         let loc = self.stage.position_of(element)?;
         let chrome = self.element_chrome(element);
         let size = match element {

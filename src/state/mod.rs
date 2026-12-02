@@ -1138,6 +1138,9 @@ pub struct DriftWm {
     /// the cursor is unaffected. The pull also declines while touch hides the
     /// cursor, regardless of this flag.
     pub hover_follows_camera: bool,
+    pub pointer_drives_focus: bool,
+    pub focus_warp_crosses: bool,
+    pub pending_focus_warp: Option<(WlSurface, bool)>,
     /// wl_surface commits since the last rendered frame. Tracy diagnostic
     /// counter (plotted as `frame.commits`); sampled and reset on every
     /// render_frame, so it's only meaningful on a single-output profiling
@@ -1431,6 +1434,7 @@ impl DriftWm {
         self.refresh_window_outputs();
         self.popups.cleanup();
         self.sweep_deferred_adoptions();
+        self.apply_pending_focus_warp();
         self.refresh_pointer_focus();
         self.display_handle.flush_clients().ok();
     }

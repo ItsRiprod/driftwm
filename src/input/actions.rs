@@ -172,6 +172,7 @@ impl DriftWm {
     }
 
     pub fn execute_action(&mut self, action: &Action) {
+        self.focus_warp_crosses = true;
         // A non-cycle action from any input source ends an in-progress Alt-Tab
         // cycle here, committing the selection before it runs. CycleWindows
         // itself is exempt so stepping deeper keeps working.

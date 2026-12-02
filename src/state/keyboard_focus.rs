@@ -6,13 +6,19 @@
 //! this is the decision half.
 
 use smithay::desktop::{PopupPointerGrab, PopupUngrabStrategy, Window};
+use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::SERIAL_COUNTER;
+use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Size};
 use smithay::wayland::seat::WaylandFocus;
 
+use driftwm::canvas::{CanvasPos, ScreenPos, canvas_to_screen, screen_to_canvas};
+use driftwm::layout::snap::SnapRect;
 use driftwm::window_ext::WindowExt;
 
-use super::{DriftWm, FocusIntent, FocusTarget, StageWindow, SuspendedId};
+use super::fit::snap_rect_at;
+use super::{
+    DriftWm, FocusIntent, FocusTarget, StageWindow, SuspendedId, output_logical_size, output_state,
+};
 
 impl DriftWm {
     /// Innermost modal descendant for focus redirect. Chases modal chains
@@ -116,7 +122,16 @@ impl DriftWm {
         {
             return;
         }
-        self.set_focus_intent(target.map(FocusIntent::Surface));
+        let intent = target.map(FocusIntent::Surface);
+        if self.window_focus != intent {
+            self.pending_focus_warp = match &intent {
+                Some(FocusIntent::Surface(t)) if !self.pointer_drives_focus => {
+                    Some((t.0.clone(), self.focus_warp_crosses))
+                }
+                _ => None,
+            };
+        }
+        self.set_focus_intent(intent);
         // Unconditional, `None` included: only `clear_focus_to_empty_canvas` means
         // "blank slate" — a flag surviving an incidental clear would silently kill
         // the fallback for the rest of the session.
@@ -124,6 +139,103 @@ impl DriftWm {
         // An explicit window focus supersedes any on-demand layer focus.
         self.on_demand_layer = None;
         self.update_keyboard_focus(serial);
+    }
+
+    pub(crate) fn pointer_follows(&mut self, window: &Window) {
+        if self.focused_window().as_ref() == Some(window) {
+            self.pending_focus_warp = window
+                .wl_surface()
+                .map(|surface| (surface.into_owned(), false));
+        }
+    }
+
+    pub(crate) fn apply_pending_focus_warp(&mut self) {
+        self.focus_warp_crosses = false;
+        let Some((surface, crosses)) = self.pending_focus_warp.take() else {
+            return;
+        };
+        if !self.config.focus_warps_pointer || self.session_lock.is_locked() {
+            return;
+        }
+        let pointer = self.seat.get_pointer().unwrap();
+        if pointer.is_grabbed() {
+            return;
+        }
+        let Some(window) = self.window_for_surface(&surface) else {
+            return;
+        };
+        if self.focus_root_window().as_ref() != Some(&window) {
+            return;
+        }
+        let Some((output, landing)) = self.focus_warp_landing(&window, crosses) else {
+            return;
+        };
+        let (camera, zoom) = {
+            let os = output_state(&output);
+            (os.camera, os.zoom)
+        };
+        if self.active_output().as_ref() == Some(&output) {
+            let cursor = canvas_to_screen(CanvasPos(pointer.current_location()), camera, zoom).0;
+            if landing.contains(cursor) {
+                return;
+            }
+        }
+        let center = landing.loc + landing.size.downscale(2.0).to_point();
+        self.focused_output = Some(output);
+        self.warp_pointer(screen_to_canvas(ScreenPos(center), camera, zoom).0);
+        self.hover_follows_camera = false;
+    }
+
+    fn focus_warp_landing(
+        &self,
+        window: &Window,
+        crosses: bool,
+    ) -> Option<(Output, Rectangle<f64, Logical>)> {
+        let active = self.active_output();
+        let reachable = |output: &Output| crosses || active.as_ref() == Some(output);
+        let on_screen = |output: &Output, rect: SnapRect| {
+            let rect = Rectangle::new(
+                Point::from((rect.x_low, rect.y_low)),
+                Size::from((rect.x_high - rect.x_low, rect.y_high - rect.y_low)),
+            );
+            rect.intersection(Rectangle::from_size(output_logical_size(output).to_f64()))
+        };
+        if let Some(output) = window
+            .wl_surface()
+            .and_then(|s| self.find_fullscreen_output_for_surface(&s))
+        {
+            let screen = Rectangle::from_size(output_logical_size(&output).to_f64());
+            return reachable(&output).then_some((output, screen));
+        }
+        let chrome = self.element_chrome(window);
+        if let Some(site) = self.stage.pin_of(window) {
+            let output = self.output_by_name(&site.output)?;
+            let frame = snap_rect_at(
+                site.screen_pos,
+                window.geometry().size,
+                chrome.bar,
+                chrome.border,
+            );
+            return on_screen(&output, frame)
+                .filter(|_| reachable(&output))
+                .map(|visible| (output, visible));
+        }
+        let frame = self.reveal_frame(&StageWindow::Client(window.clone()))?;
+        active
+            .clone()
+            .into_iter()
+            .chain(self.space.outputs().cloned())
+            .filter(|output| reachable(output) && !self.is_output_fullscreen(output))
+            .find_map(|output| {
+                let (camera, zoom) = self.landing_view_on(&output);
+                let screen = SnapRect {
+                    x_low: (frame.x_low - camera.x) * zoom,
+                    x_high: (frame.x_high - camera.x) * zoom,
+                    y_low: (frame.y_low - camera.y) * zoom,
+                    y_high: (frame.y_high - camera.y) * zoom,
+                };
+                on_screen(&output, screen).map(|visible| (output, visible))
+            })
     }
 
     /// Clear focus because the user clicked bare canvas — a deliberate blank

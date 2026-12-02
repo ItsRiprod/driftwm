@@ -571,6 +571,7 @@ fn suspended_focused_info(state: &DriftWm, id: SuspendedId) -> Option<protocol::
 }
 
 fn cmd_focus(arg: Option<WindowSelector>, state: &mut DriftWm) -> Reply {
+    state.focus_warp_crosses = true;
     let Some(selector) = arg else {
         // Report the focused window, preferring a live client and falling back
         // to a focused suspended stand-in.
@@ -762,6 +763,7 @@ fn cmd_move(window: Option<WindowSelector>, to: Option<(i32, i32)>, state: &mut 
             // focus; a selector can reach any window. Widgets never activate.
             let activate = state.focused_window().as_ref() == Some(&window) && !window.is_widget();
             state.map_window_to_rule_point(&window, x, y, activate);
+            state.pointer_follows(&window);
             // `stage.map` always raises and nothing re-asserts stacking until
             // the next raise. The render buckets keep a widget painted below
             // windows either way, but the input hit-tests walk raw stage order.
@@ -848,6 +850,9 @@ fn cmd_resize(
     // Absolute: this rect is the whole answer, so there is no promise for a later
     // call to reconcile against.
     state.resize_element_to(&element, Size::from((width, height)), loc, raise, None);
+    if let StageWindow::Client(window) = &element {
+        state.pointer_follows(window);
+    }
     let echo = chrome.frame_size(Size::from((width, height)));
     Ok(Response::Size {
         width: echo.w,

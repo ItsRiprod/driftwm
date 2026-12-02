@@ -18,6 +18,14 @@
 # # they set. Empty canvas keeps focus; click it to unfocus.
 # focus_follows_mouse = false
 
+# # The pointer follows keyboard focus: when focus moves to another window by
+# # keyboard, IPC, activation, a new window or a close, the cursor jumps to the
+# # center of that window where it lands on screen, onto its monitor if needed.
+# # Focus set by the pointer (hover, a click, touch, a mouse binding) never
+# # moves it, and neither does focus that lands while a drag or other pointer
+# # grab is active.
+# focus_warps_pointer = false
+
 # # Where navigation parks a window within the usable area (the screen minus
 # # panels): "center", "top", "bottom", "left", "right", "top-left",
 # # "top-right", "bottom-left" or "bottom-right". An edge or corner keeps the

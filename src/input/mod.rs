@@ -484,6 +484,24 @@ impl DriftWm {
             self.tap.taint();
         }
 
+        let pointer_driven = matches!(
+            event,
+            InputEvent::PointerMotion { .. }
+                | InputEvent::PointerMotionAbsolute { .. }
+                | InputEvent::PointerButton { .. }
+                | InputEvent::PointerAxis { .. }
+                | InputEvent::TouchDown { .. }
+                | InputEvent::TouchMotion { .. }
+                | InputEvent::TouchUp { .. }
+                | InputEvent::TouchCancel { .. }
+                | InputEvent::TouchFrame { .. }
+                | InputEvent::TabletToolAxis { .. }
+                | InputEvent::TabletToolProximity { .. }
+                | InputEvent::TabletToolTip { .. }
+                | InputEvent::TabletToolButton { .. }
+        );
+        let drives_focus = self.pointer_drives_focus || pointer_driven;
+        let outer = std::mem::replace(&mut self.pointer_drives_focus, drives_focus);
         match event {
             InputEvent::Keyboard { event } => self.on_keyboard::<I>(event),
             InputEvent::PointerMotion { event } => self.on_pointer_motion_relative::<I>(event),
@@ -511,6 +529,7 @@ impl DriftWm {
             InputEvent::TabletToolButton { event } => self.on_tablet_tool_button::<I>(event),
             _ => {}
         }
+        self.pointer_drives_focus = outer;
     }
 
     /// Whether any suspended stand-in is on the stage — gates the per-motion
@@ -1078,7 +1097,9 @@ impl DriftWm {
     /// it to make focus current at that boundary; nothing calls it *because*
     /// it changed the scene.
     pub(crate) fn refresh_pointer_focus(&mut self) {
+        let outer = std::mem::replace(&mut self.pointer_drives_focus, true);
         self.repick_pointer_focus();
+        self.pointer_drives_focus = outer;
         self.release_stranded_constraint();
     }
 
