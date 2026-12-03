@@ -1502,9 +1502,7 @@ fn a_touch_pinch_in_flight_goes_inert_once_fullscreen_locks_the_zoom() {
         true,
     );
 
-    // A pinch-IN (fingers converging): `MAX_ZOOM` is 1.0 (the canvas's "actual
-    // pixels" ceiling), so a spreading pinch from zoom 1.0 clamps away to
-    // nothing — only a contraction can show a real, observable zoom change here.
+    // A pinch-IN (fingers converging).
     touch_down(&mut f, Point::from((300.0, 500.0)), 0);
     touch_down(&mut f, Point::from((900.0, 500.0)), 1);
     // A real pinch, still pre-fullscreen — proves the rig actually drives the
@@ -1526,10 +1524,13 @@ fn a_touch_pinch_in_flight_goes_inert_once_fullscreen_locks_the_zoom() {
     let parked_camera = f.state().camera();
     let parked_zoom = f.state().zoom();
 
-    touch_motion(&mut f, Point::from((540.0, 500.0)), 0);
-    touch_motion(&mut f, Point::from((660.0, 500.0)), 1);
-    touch_motion(&mut f, Point::from((570.0, 500.0)), 0);
-    touch_motion(&mut f, Point::from((630.0, 500.0)), 1);
+    // Offsets from the parked camera: the pinch above moved it, so fixed canvas
+    // points would land wherever that left them, possibly off screen.
+    let parked_at = |x: f64| parked_camera + Point::from((x, 500.0));
+    touch_motion(&mut f, parked_at(540.0), 0);
+    touch_motion(&mut f, parked_at(660.0), 1);
+    touch_motion(&mut f, parked_at(570.0), 0);
+    touch_motion(&mut f, parked_at(630.0), 1);
     assert_eq!(
         f.state().zoom(),
         parked_zoom,
@@ -1605,7 +1606,7 @@ fn arming_a_zoom_target_on_a_fullscreen_output_gets_cleared_not_ignored() {
     f.state().enter_fullscreen(&window, Some(output.clone()));
 
     // `zoom_to_anchored` arms targets without consulting fullscreen; only the
-    // eventual camera/zoom write is guarded. Zooming out since `MAX_ZOOM` is 1.0.
+    // eventual camera/zoom write is guarded.
     f.state().zoom_to_anchored(0.5);
     assert!(
         f.state().zoom_target().is_some(),

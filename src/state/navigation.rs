@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use crate::surface_tree::focus_belongs_to_window;
 use driftwm::canvas::{
-    CanvasPos, ScreenPos, canvas_to_screen, closest_point_on_rect, leading_edge_camera,
-    minimal_reveal_camera, screen_to_canvas,
+    CanvasPos, Chrome, ScreenPos, canvas_to_screen, closest_point_on_rect, leading_edge_camera,
+    minimal_reveal_camera, screen_to_canvas, zoom_to_fit,
 };
 use driftwm::layout::snap::SnapRect;
 use driftwm::window_ext::WindowExt;
@@ -15,7 +15,7 @@ use smithay::{
         calloop::timer::{TimeoutAction, Timer},
         wayland_server::{Resource, protocol::wl_surface::WlSurface},
     },
-    utils::{IsAlive, Logical, Point},
+    utils::{IsAlive, Logical, Point, Rectangle, Size},
     wayland::seat::WaylandFocus,
 };
 
@@ -50,8 +50,9 @@ const IN_VIEW_NOISE: f64 = 1e-6;
 /// never inherits a centering policy it didn't choose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavZoom {
-    /// Bring the window to the `focus_placement` point, animating zoom to 1.0 —
-    /// an intentional navigation to a specific window.
+    /// Bring the window to the `focus_placement` point, animating to the zoom
+    /// that shows it whole, never past native — an intentional navigation to a
+    /// specific window.
     Reset,
     /// Bring the window to the `focus_placement` point, leaving the zoom alone:
     /// the current one, or the one a zoom animation is heading to. Directional
@@ -71,7 +72,7 @@ impl NavZoom {
         if reset_zoom { Self::Reset } else { Self::Keep }
     }
 
-    /// Whether plain centering under this policy lands at zoom 1.0. Matched
+    /// Whether plain centering under this policy fits the window. Matched
     /// exhaustively rather than as "not `Keep`" so a variant added later has to
     /// answer here: silently defaulting to resetting would also route suspended
     /// stand-ins to `center_on_suspended(id, true)` with nothing from the
@@ -363,45 +364,58 @@ impl DriftWm {
                     vc,
                 )
             } else {
-                let target_zoom = self.navigation_target_zoom(output, zoom.resets_zoom());
-
                 // An element off the stage has no canvas point to aim at, and the origin
                 // is not a stand-in for one — the adopt's compound remove + replace
                 // leaves a window there for the length of two statements.
                 let Some(window_loc) = self.stage.position_of(window) else {
                     return;
                 };
-                // Configured, not committed: the align point is size-derived, so a
-                // navigation riding an unacked configure would otherwise land
-                // mis-aligned by half the size delta.
+                // Configured, not committed: the align point and the fit zoom are
+                // size-derived, so a navigation riding an unacked configure would
+                // otherwise land mis-aligned by half the size delta.
                 let window_size = super::configured_window_size(window);
+                let chrome = self.element_chrome(window);
+                let target_zoom = self.navigation_target_zoom(
+                    output,
+                    zoom.resets_zoom().then_some((chrome, window_size)),
+                );
                 let window_center = self.window_visual_center(window).unwrap_or_else(|| {
                     Point::from((
                         window_loc.x as f64 + window_size.w as f64 / 2.0,
                         window_loc.y as f64 + window_size.h as f64 / 2.0,
                     ))
                 });
-                let align = self.align_point_on(
-                    output,
-                    self.element_chrome(window),
-                    window_size,
-                    target_zoom,
-                );
+                let align = self.align_point_on(output, chrome, window_size, target_zoom);
                 (target_zoom, window_center, align)
             };
 
         self.set_camera_anchor(output, anchor_canvas, anchor_screen, target_zoom);
     }
 
-    /// The zoom a navigation animates to on `output`: 1.0 when `reset_zoom`
-    /// (intentional navigation), else the zoom the view is heading to. The
-    /// live zoom would stop a zoom animation where this frame caught it.
-    pub(crate) fn navigation_target_zoom(&self, output: &Output, reset_zoom: bool) -> f64 {
-        if reset_zoom {
-            1.0
-        } else {
-            self.landing_view_on(output).1
-        }
+    /// The zoom a navigation animates to on `output`. `reset` names the chrome
+    /// and content size of the element an intentional navigation lands on, and
+    /// picks the zoom that shows it whole, never past native. Without it, the
+    /// zoom the view is heading to: the live zoom would stop a zoom animation
+    /// where this frame caught it.
+    pub(crate) fn navigation_target_zoom(
+        &self,
+        output: &Output,
+        reset: Option<(Chrome, Size<i32, Logical>)>,
+    ) -> f64 {
+        let Some((chrome, content)) = reset else {
+            return self.landing_view_on(output).1;
+        };
+        // Bar and content edge on the usable edge, as `fit_window` frames it, so
+        // a window fitted at native lands back at native instead of a border's
+        // width below it. Floored at `zoom_interact_min` so the window landed on
+        // takes input: below it a pick would re-pick instead of reaching it.
+        let shown = Size::from((content.w, content.h + chrome.bar));
+        zoom_to_fit(
+            Rectangle::from_size(shown),
+            self.usable_area_on(output).size,
+            0.0,
+        )
+        .max(self.config.zoom_interact_min)
     }
 
     /// Arm a completed-click auto-navigate for `window` at press time. No-op

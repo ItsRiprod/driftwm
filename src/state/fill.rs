@@ -333,11 +333,10 @@ impl DriftWm {
         }
         // `viewport_bounds` came out of two `screen_to_canvas` calls, so
         // `bounds_w` is `(loc.x + w)/zoom + cam.x - (loc.x/zoom + cam.x)` — off
-        // by ~1 ulp from `w/zoom` when the terms straddle a binade boundary. At
-        // the overwhelmingly common zoom 1.0 that lands `zoom_x` at
-        // `1.0 ± ~1e-15`, so a strict `> MAX_ZOOM` reject would restore for some
-        // camera positions and center for others. Reject past the epsilon, then
-        // clamp below, so the camera uses the zoom the animation lands on.
+        // by ~1 ulp from `w/zoom` when the terms straddle a binade boundary, and
+        // a fill run at `MAX_ZOOM` would land `zoom_x` a hair past it. Reject
+        // past the epsilon, then clamp below, so the camera uses the zoom the
+        // animation lands on.
         if zoom_x > MAX_ZOOM + 1e-9 {
             return None;
         }

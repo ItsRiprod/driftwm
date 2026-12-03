@@ -9,8 +9,12 @@ use crate::layout::snap::SnapRect;
 
 /// Hard floor for zoom — prevents division by zero / absurd values.
 pub const MIN_ZOOM_FLOOR: f64 = 0.001;
-/// Maximum zoom level (100% — native resolution, no magnification).
-pub const MAX_ZOOM: f64 = 1.0;
+/// Hard ceiling for zoom, the counterpart of [`MIN_ZOOM_FLOOR`]: input can
+/// magnify past native resolution, up to this.
+pub const MAX_ZOOM: f64 = 100.0;
+/// Native resolution, one canvas px per logical screen px. Fits never
+/// magnify past it.
+pub const NATIVE_ZOOM: f64 = 1.0;
 
 /// A position in screen-local coordinates (0,0 = top-left of the output).
 #[derive(Debug, Clone, Copy)]
@@ -440,7 +444,7 @@ pub fn all_windows_bbox(
 /// Zoom level that fits `bbox` inside `viewport` with `padding` viewport pixels
 /// on each side. Padding is screen-space so the gutter stays constant regardless
 /// of the resulting zoom.
-/// Clamped to [MIN_ZOOM_FLOOR, MAX_ZOOM] — zooms out as far as needed to fit.
+/// Clamped to [MIN_ZOOM_FLOOR, NATIVE_ZOOM] — zooms out as far as needed to fit.
 pub fn zoom_to_fit(
     bbox: Rectangle<i32, Logical>,
     viewport_size: Size<i32, Logical>,
@@ -450,7 +454,7 @@ pub fn zoom_to_fit(
     let avail_h = (viewport_size.h as f64 - padding * 2.0).max(1.0);
     let zoom_x = avail_w / bbox.size.w.max(1) as f64;
     let zoom_y = avail_h / bbox.size.h.max(1) as f64;
-    zoom_x.min(zoom_y).clamp(MIN_ZOOM_FLOOR, MAX_ZOOM)
+    zoom_x.min(zoom_y).clamp(MIN_ZOOM_FLOOR, NATIVE_ZOOM)
 }
 
 /// Dynamic minimum zoom based on the current window layout.
@@ -463,9 +467,9 @@ pub fn dynamic_min_zoom(
 ) -> f64 {
     let bbox =
         all_windows_bbox(windows).unwrap_or_else(|| Rectangle::new((-2, -2).into(), (5, 5).into()));
-    // Allow zooming out to 50% beyond the fit zoom for breathing room
+    // Allow zooming out to a tenth of the fit zoom for breathing room
     let fit = zoom_to_fit(bbox, viewport_size, padding);
-    (fit * 0.5).max(MIN_ZOOM_FLOOR)
+    (fit * 0.1).max(MIN_ZOOM_FLOOR)
 }
 
 /// Camera position that keeps `anchor_canvas` at `anchor_screen` after a zoom change.

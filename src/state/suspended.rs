@@ -168,7 +168,10 @@ impl DriftWm {
         let Some(output) = self.active_output() else {
             return;
         };
-        let zoom = self.navigation_target_zoom(&output, reset_zoom);
+        let zoom = self.navigation_target_zoom(
+            &output,
+            reset_zoom.then(|| (self.suspended_chrome(), s.size.get())),
+        );
         self.center_camera_on_suspended(&s, &output, zoom);
     }
 

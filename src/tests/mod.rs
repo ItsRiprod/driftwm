@@ -37,6 +37,8 @@ mod exec_detect;
 mod ext_workspace;
 mod fit_close;
 mod focus_center;
+#[path = "../driftly/tests/focus_fit.rs"]
+mod focus_fit;
 mod focus_nearest;
 mod focus_placement;
 mod focus_timing;

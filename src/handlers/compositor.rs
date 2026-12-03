@@ -720,7 +720,9 @@ impl CompositorHandler for DriftWm {
                                     // the `Center` default untouched at every zoom.
                                     let target_zoom = self.navigation_target_zoom(
                                         &output,
-                                        self.config.zoom_reset_on_new_window,
+                                        self.config
+                                            .zoom_reset_on_new_window
+                                            .then_some((chrome, geo.size)),
                                     );
                                     let align =
                                         self.align_point_on(&output, chrome, geo.size, target_zoom);

@@ -117,7 +117,7 @@ impl DriftWm {
         // Through the anchor, not a bare `camera_target`: the anchor of a
         // flight still under way would steer the camera back every tick.
         let vc = self.usable_center_screen_on(&output);
-        let zoom = self.navigation_target_zoom(&output, false);
+        let zoom = self.navigation_target_zoom(&output, None);
         self.set_camera_anchor(&output, p, vc, zoom);
     }
 
@@ -760,7 +760,7 @@ impl DriftWm {
         // Through the anchor, not a bare `camera_target`: the anchor of a
         // flight still under way would steer the camera back every tick.
         let vc = self.usable_center_screen_on(&output);
-        let zoom = self.navigation_target_zoom(&output, false);
+        let zoom = self.navigation_target_zoom(&output, None);
         self.set_camera_anchor(&output, Point::from((x, -y)), vc, zoom);
     }
 

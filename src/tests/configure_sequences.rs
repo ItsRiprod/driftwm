@@ -2066,9 +2066,8 @@ fn center_window_with_nothing_focused_restores_the_nearest_filled_windows_view()
     );
 }
 
-/// The restored zoom overrides `center-window`'s zoom reset. `MAX_ZOOM` is 1.0,
-/// so a window filled at zoom 0.5 is genuinely twice the usable width — snapping
-/// back to 1.0 would leave it overflowing the screen.
+/// The restored zoom and camera override `center-window`'s fit: a window filled
+/// at zoom 0.5 returns to the exact framing its fill was computed in.
 #[test]
 fn center_window_restores_the_fill_zoom_instead_of_resetting_it() {
     let mut f = Fixture::new();
@@ -2107,11 +2106,10 @@ fn center_window_restores_the_fill_zoom_instead_of_resetting_it() {
     );
 }
 
-/// The `MAX_ZOOM + 1e-9` slack in the zoom reject. `viewport_bounds` is the
-/// difference of two `screen_to_canvas` results, so from a camera that isn't a
-/// whole number the stored width comes out a fraction of an ulp shy of the
-/// usable width and the derived zoom lands just *past* `MAX_ZOOM`. Rejecting on
-/// that would make the restore fire or not depending on where the camera
+/// `viewport_bounds` is the difference of two `screen_to_canvas` results, so
+/// from a camera that isn't a whole number the stored width comes out a
+/// fraction of an ulp off the usable width. The restore still lands on the
+/// fill's camera and native zoom rather than depending on where the camera
 /// happened to be sitting when the fill ran.
 #[test]
 fn a_fill_camera_off_the_integer_grid_still_restores() {
@@ -2125,8 +2123,7 @@ fn a_fill_camera_off_the_integer_grid_still_restores() {
     let a = window_by_app_id(&mut f, "a").unwrap();
     let b = window_by_app_id(&mut f, "b").unwrap();
 
-    // Only the width feeds the `MAX_ZOOM` check, so the camera's y stays whole
-    // and the vertical framing exact.
+    // Only the camera's x is fractional, so the vertical framing stays exact.
     let fill_camera = Point::from((1000.008, -988.0));
     park_view(&mut f, fill_camera, 1.0);
     // `fill_beside_left_neighbor`'s framing, shifted into this camera's canvas:
@@ -2144,21 +2141,13 @@ fn a_fill_camera_off_the_integer_grid_still_restores() {
     f.double_roundtrip(id);
     adopt_last_configure(&mut f, id, &a_surface);
 
-    let saved = f.state().stage.fill_saved(&a).unwrap();
-    let stored_w = saved.viewport_bounds.x_high - saved.viewport_bounds.x_low;
-    assert!(
-        1920.0 / stored_w > driftwm::canvas::MAX_ZOOM,
-        "precondition: the fractional camera pushed the derived zoom past \
-         MAX_ZOOM — stored width {stored_w}"
-    );
-
     park_view(&mut f, Point::from((4000.0, -3000.0)), 1.0);
     center_window_and_settle(&mut f, &a);
 
     let camera = f.state().camera();
     assert!(
         (camera.x - fill_camera.x).abs() < 1e-6 && (camera.y - fill_camera.y).abs() < 1e-6,
-        "a sub-ulp overshoot past MAX_ZOOM still restores: {camera:?} vs {fill_camera:?}"
+        "a fill at a fractional camera still restores: {camera:?} vs {fill_camera:?}"
     );
     let zoom = f.state().zoom();
     assert!((zoom - 1.0).abs() < 1e-9);

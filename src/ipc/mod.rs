@@ -349,7 +349,7 @@ fn cmd_camera(arg: Option<(f64, f64)>, state: &mut DriftWm) -> Reply {
             if let Some(output) = state.active_output() {
                 let size = state.get_viewport_size();
                 let center = Point::from((size.w as f64 / 2.0, size.h as f64 / 2.0));
-                let zoom = state.navigation_target_zoom(&output, false);
+                let zoom = state.navigation_target_zoom(&output, None);
                 state.user_moved_camera();
                 state.set_camera_anchor(&output, Point::from((x, -y)), center, zoom);
             }

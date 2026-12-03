@@ -465,19 +465,19 @@ screen px kept around zoom-to-fit
 
 Default: `false`
 
-zoom to 1.0 when a new window opens
+zoom to show a new window whole, never past 1.0, when it opens
 
 ### `reset_on_activation`
 
 Default: `true`
 
-zoom to 1.0 when an off-screen window asks for focus
+zoom to show an off-screen window whole, never past 1.0, when it asks for focus
 
 ### `interact_min`
 
 Default: `0.5`
 
-zoom below which canvas windows take no pointer input: a left click navigates to the window, a drag moves it. 0 disables. The zoom floor is half of zoom-to-fit, so a low value may never be reached.
+zoom below which canvas windows take no pointer input: a left click navigates to the window, a drag moves it. 0 disables. The zoom floor is a tenth of zoom-to-fit, so a low value may never be reached. Navigating to a window never lands below it.
 
 ## `[snap]`
 
@@ -771,7 +771,7 @@ Actions:
 - `shrink-window <dir>` — pull the focused window's `<dir>` edge in by resize_step screen px
 - `resize-to-snap <dir>` — right/down grow the right/bottom edge to the next snap stop, never over a window; left/up pull it back to the previous stop, else by resize_step screen px
 - `pan-viewport <dir>` — pan by pan_step screen px
-- `center-window` — park the focused window at focus_placement, zoom reset (a filled window returns to its fill view)
+- `center-window` — park the focused window at focus_placement, zoomed to show it whole (a filled window returns to its fill view)
 - `focus-center` — focus the window under the pointer and park it; a pin is focused in place; with none there, center-window
 - `center-nearest <dir>` — park the nearest window that way at focus_placement
 - `focus-nearest <dir>` — focus the nearest window that way (see focus_placement)

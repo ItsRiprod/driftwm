@@ -723,8 +723,7 @@ fn durable_camera_seeds_fresh_boot() {
         "HEADLESS-1".to_string(),
         SessionOutput {
             camera: [-1234.0, -5678.0],
-            // A real zoom-out value: the compositor caps zoom at MAX_ZOOM (1.0),
-            // and out-of-bounds seeds are rejected on load.
+            // In bounds: out-of-bounds seeds are rejected on load.
             zoom: 0.75,
         },
     );

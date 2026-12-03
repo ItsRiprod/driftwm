@@ -276,7 +276,7 @@ driftwm msg zoom [LEVEL]
 
 Get the zoom level, or set it with `<level>`.
 
-Setting is animated and clamped: out to fit-all, in to native resolution (no magnification). As with `camera`, setting a level on a fullscreen output exits fullscreen first rather than refusing; reading is safe.
+Setting is animated and clamped: out to a tenth of fit-all, in to 100x magnification. As with `camera`, setting a level on a fullscreen output exits fullscreen first rather than refusing; reading is safe.
 
 `--json` reply: `{"Ok":{"Zoom":0.5}}`.
 

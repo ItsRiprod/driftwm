@@ -1181,12 +1181,12 @@ impl Config {
             zoom_reset_on_new_window: raw.zoom.reset_on_new_window.unwrap_or(false),
             zoom_reset_on_activation: raw.zoom.reset_on_activation.unwrap_or(true),
             // clamp_warn (not non_negative): folds NaN into the below-min branch
-            // → 0.0 → off, and rejects values above MAX_ZOOM rather than
-            // silently accepting a threshold no zoom can ever fall below.
+            // → 0.0 → off, and rejects values above NATIVE_ZOOM: navigating to a
+            // window never lands below this threshold, and fits never magnify.
             zoom_interact_min: clamp_warn(
                 raw.zoom.interact_min.unwrap_or(0.5),
                 0.0,
-                crate::canvas::MAX_ZOOM,
+                crate::canvas::NATIVE_ZOOM,
                 "zoom.interact_min",
                 &mut errors,
             ),
