@@ -466,11 +466,7 @@ pub fn config_path() -> std::path::PathBuf {
     if let Some(p) = std::env::var_os("DRIFTWM_CONFIG") {
         return expand_config_path(p);
     }
-    let config_dir = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        format!("{home}/.config")
-    });
-    std::path::PathBuf::from(config_dir).join("driftwm/config.toml")
+    super::driftly::default_path()
 }
 
 /// `~/` expanded; a non-UTF-8 path is taken as is rather than falling through

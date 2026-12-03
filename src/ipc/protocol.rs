@@ -22,7 +22,7 @@ pub enum WindowSelector {
 /// when `None` and write when `Some`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Request {
-    Annotate(driftmark_core::protocol::Request),
+    Annotate(driftly_core::protocol::Request),
     /// Coordinates are the viewport center, Y-up.
     Camera(Option<(f64, f64)>),
     /// Set value is clamped to the supported range (out to fit-all, in to native
@@ -194,7 +194,7 @@ pub enum Response {
         x: f64,
         y: f64,
     },
-    Annotations(driftmark_core::protocol::Response),
+    Annotations(driftly_core::protocol::Response),
     Ok,
 }
 

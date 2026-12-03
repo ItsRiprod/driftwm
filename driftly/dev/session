@@ -1,0 +1,31 @@
+#!/bin/sh
+if [ -z "$_DRIFTLY_WRAPPER" ]; then
+    export _DRIFTLY_WRAPPER=1
+    exec "$SHELL" -l -c "$0 $@"
+fi
+
+root=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+bin=$(readlink -f "$root/dist/current")
+
+if systemctl --user -q is-active driftwm.service driftly.service; then
+    echo "A driftwm or driftly session is already running." >&2
+    exit 1
+fi
+[ -x "$bin/driftwm" ] || { echo "$bin/driftwm is not installed; run dev/install" >&2; exit 1; }
+
+systemctl --user reset-failed
+systemctl --user import-environment
+hash dbus-update-activation-environment 2>/dev/null && dbus-update-activation-environment --all
+
+systemd-run --user --wait --collect --quiet --unit=driftly \
+    --slice=session.slice --service-type=notify \
+    -p NotifyAccess=main \
+    -p BindsTo=graphical-session.target -p Before=graphical-session.target \
+    -p Wants=graphical-session-pre.target -p After=graphical-session-pre.target \
+    -p Wants=xdg-desktop-autostart.target -p Before=xdg-desktop-autostart.target \
+    -p UnsetEnvironment="WAYLAND_DISPLAY DISPLAY WAYLAND_SOCKET" \
+    -E PATH="$bin:$PATH" \
+    "$bin/driftwm" --backend udev
+
+systemctl --user start --job-mode=replace-irreversibly driftwm-shutdown.target
+systemctl --user unset-environment WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_ID

@@ -1,5 +1,6 @@
 #[macro_use]
 mod render_elements_macro;
+#[path = "../driftly/render.rs"]
 mod annotations;
 mod background;
 mod blur;
@@ -1868,8 +1869,8 @@ where
             annotations::layer_elements(state, renderer, output, layer, camera, zoom, scale)
         };
         (
-            layer(driftmark_core::model::Layer::Above),
-            layer(driftmark_core::model::Layer::Below),
+            layer(driftly_core::model::Layer::Above),
+            layer(driftly_core::model::Layer::Below),
         )
     };
     let overlay_prefix = cursor_elements.len();

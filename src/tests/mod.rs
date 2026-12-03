@@ -19,6 +19,7 @@ mod input_backend;
 mod real;
 mod server;
 
+#[path = "../driftly/tests/annotations.rs"]
 mod annotations;
 mod auto_navigate_click;
 mod auto_placement;
@@ -39,6 +40,7 @@ mod focus_center;
 mod focus_nearest;
 mod focus_placement;
 mod focus_timing;
+#[path = "../driftly/tests/focus_warp.rs"]
 mod focus_warp;
 mod frame_space;
 mod fullscreen_centering;

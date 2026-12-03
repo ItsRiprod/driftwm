@@ -1,0 +1,15 @@
+[package]
+name = "driftly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+driftly-core = { path = "../driftly-core" }
+driftly-config = { path = "../driftly-config" }
+serde_path_to_error = "0.1"
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+libc = "0.2"

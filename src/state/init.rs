@@ -90,7 +90,7 @@ impl DriftWm {
             .expect("insert font-ready ping source");
         let syntax_ping = font_ping.clone();
         driftwm::text::warm_fonts(move || font_ping.ping());
-        crate::annotations::highlight::warm(move || syntax_ping.ping());
+        crate::driftly::annotations::highlight::warm(move || syntax_ping.ping());
 
         let compositor_state = CompositorState::new_v6::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new_with_capabilities::<Self>(
@@ -419,7 +419,6 @@ impl DriftWm {
             lock_confirm_timer: None,
             lock_frame_queued: HashSet::new(),
             lock_frame_on_screen: HashSet::new(),
-            config_file_mtime: None,
             last_animation_tick: Instant::now(),
             last_pointer_delivery: None,
             last_pointer_under: None,

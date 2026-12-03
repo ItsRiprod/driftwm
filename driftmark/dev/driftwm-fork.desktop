@@ -1,6 +1,0 @@
-[Desktop Entry]
-Name=driftwm (driftmark fork)
-Comment=driftwm with the driftmark annotation layer
-Exec=@SESSION@
-Type=Application
-DesktopNames=driftwm

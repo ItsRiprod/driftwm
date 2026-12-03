@@ -1,10 +1,13 @@
 mod defaults;
 
+#[path = "../driftly/config.rs"]
+mod driftly;
 mod parse;
 mod parse_helpers;
 mod toml;
 mod types;
 
+pub use driftly::files as config_files;
 pub use parse::{
     ACTION_NAMES, parse_action, parse_direction, parse_gesture_binding, parse_gesture_config_entry,
     parse_gesture_trigger, parse_key_combo, parse_mouse_action, parse_mouse_binding,
@@ -416,7 +419,7 @@ impl Config {
         Ok(Self::from_raw_collect(raw))
     }
 
-    /// Load config from `$XDG_CONFIG_HOME/driftwm/config.toml` (or `~/.config/driftwm/config.toml`).
+    /// Load config from `$XDG_CONFIG_HOME/driftly/driftly.lua` (or `~/.config/driftly/driftly.lua`).
     /// Missing file → all defaults. Parse failure → error log + all defaults.
     pub fn load() -> Self {
         Self::load_from(&config_path())
@@ -436,24 +439,17 @@ impl Config {
 
     /// Like `load_from` but returns config file warnings alongside the config.
     pub fn load_from_collect(config_path: &std::path::Path) -> (Self, Vec<String>) {
-        let (raw, mut warnings) = match std::fs::read_to_string(config_path) {
-            Ok(contents) => {
+        let (raw, mut warnings) = match driftly::load(config_path) {
+            Ok(Some(cf)) => {
                 tracing::info!("Loaded config from {}", config_path.display());
-                match ::toml::from_str::<ConfigFile>(&contents) {
-                    Ok(cf) => (cf, vec![]),
-                    Err(e) => {
-                        let msg = format!("config error: {e}");
-                        tracing::error!("{msg}");
-                        (ConfigFile::default(), vec![msg])
-                    }
-                }
+                (cf, vec![])
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(None) => {
                 tracing::info!("No config file found, using defaults");
                 (ConfigFile::default(), vec![])
             }
             Err(e) => {
-                let msg = format!("config: failed to read {}: {e}", config_path.display());
+                let msg = format!("config error: {e}");
                 tracing::error!("{msg}");
                 (ConfigFile::default(), vec![msg])
             }
@@ -463,18 +459,25 @@ impl Config {
         (cfg, warnings)
     }
 
+    /// Load the config at `path` for a hot reload: unlike `load_from`, a missing
+    /// or broken file is an error, so the caller keeps the running config.
+    pub fn reload_from(path: &std::path::Path) -> Result<(Self, Vec<String>), String> {
+        match driftly::load(path) {
+            Ok(Some(cf)) => Ok(Self::from_raw_collect(cf)),
+            Ok(None) => Err(format!("config: {} does not exist", path.display())),
+            Err(e) => Err(format!("config error: {e}")),
+        }
+    }
+
     /// Validate the config file at `path` without applying it. `Err` is a hard
     /// read or parse failure; `Ok` carries the non-fatal value warnings. A missing
     /// file is not a failure: the compositor runs on built-in defaults.
     pub fn check_from(path: &std::path::Path) -> Result<Vec<String>, String> {
-        let contents = match std::fs::read_to_string(path) {
-            Ok(contents) => contents,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-            Err(e) => return Err(format!("config: failed to read {}: {e}", path.display())),
-        };
-        Self::from_toml_collect(&contents)
-            .map(|(_, warnings)| warnings)
-            .map_err(|e| format!("config error: {e}"))
+        match driftly::load(path) {
+            Ok(Some(cf)) => Ok(Self::from_raw_collect(cf).1),
+            Ok(None) => Ok(vec![]),
+            Err(e) => Err(format!("config error: {e}")),
+        }
     }
 
     /// Build a Config from a parsed (but unvalidated) ConfigFile.
@@ -2718,33 +2721,37 @@ mod tests {
     #[test]
     fn check_from_missing_file_is_ok_with_no_warnings() {
         let tmp = TempDir::new();
-        let path = tmp.path.join("does-not-exist.toml");
+        let path = tmp.path.join("does-not-exist.lua");
         let warnings = Config::check_from(&path).unwrap();
         assert!(warnings.is_empty());
     }
 
     #[test]
-    fn check_from_malformed_toml_is_err() {
+    fn check_from_malformed_lua_is_err() {
         let tmp = TempDir::new();
-        let path = tmp.path.join("config.toml");
-        std::fs::write(&path, "this is not [ valid toml").unwrap();
+        let path = tmp.path.join("driftly.lua");
+        std::fs::write(&path, "dl.config({ this is not lua").unwrap();
         assert!(Config::check_from(&path).is_err());
     }
 
     #[test]
     fn check_from_unknown_top_level_key_is_err() {
         let tmp = TempDir::new();
-        let path = tmp.path.join("config.toml");
-        // There is no `[general]` table; `deny_unknown_fields` rejects it.
-        std::fs::write(&path, "[general]\n").unwrap();
+        let path = tmp.path.join("driftly.lua");
+        // There is no `general` section; `deny_unknown_fields` rejects it.
+        std::fs::write(&path, "dl.config({ general = {} })\n").unwrap();
         assert!(Config::check_from(&path).is_err());
     }
 
     #[test]
     fn check_from_valid_config_is_ok_with_no_warnings() {
         let tmp = TempDir::new();
-        let path = tmp.path.join("config.toml");
-        std::fs::write(&path, "mod_key = \"alt\"\nfocus_follows_mouse = true\n").unwrap();
+        let path = tmp.path.join("driftly.lua");
+        std::fs::write(
+            &path,
+            "dl.config({ mod_key = \"alt\", focus_follows_mouse = true })\n",
+        )
+        .unwrap();
         let warnings = Config::check_from(&path).unwrap();
         assert!(warnings.is_empty());
     }
@@ -2759,8 +2766,8 @@ mod tests {
     #[test]
     fn check_from_bad_value_is_ok_with_warnings() {
         let tmp = TempDir::new();
-        let path = tmp.path.join("config.toml");
-        std::fs::write(&path, "mod_key = \"bogus\"\n").unwrap();
+        let path = tmp.path.join("driftly.lua");
+        std::fs::write(&path, "dl.config({ mod_key = \"bogus\" })\n").unwrap();
         let warnings = Config::check_from(&path).unwrap();
         assert!(!warnings.is_empty());
     }

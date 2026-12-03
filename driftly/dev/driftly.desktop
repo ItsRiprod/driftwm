@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=driftly
+Comment=driftwm annotations and QOL
+Exec=@SESSION@
+Type=Application
+DesktopNames=driftly

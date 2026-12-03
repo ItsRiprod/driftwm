@@ -214,7 +214,7 @@ fn serve_connection(
             // handled here rather than through the stream-less dispatch.
             Ok(Request::Subscribe) => subscribe(stream, state),
             Ok(Request::Annotate(request)) => {
-                crate::annotations::ipc::serve(stream, request, state)
+                crate::driftly::annotations::ipc::serve(stream, request, state)
             }
             Ok(request) => write_reply(stream, &dispatch(request, state)),
             Err(e) => write_reply(stream, &Err(format!("invalid request: {e}"))),

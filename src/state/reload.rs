@@ -8,36 +8,33 @@ use super::{DriftWm, ErrorSource, output_state};
 impl DriftWm {
     pub fn reload_config(&mut self) {
         let config_path = driftwm::config::config_path();
-        let contents = match std::fs::read_to_string(&config_path) {
-            Ok(c) => c,
+        match driftwm::config::Config::reload_from(&config_path) {
+            Ok((new_config, config_errors)) => self.apply_config(new_config, config_errors),
             Err(e) => {
-                tracing::error!(
-                    "Config reload: failed to read {}: {e}",
-                    config_path.display()
-                );
-                self.set_error(
-                    ErrorSource::Config,
-                    format!("config: failed to read {}: {e}", config_path.display()),
-                );
-                return;
+                tracing::error!("Config reload: {e}");
+                self.set_error(ErrorSource::Config, e);
             }
-        };
-        self.reload_config_from_contents(&contents);
+        }
     }
 
     /// Apply a config from raw TOML text, bypassing disk I/O so tests can
     /// drive reload without a config file.
+    #[cfg(test)]
     pub fn reload_config_from_contents(&mut self, contents: &str) {
-        let (mut new_config, config_errors) =
-            match driftwm::config::Config::from_toml_collect(contents) {
-                Ok((c, errs)) => (c, errs),
-                Err(e) => {
-                    tracing::error!("Config reload: parse error: {e}");
-                    self.set_error(ErrorSource::Config, format!("config error: {e}"));
-                    return;
-                }
-            };
+        match driftwm::config::Config::from_toml_collect(contents) {
+            Ok((new_config, config_errors)) => self.apply_config(new_config, config_errors),
+            Err(e) => {
+                tracing::error!("Config reload: parse error: {e}");
+                self.set_error(ErrorSource::Config, format!("config error: {e}"));
+            }
+        }
+    }
 
+    fn apply_config(
+        &mut self,
+        mut new_config: driftwm::config::Config,
+        config_errors: Vec<String>,
+    ) {
         self.clear_error(ErrorSource::Keyboard);
         if new_config.keyboard_layout != self.config.keyboard_layout {
             let kb = &new_config.keyboard_layout;

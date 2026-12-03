@@ -724,7 +724,7 @@ pub struct DriftWm {
     /// (downscaling stays crisp; only upscaling blurs).
     pub decoration_scale: i32,
     pub render: RenderCache,
-    pub annotations: crate::annotations::Annotations,
+    pub annotations: crate::driftly::annotations::Annotations,
     /// Per-window open/close/move/resize/fullscreen animation bookkeeping,
     /// keyed by stable `ElementId`. Render-only; the stage stays authoritative.
     pub(crate) window_animations: window_animation::WindowAnimations,
@@ -1094,8 +1094,6 @@ pub struct DriftWm {
     pub lock_frame_queued: HashSet<CrtcKey>,
     /// CRTCs whose currently scanned-out frame was composed as a lock frame.
     pub lock_frame_on_screen: HashSet<CrtcKey>,
-
-    pub config_file_mtime: Option<std::time::SystemTime>,
 
     /// Global animation tick timestamp — separate from per-output
     /// last_frame_instant to avoid double-ticking when multiple outputs

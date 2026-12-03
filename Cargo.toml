@@ -43,7 +43,9 @@ calloop = { version = "0.14", features = ["signals"] }
 drm-ffi = "0.9"
 bytemuck = { version = "1.25", features = ["derive"] }
 cosmic-text = { version = "0.17.0", features = ["shape-run-cache"] }
-driftmark-core = { path = "driftmark/crates/driftmark-core" }
+driftly-core = { path = "driftly/crates/driftly-core" }
+driftly-config = { path = "driftly/crates/driftly-config" }
+serde_path_to_error = "0.1"
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 sd-notify = "0.4"
 tracy-client = { version = "0.18.4", default-features = false, optional = true }
@@ -100,8 +102,8 @@ lto = "thin"
 debug = "line-tables-only"
 
 [workspace]
-members = ["driftmark/crates/driftmark-core", "driftmark/crates/driftmark"]
-default-members = [".", "driftmark/crates/driftmark"]
+members = ["driftly/crates/driftly-core", "driftly/crates/driftly-config", "driftly/crates/driftly"]
+default-members = [".", "driftly/crates/driftly"]
 
 [workspace.package]
 version = "0.1.0"
@@ -113,4 +115,3 @@ license = "GPL-3.0-or-later"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
-toml = "0.8"

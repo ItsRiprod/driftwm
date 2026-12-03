@@ -27,11 +27,12 @@ A personal fork of [driftwm](https://github.com/malbiruk/driftwm) `v0.21.1`, on 
 - **Multi-GPU (PRIME)**: outputs on a secondary GPU, on its own branch `multigpu` ([dev/docs/multi-gpu.md](dev/docs/multi-gpu.md)).
 - **`focus_warps_pointer`**: the pointer follows keyboard focus ([docs/config.md](docs/config.md#focus_warps_pointer)).
 - **`is_dialog`** on every window in the IPC state ([docs/ipc.md](docs/ipc.md)).
-- **driftmark**: a whiteboard on the canvas. Marks, arrows, notes and code blocks around real windows; frames that work as numbered workspaces and tile their windows; saved sessions. The compositor draws it and the `driftmark` daemon owns it ([driftmark/README.md](driftmark/README.md)).
+- **driftly**: a whiteboard on the canvas. Marks, arrows, notes and code blocks around real windows; frames that work as numbered workspaces and tile their windows; saved sessions. The compositor draws it and the `driftly` daemon owns it ([driftly/README.md](driftly/README.md)).
+- **A Lua config**: `~/.config/driftly/driftly.lua`, read by the compositor and the `driftly` daemon, with hot reload. The fork reads no TOML config.
 
 ### Build the fork
 
-Install Rust 1.88 or newer and the build dependencies listed under [Build from source](#build-from-source). The session tools also need `python3`.
+Install Rust 1.88 or newer and the build dependencies listed under [Build from source](#build-from-source). `dev/install` also needs `python3`. Lua is built in, so no `lua` package is needed.
 
 ```bash
 git clone https://github.com/ItsRiprod/driftwm.git
@@ -39,28 +40,42 @@ cd driftwm
 cargo build --release
 ```
 
-This builds `driftwm` and `driftmark` into `target/release`.
+This builds `driftwm` and `driftly` into `target/release`.
 
 ### Run the fork
 
-The fork runs as its own login session, "driftwm (driftmark fork)", next to a normal driftwm install.
+The fork runs as its own login session, "driftly", next to a normal driftwm install.
 
-1. Install driftwm and make its session work with your own `~/.config/driftwm/config.toml`. Either the stock package or this fork (`sudo make install`) will do; the fork session uses its systemd units and your config. The config needs a `[keybindings]` table and an `autostart` list written over several lines, starting with the line `autostart = [`.
+1. Install stock driftwm. The driftly session uses its `driftwm-shutdown.target`.
 2. Install the build and the session entry:
 
    ```bash
-   cd driftmark
-   dev/install
-   sed "s|@SESSION@|$PWD/dev/session|" dev/driftwm-fork.desktop | sudo install -Dm644 /dev/stdin /usr/share/wayland-sessions/driftwm-fork.desktop
+   driftly/dev/install
+   cd driftly
+   sed "s|@SESSION@|$PWD/dev/session|" dev/driftly.desktop | sudo install -Dm644 /dev/stdin /usr/share/wayland-sessions/driftly.desktop
    ```
 
-3. Log out and pick "driftwm (driftmark fork)" at the login screen.
+   `dev/install` copies `driftwm` and `driftly` into `driftly/dist/<stamp>`, points `driftly/dist/current` at it, and installs `~/.config/xdg-desktop-portal/driftly-portals.conf`.
+3. Write `~/.config/driftly/driftly.lua`, for example:
 
-At login the session starts the `driftmark` daemon and adds the keys from `driftmark/dev/bindings.toml` (whiteboard, on `mod+alt`) and `driftmark/dev/spaces.toml` (workspaces) to a copy of your config. Your own config file is not changed. A key of yours that clashes with `bindings.toml` stops the session from starting, so check before you log out: `dev/session-config > /dev/null` prints nothing when the config merges cleanly and names the clashing keys otherwise.
+   ```lua
+   require("driftly.whiteboard")
+   require("driftly.spaces")
 
-After `git pull`, run `cargo build --release` and `dev/install` again, then log out and in.
+   dl.bind("SUPER + Return", dl.dsp.exec("ghostty"), { description = "Terminal" })
+   ```
 
-The whiteboard menu (`mod+alt+space`) needs the `rofi-driftmark` script, which is not in this repository. Everything else works from the keys and the `driftmark` command.
+4. Log out and pick "driftly" at the login screen.
+
+`driftly.whiteboard` adds the whiteboard keys (on `mod+alt`) and starts the `driftly` daemon at login. `driftly.spaces` adds the space keys (`mod+1` to `9` and friends). The session puts `driftly/dist/current` first on `PATH`, so `driftly` and `driftwm msg` in bindings and scripts run the installed build.
+
+Saving `driftly.lua`, or any file it loads, reloads the config. A mistake keeps the previous config and shows the error with its file and line in driftwm's error bar. At login a broken config does not stop the session: driftwm starts on its defaults and shows the error. The config API is in [driftly/README.md](driftly/README.md#configuration).
+
+Coming from the old fork session: remove its entry with `sudo rm /usr/share/wayland-sessions/driftwm-fork.desktop`.
+
+After `git pull`, run `cargo build --release` and `driftly/dev/install` again, then log out and in. Run the `sed` line again only if `driftly/dev/driftly.desktop` changed.
+
+The whiteboard menu (`mod+alt+space`) needs the `rofi-driftly` script, which is not in this repository. Everything else works from the keys and the `driftly` command.
 
 ## Features
 

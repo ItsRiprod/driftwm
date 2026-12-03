@@ -1,0 +1,450 @@
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::time::{Duration, Instant};
+
+use driftly_core::model::{Id, Rect, Shape};
+use driftly_core::protocol::Event;
+use smithay::input::SeatHandler;
+use smithay::input::keyboard::{Keysym, ModifiersState, keysyms};
+use smithay::input::pointer::{
+    ButtonEvent, GrabStartData, MotionEvent, PointerGrab, PointerInnerHandle,
+};
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::calloop::{Interest, Mode, PostAction, generic::Generic};
+use smithay::utils::{Logical, Point as SmithayPoint};
+use smithay::wayland::selection::data_device::{
+    SelectionRequestError, request_data_device_client_selection, set_data_device_selection,
+};
+
+use super::editor::{Key, TextKind, key_for};
+use super::{Editing, Laser};
+use crate::state::DriftWm;
+
+const MAX_PASTE: usize = 1 << 20;
+const TEXT_MIME_TYPES: [&str; 4] = [
+    "text/plain;charset=utf-8",
+    "text/plain",
+    "UTF8_STRING",
+    "STRING",
+];
+const LASER_TICK: Duration = Duration::from_millis(16);
+const LASER_FADE: Duration = Duration::from_millis(600);
+const LASER_POINTS: usize = 96;
+
+pub struct EditGrab {
+    pub start_data: GrabStartData<DriftWm>,
+    origin: [f64; 2],
+}
+
+impl EditGrab {
+    fn point(&self, data: &mut DriftWm, location: SmithayPoint<f64, Logical>, drag: bool) {
+        let Some(id) = data.annotations.editing.as_ref().map(|editing| editing.id) else {
+            return;
+        };
+        if let Some(view) = data.annotations.texts.borrow_mut().get_mut(id) {
+            view.point(
+                location.x - self.origin[0],
+                location.y - self.origin[1],
+                drag,
+            );
+        }
+        data.mark_all_dirty();
+    }
+}
+
+impl PointerGrab<DriftWm> for EditGrab {
+    fn motion(
+        &mut self,
+        data: &mut DriftWm,
+        handle: &mut PointerInnerHandle<'_, DriftWm>,
+        _focus: Option<(
+            <DriftWm as SeatHandler>::PointerFocus,
+            SmithayPoint<f64, Logical>,
+        )>,
+        event: &MotionEvent,
+    ) {
+        handle.motion(data, None, event);
+        self.point(data, event.location, true);
+    }
+
+    fn button(
+        &mut self,
+        data: &mut DriftWm,
+        handle: &mut PointerInnerHandle<'_, DriftWm>,
+        event: &ButtonEvent,
+    ) {
+        handle.button(data, event);
+        if handle.current_pressed().is_empty() {
+            handle.unset_grab(self, data, event.serial, event.time, true);
+        }
+    }
+
+    fn unset(&mut self, data: &mut DriftWm) {
+        data.annotations.grab_active = false;
+    }
+
+    crate::grabs::forward_pointer_grab_methods!();
+}
+
+impl DriftWm {
+    pub(crate) fn begin_annotation_edit(&mut self, id: Id) -> Result<(), String> {
+        let item = self
+            .annotations
+            .item(id)
+            .ok_or_else(|| format!("there is no item {id}"))?;
+        let text = item
+            .shape
+            .text()
+            .ok_or_else(|| format!("item {id} has no text"))?
+            .to_string();
+        let font_size = item.style.font_size;
+        let kind = TextKind::of(&item.shape);
+        if self.annotations.subscribers.is_empty() {
+            return Err("nothing is subscribed to receive the text".into());
+        }
+        self.finish_annotation_edit();
+        self.cancel_annotation_pick();
+        let scale = self.decoration_scale;
+        {
+            let mut texts = self.annotations.texts.borrow_mut();
+            texts.remove(id);
+            texts
+                .view(id, &text, &kind, font_size, scale, false)
+                .ok_or("fonts are not loaded yet")?;
+        }
+        self.annotations.editing = Some(Editing { id, repeat: None });
+        self.mark_all_dirty();
+        Ok(())
+    }
+
+    pub(crate) fn drop_annotation_edit(&mut self) -> Option<(Id, String)> {
+        let editing = self.annotations.editing.take()?;
+        if let Some(token) = editing.repeat {
+            self.loop_handle.remove(token);
+        }
+        let text = {
+            let mut texts = self.annotations.texts.borrow_mut();
+            let text = texts.get_mut(editing.id).map(|view| view.text());
+            texts.remove(editing.id);
+            text
+        };
+        self.annotations.drop_chrome();
+        self.mark_all_dirty();
+        Some((editing.id, text?))
+    }
+
+    pub(crate) fn finish_annotation_edit(&mut self) {
+        let Some((id, text)) = self.drop_annotation_edit() else {
+            return;
+        };
+        let Some(item) = self.annotations.items.iter_mut().find(|item| item.id == id) else {
+            return;
+        };
+        let text = match item.shape {
+            Shape::Note { .. } => text,
+            _ => text.replace('\n', " "),
+        };
+        let text: String = text.chars().take(item.shape.text_limit()).collect();
+        item.shape.set_text(text.clone());
+        self.emit_annotation(&Event::Edited { id, text });
+    }
+
+    fn with_edited<R>(&self, f: impl FnOnce(&mut super::editor::TextView) -> R) -> Option<R> {
+        let id = self.annotations.editing.as_ref()?.id;
+        self.annotations.texts.borrow_mut().get_mut(id).map(f)
+    }
+
+    fn edited_is_note(&self) -> bool {
+        self.annotations
+            .editing
+            .as_ref()
+            .and_then(|editing| self.annotations.item(editing.id))
+            .is_some_and(|item| matches!(item.shape, Shape::Note { .. }))
+    }
+
+    fn room_left(&self) -> usize {
+        let limit = self
+            .annotations
+            .editing
+            .as_ref()
+            .and_then(|editing| self.annotations.item(editing.id))
+            .map_or(0, |item| item.shape.text_limit());
+        let used = self
+            .with_edited(|view| view.text().chars().count())
+            .unwrap_or(limit);
+        limit.saturating_sub(used)
+    }
+
+    fn apply_edit_key(&mut self, key: Key) {
+        if matches!(key, Key::Insert(_) | Key::Enter) && self.room_left() == 0 {
+            return;
+        }
+        self.with_edited(|view| view.apply(key));
+        self.mark_all_dirty();
+    }
+
+    pub(crate) fn annotation_edit_key(
+        &mut self,
+        modifiers: &ModifiersState,
+        sym: Keysym,
+        keycode: u32,
+    ) -> bool {
+        if sym.is_modifier_key() || self.config.lookup(modifiers, sym).is_some() {
+            return false;
+        }
+        if let Some(token) = self
+            .annotations
+            .editing
+            .as_mut()
+            .and_then(|editing| editing.repeat.take())
+        {
+            self.loop_handle.remove(token);
+        }
+        let note = self.edited_is_note();
+        match sym.raw() {
+            keysyms::KEY_Escape => self.finish_annotation_edit(),
+            keysyms::KEY_Return | keysyms::KEY_KP_Enter if !note || modifiers.ctrl => {
+                self.finish_annotation_edit();
+            }
+            keysyms::KEY_v if modifiers.ctrl => self.paste_into_edit(),
+            keysyms::KEY_c if modifiers.ctrl => {
+                if let Some(text) = self.with_edited(|view| view.selected()).flatten() {
+                    self.copy_from_edit(text);
+                }
+            }
+            keysyms::KEY_x if modifiers.ctrl => {
+                if let Some(text) = self.with_edited(|view| view.cut()).flatten() {
+                    self.copy_from_edit(text);
+                    self.mark_all_dirty();
+                }
+            }
+            _ => {
+                if let Some(key) = key_for(modifiers, sym) {
+                    self.apply_edit_key(key);
+                    self.arm_edit_repeat(key, keycode);
+                }
+            }
+        }
+        true
+    }
+
+    fn arm_edit_repeat(&mut self, key: Key, keycode: u32) {
+        let delay = Duration::from_millis(self.config.repeat_delay.max(1) as u64);
+        let rate = Duration::from_millis(1000 / self.config.repeat_rate.max(1) as u64);
+        let timer = Timer::from_duration(delay);
+        let token = self
+            .loop_handle
+            .insert_source(timer, move |_, _, state: &mut DriftWm| {
+                let held = state.seat.get_keyboard().is_some_and(|keyboard| {
+                    keyboard
+                        .pressed_keys()
+                        .into_iter()
+                        .any(|pressed| u32::from(pressed) == keycode)
+                });
+                if !held || state.annotations.editing.is_none() {
+                    if let Some(editing) = &mut state.annotations.editing {
+                        editing.repeat = None;
+                    }
+                    return TimeoutAction::Drop;
+                }
+                state.apply_edit_key(key);
+                TimeoutAction::ToDuration(rate)
+            })
+            .ok();
+        if let Some(editing) = &mut self.annotations.editing {
+            editing.repeat = token;
+        }
+    }
+
+    fn copy_from_edit(&mut self, text: String) {
+        self.annotations.clipboard = text;
+        set_data_device_selection(
+            &self.display_handle,
+            &self.seat,
+            TEXT_MIME_TYPES
+                .iter()
+                .map(|mime| (*mime).to_string())
+                .collect(),
+            (),
+        );
+    }
+
+    pub(crate) fn annotation_send_selection(&mut self, fd: OwnedFd) {
+        let bytes = self.annotations.clipboard.clone().into_bytes();
+        let spawned = std::thread::Builder::new()
+            .name("driftwm-annotation-copy".into())
+            .spawn(move || {
+                let _ = std::fs::File::from(fd).write_all(&bytes);
+            });
+        if let Err(e) = spawned {
+            tracing::warn!("annotations: cannot serve the clipboard: {e}");
+        }
+    }
+
+    fn insert_into_edit(&mut self, text: &str) {
+        let room = self.room_left();
+        let note = self.edited_is_note();
+        let text: String = text
+            .chars()
+            .filter(|c| *c != '\r')
+            .map(|c| if c == '\n' && !note { ' ' } else { c })
+            .take(room)
+            .collect();
+        self.with_edited(|view| view.insert(&text));
+        self.mark_all_dirty();
+    }
+
+    fn paste_into_edit(&mut self) {
+        let Some(id) = self.annotations.editing.as_ref().map(|editing| editing.id) else {
+            return;
+        };
+        let mut own = false;
+        let reader = TEXT_MIME_TYPES.iter().find_map(|mime| {
+            let (reader, writer) = std::io::pipe().ok()?;
+            match request_data_device_client_selection(
+                &self.seat,
+                (*mime).to_string(),
+                OwnedFd::from(writer),
+            ) {
+                Ok(()) => Some(reader),
+                Err(SelectionRequestError::ServerSideSelection) => {
+                    own = true;
+                    None
+                }
+                Err(_) => None,
+            }
+        });
+        let Some(reader) = reader else {
+            if own {
+                let text = self.annotations.clipboard.clone();
+                self.insert_into_edit(&text);
+            }
+            return;
+        };
+        let fd = reader.as_raw_fd();
+        // SAFETY: `fd` is the pipe end owned by `reader`, alive for both calls.
+        let nonblocking = unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
+        };
+        if !nonblocking {
+            return;
+        }
+        let mut received: Vec<u8> = Vec::new();
+        let source = Generic::new(reader, Interest::READ, Mode::Level);
+        let registered = self
+            .loop_handle
+            .insert_source(source, move |_, reader, state| {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let mut pipe: &std::io::PipeReader = reader;
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => {
+                            if state.annotations.is_editing(id) {
+                                state.insert_into_edit(&String::from_utf8_lossy(&received));
+                            }
+                            return Ok(PostAction::Remove);
+                        }
+                        Ok(n) if received.len() + n > MAX_PASTE => return Ok(PostAction::Remove),
+                        Ok(n) => received.extend_from_slice(&chunk[..n]),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            return Ok(PostAction::Continue);
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                        Err(_) => return Ok(PostAction::Remove),
+                    }
+                }
+            });
+        if let Err(e) = registered {
+            tracing::warn!("annotations: failed to register the paste reader: {e}");
+        }
+    }
+
+    pub(crate) fn annotation_edit_rect(&self) -> Option<Rect> {
+        let item = self
+            .annotations
+            .item(self.annotations.editing.as_ref()?.id)?;
+        match item.shape {
+            Shape::Note { .. } => self.annotation_rect(item),
+            _ => {
+                let origin = self.annotation_origin(item)?;
+                let rect = self.annotations.label_rects.get(&item.id)?;
+                Some(rect.translate(origin[0], origin[1]))
+            }
+        }
+    }
+
+    pub(crate) fn edit_grab(
+        &mut self,
+        rect: Rect,
+        location: SmithayPoint<f64, Logical>,
+        button: u32,
+    ) -> EditGrab {
+        let grab = EditGrab {
+            start_data: GrabStartData {
+                focus: None,
+                button,
+                location,
+            },
+            origin: [rect.x, rect.y],
+        };
+        grab.point(self, location, false);
+        grab
+    }
+
+    pub(crate) fn annotation_laser(&mut self, on: bool) {
+        if let Some(laser) = self.annotations.laser.take() {
+            self.loop_handle.remove(laser.timer);
+        }
+        if on {
+            let timer = Timer::from_duration(LASER_TICK);
+            let token = self
+                .loop_handle
+                .insert_source(timer, |_, _, state: &mut DriftWm| {
+                    state.laser_tick();
+                    TimeoutAction::ToDuration(LASER_TICK)
+                });
+            if let Ok(timer) = token {
+                self.annotations.laser = Some(Laser {
+                    trail: Default::default(),
+                    timer,
+                });
+            }
+        }
+        self.annotations.drop_chrome();
+        self.mark_all_dirty();
+    }
+
+    fn laser_tick(&mut self) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let at = pointer.current_location();
+        let now = Instant::now();
+        let Some(laser) = &mut self.annotations.laser else {
+            return;
+        };
+        let fading = !laser.trail.is_empty();
+        while laser
+            .trail
+            .front()
+            .is_some_and(|(_, since)| now.duration_since(*since) > LASER_FADE)
+        {
+            laser.trail.pop_front();
+        }
+        let moved = laser
+            .trail
+            .back()
+            .is_none_or(|(last, _)| (last[0] - at.x).hypot(last[1] - at.y) > 1.0);
+        if moved {
+            laser.trail.push_back(([at.x, at.y], now));
+            if laser.trail.len() > LASER_POINTS {
+                laser.trail.pop_front();
+            }
+        }
+        let resting = laser.trail.len() == 1 && !moved;
+        if (moved || fading) && !resting {
+            self.mark_all_dirty();
+        }
+    }
+}
