@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use cosmic_text::{
-    Action, Attrs, AttrsList, Buffer, Color, Edit, Editor, Family, Metrics, Motion, Selection,
-    Shaping,
+    Action, Attrs, AttrsList, Buffer, Color, Edit, Editor, Family, FontSystem, Metrics, Motion,
+    PhysicalGlyph, Renderer, Selection, Shaping, Style as Slant, SwashCache, UnderlineStyle,
+    Weight,
 };
 use driftly_core::code;
 use driftly_core::model::{Id, NoteStyle, Shape};
@@ -12,10 +13,17 @@ use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::input::keyboard::{Keysym, ModifiersState, keysyms};
 use smithay::utils::Transform;
 
+use super::markdown::{self, Tone};
+
 const PAD: f64 = 5.0;
 const CODE_PAD: f64 = 12.0;
 const TAB_WIDTH: u16 = 4;
 const SELECTION: [u8; 4] = [10, 132, 255, 150];
+const HIDDEN: Color = Color::rgba(0, 0, 0, 0);
+const LINE_SPACING: f32 = 1.3;
+const HEADING_SCALES: [f32; 6] = [1.6, 1.4, 1.25, 1.1, 1.0, 1.0];
+const MUTED: f32 = 0.7;
+const FAINT: f32 = 0.45;
 
 #[derive(Clone, Copy)]
 pub enum Key {
@@ -32,6 +40,7 @@ pub enum Key {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum TextKind {
     Prose,
+    Markdown,
     Code { lang: Option<String> },
 }
 
@@ -43,20 +52,21 @@ impl TextKind {
                 lang,
                 ..
             } => Self::Code { lang: lang.clone() },
+            Shape::Note { .. } => Self::Markdown,
             _ => Self::Prose,
         }
     }
 
     fn family(&self) -> Family<'static> {
         match self {
-            Self::Prose => Family::SansSerif,
+            Self::Prose | Self::Markdown => Family::SansSerif,
             Self::Code { .. } => Family::Monospace,
         }
     }
 
     fn pad(&self) -> f64 {
         match self {
-            Self::Prose => PAD,
+            Self::Prose | Self::Markdown => PAD,
             Self::Code { .. } => CODE_PAD,
         }
     }
@@ -67,6 +77,118 @@ pub struct Look {
     pub color: [u8; 4],
     pub backing: Option<[u8; 4]>,
     pub cursor: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Ground {
+    ink: [u8; 4],
+    dark: bool,
+}
+
+impl Ground {
+    fn of(look: &Look) -> Self {
+        Self {
+            ink: look.color,
+            dark: look.backing.is_some(),
+        }
+    }
+
+    fn tint(&self, share: f32) -> Color {
+        let [r, g, b, a] = self.ink;
+        Color::rgba(r, g, b, (f32::from(a) * share) as u8)
+    }
+}
+
+pub fn line_metrics(size: f32) -> Metrics {
+    Metrics::new(size, (size * LINE_SPACING).round())
+}
+
+fn markdown_attrs(
+    style: &markdown::Style,
+    body: Metrics,
+    ground: &Ground,
+    span: usize,
+) -> Attrs<'static> {
+    let mut attrs = Attrs::new().family(if style.mono {
+        Family::Monospace
+    } else {
+        Family::SansSerif
+    });
+    if style.hidden {
+        return attrs
+            .metrics(Metrics::new(0.0, body.line_height))
+            .color(HIDDEN);
+    }
+    let scale = usize::from(style.heading)
+        .checked_sub(1)
+        .and_then(|level| HEADING_SCALES.get(level));
+    if let Some(scale) = scale {
+        attrs = attrs.metrics(line_metrics(body.font_size * scale));
+    }
+    if style.bold {
+        attrs = attrs.weight(Weight::BOLD);
+    }
+    if style.italic {
+        attrs = attrs.style(Slant::Italic);
+    }
+    if style.strike {
+        attrs = attrs.strikethrough();
+    }
+    if style.underline {
+        attrs = attrs.underline(UnderlineStyle::Single);
+    }
+    if style.strike || style.underline {
+        // cosmic-text 0.19 joins decorated glyphs whose decoration data is equal
+        // across the plain glyphs between them, so the unused overline color
+        // keeps the data of every span distinct
+        attrs = attrs.overline_color(Color(span as u32));
+    }
+    match style.tone {
+        Tone::Ink => attrs,
+        Tone::Muted => attrs.color(ground.tint(MUTED)),
+        Tone::Faint => attrs.color(ground.tint(FAINT)),
+        Tone::Color([r, g, b, a]) => attrs.color(Color::rgba(r, g, b, a)),
+    }
+}
+
+struct Canvas<'a> {
+    fonts: &'a mut FontSystem,
+    glyphs: &'a mut SwashCache,
+    pixels: &'a mut [u8],
+    width: i32,
+    height: i32,
+    pad: i32,
+}
+
+impl Renderer for Canvas<'_> {
+    fn rectangle(&mut self, x: i32, y: i32, w: u32, h: u32, color: Color) {
+        blend(
+            self.pixels,
+            self.width,
+            self.height,
+            (x + self.pad, y + self.pad, w as i32, h as i32),
+            color.as_rgba(),
+        );
+    }
+
+    fn glyph(&mut self, glyph: PhysicalGlyph, color: Color) {
+        if color.a() == 0 {
+            return;
+        }
+        let (pixels, width, height, pad) = (&mut *self.pixels, self.width, self.height, self.pad);
+        self.glyphs
+            .with_pixels(self.fonts, glyph.cache_key, color, |x, y, covered| {
+                let [r, g, b, coverage] = covered.as_rgba();
+                let alpha = (u16::from(coverage) * u16::from(color.a()) / 255) as u8;
+                blend(
+                    pixels,
+                    width,
+                    height,
+                    (glyph.x + x + pad, glyph.y + y + pad, 1, 1),
+                    [r, g, b, alpha],
+                );
+            });
+    }
 }
 
 pub fn key_for(modifiers: &ModifiersState, sym: Keysym) -> Option<Key> {
@@ -102,6 +224,8 @@ pub struct TextView {
     source: Source,
     kind: TextKind,
     scale: i32,
+    revealed: Option<usize>,
+    ground: Ground,
     extent: Option<(f64, f64)>,
     drawn: Option<u64>,
     buffer: Option<MemoryRenderBuffer>,
@@ -132,11 +256,10 @@ impl TextView {
         let (text, font_bits, scale, kind, _) = &source;
         let mut view = driftwm::text::with_text_engine(|fs, _| {
             let size = f32::from_bits(*font_bits) * *scale as f32;
-            let mut buffer = Buffer::new(fs, Metrics::new(size, (size * 1.3).round()));
-            buffer.set_size(fs, None, None);
-            buffer.set_tab_width(fs, TAB_WIDTH);
+            let mut buffer = Buffer::new(fs, line_metrics(size));
+            buffer.set_size(None, None);
+            buffer.set_tab_width(TAB_WIDTH);
             buffer.set_text(
-                fs,
                 text,
                 &Attrs::new().family(kind.family()),
                 Shaping::Advanced,
@@ -150,12 +273,17 @@ impl TextView {
                 kind: kind.clone(),
                 scale: *scale,
                 source: source.clone(),
+                revealed: None,
+                ground: Ground {
+                    ink: [u8::MAX; 4],
+                    dark: false,
+                },
                 extent: None,
                 drawn: None,
                 buffer: None,
             }
         })?;
-        view.highlight();
+        view.style();
         Some(view)
     }
 
@@ -163,27 +291,74 @@ impl TextView {
         (self.kind.pad() * f64::from(self.scale)).round() as i32
     }
 
-    fn edited(&mut self) {
-        self.highlight();
+    fn cursor_line(&self) -> Option<usize> {
+        (self.kind == TextKind::Markdown).then(|| self.editor.cursor().line)
+    }
+
+    fn laid_out_again(&mut self) {
+        self.style();
         self.extent = None;
         self.drawn = None;
     }
 
-    fn moved(&mut self) {
-        self.drawn = None;
+    fn edited(&mut self) {
+        self.revealed = self.cursor_line();
+        self.laid_out_again();
     }
 
-    fn highlight(&mut self) {
-        let TextKind::Code { lang } = &self.kind else {
-            return;
-        };
+    fn moved(&mut self) {
+        self.drawn = None;
+        self.reveal(true);
+    }
+
+    fn reveal(&mut self, editing: bool) {
+        let line = self.cursor_line().filter(|_| editing);
+        if line != self.revealed {
+            self.revealed = line;
+            self.laid_out_again();
+        }
+    }
+
+    fn stand_on(&mut self, ground: Ground) {
+        if self.kind == TextKind::Markdown && self.ground != ground {
+            self.ground = ground;
+            self.style();
+        }
+    }
+
+    fn style(&mut self) {
+        match &self.kind {
+            TextKind::Prose => {}
+            TextKind::Markdown => self.format(),
+            TextKind::Code { lang } => self.highlight(lang.clone()),
+        }
+    }
+
+    fn format(&mut self) {
+        let mut lines = markdown::spans(&self.text(), self.revealed, self.ground.dark).into_iter();
+        let ground = self.ground;
+        self.editor.with_buffer_mut(|buffer| {
+            let body = buffer.metrics();
+            let defaults = Attrs::new().family(Family::SansSerif);
+            for line in &mut buffer.lines {
+                let mut attrs = AttrsList::new(&defaults);
+                let spans = lines.next().unwrap_or_default();
+                for (span, (range, style)) in spans.into_iter().enumerate() {
+                    attrs.add_span(range, &markdown_attrs(&style, body, &ground, span));
+                }
+                line.set_attrs_list(attrs);
+            }
+        });
+    }
+
+    fn highlight(&mut self, lang: Option<String>) {
         let text = self.text();
         let fenced = code::fence(&text);
         let lang = fenced
             .as_ref()
             .map(|fenced| fenced.lang.clone())
             .unwrap_or_else(|| code::shebang(&text))
-            .or_else(|| lang.clone());
+            .or(lang);
         let skipped = usize::from(fenced.is_some());
         let family = self.kind.family();
         self.editor.with_buffer_mut(|buffer| {
@@ -317,6 +492,7 @@ impl TextView {
     }
 
     pub fn raster(&mut self, look: Look) -> Option<&MemoryRenderBuffer> {
+        self.stand_on(Ground::of(&look));
         let (width, height) = self.extent()?;
         let mut hasher = std::hash::DefaultHasher::new();
         self.text().hash(&mut hasher);
@@ -354,29 +530,17 @@ impl TextView {
             }
             let [r, g, b, a] = look.color;
             let text = Color::rgba(r, g, b, a);
-            let cursor = if look.cursor {
-                text
-            } else {
-                Color::rgba(0, 0, 0, 0)
-            };
+            let cursor = if look.cursor { text } else { HIDDEN };
             let [sr, sg, sb, sa] = SELECTION;
-            editor.draw(
-                fs,
-                cache,
-                text,
-                cursor,
-                Color::rgba(sr, sg, sb, sa),
-                text,
-                |x, y, w, h, c| {
-                    blend(
-                        &mut pixels,
-                        width,
-                        height,
-                        (x + pad, y + pad, w as i32, h as i32),
-                        [c.r(), c.g(), c.b(), c.a()],
-                    );
-                },
-            );
+            let mut canvas = Canvas {
+                fonts: fs,
+                glyphs: cache,
+                pixels: &mut pixels,
+                width,
+                height,
+                pad,
+            };
+            editor.render(&mut canvas, text, cursor, Color::rgba(sr, sg, sb, sa), text);
             MemoryRenderBuffer::from_slice(
                 &pixels,
                 Fourcc::Abgr8888,
@@ -405,7 +569,7 @@ impl Texts {
         kind: &TextKind,
         font_size: f64,
         scale: i32,
-        keep: bool,
+        editing: bool,
     ) -> Option<&mut TextView> {
         let source = (
             text.to_string(),
@@ -417,11 +581,13 @@ impl Texts {
         let stale = self
             .views
             .get(&id)
-            .is_none_or(|view| !keep && view.source != source);
+            .is_none_or(|view| !editing && view.source != source);
         if stale {
             self.views.insert(id, TextView::new(source)?);
         }
-        self.views.get_mut(&id)
+        let view = self.views.get_mut(&id)?;
+        view.reveal(editing);
+        Some(view)
     }
 
     pub fn get_mut(&mut self, id: Id) -> Option<&mut TextView> {

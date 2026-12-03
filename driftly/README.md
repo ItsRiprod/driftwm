@@ -19,7 +19,7 @@ are relative to this folder.
 | `crates/driftly` | the daemon and the `driftly` command |
 | `crates/driftly-config` | evaluates `driftly.lua` for the compositor and the daemon; holds the built-in `driftly.whiteboard` and `driftly.spaces` modules |
 | `../src/driftly/` | the fork's code inside the compositor: the annotation layer (`annotations/`, `render.rs`, `shaders/`), the Lua config glue (`config.rs`), hot reload (`config_watch.rs`) and their in-process tests (`tests/`) |
-| `dev/` | `setup` (install and update in one command), the fork session, the installer, the session entry and the starter config |
+| `dev/` | `setup` (the first install), `update` (pull, build and install; run it as often as you like), the fork session, the installer, the session entry and the starter config |
 | `rofi/` | `rofi-driftly` (the whiteboard menu) and `rofi-keybinds` (the key cheatsheet, a rofi script mode) |
 | `docs/` | spec, architecture, spike notes |
 
@@ -112,6 +112,11 @@ finishes a note); arrows, Home and End move, with Ctrl by word and with Shift se
 selects all; Ctrl+C, Ctrl+X and Ctrl+V use the clipboard; a click in the text places the cursor
 and a drag selects. Your driftwm key bindings keep working. The focused application gets no keys
 until typing ends. A note made over a window attaches to it.
+
+A note and a sticky note are Markdown. Headings (`#` to `######`), `**bold**`, `*italic*`,
+`~~struck~~`, `` `code` ``, `[links](url)` and `[[wikilinks]]`, lists, task items (`- [x]` strikes
+its text), `>` quotes and fenced code blocks are formatted and their markers hidden. While you
+type, the line the cursor is on shows its source; every other line stays formatted.
 
 In a code block Tab indents by four spaces (the selected lines, if any) and Shift+Tab takes one
 level back; Enter keeps the indent of the line above. Its language is, in order: a first line like
@@ -282,7 +287,7 @@ reads at login. A running session keeps the binaries it started with.
 
 ```sh
 dev/install          # after the tests pass; takes effect at the next login
-dev/setup --update   # pull, build, install and migrate in one go; see the top-level README
+dev/update           # pull (when nothing is uncommitted), build and install; see the top-level README
 ```
 
 `dev/install` also copies `../config.reference.toml` next to the binaries (the keybind
@@ -407,6 +412,8 @@ renamed to `NAME.json.unreadable-TIMESTAMP`, never overwritten.
   window.
 - Typing covers what the US layout produces; there is no compose key or input method.
 - A note is as wide as its longest line; there is no wrapping and no manual resize.
+- A note's Markdown is styled text only: no panel behind a fenced block, no drawn checkboxes or
+  bullets, no tables or images, and links and task boxes do not react to clicks.
 - Code is colored with syntect's bundled syntaxes and one dark theme (base16-ocean.dark); TypeScript,
   TOML, Kotlin and Swift are not among them.
 - Only tested on one output at scale 1.

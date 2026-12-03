@@ -455,10 +455,10 @@ impl<R: DriftRenderer> Painter<'_, R> {
         kind: &TextKind,
         font_size: f64,
         look: Look,
-        keep: bool,
+        editing: bool,
     ) -> Option<(MemoryRenderBuffer, f64, f64)> {
         let mut texts = self.texts.borrow_mut();
-        let view = texts.view(id, text, kind, font_size, self.text_scale, keep)?;
+        let view = texts.view(id, text, kind, font_size, self.text_scale, editing)?;
         let (width, height) = view.extent()?;
         Some((view.raster(look)?.clone(), width, height))
     }

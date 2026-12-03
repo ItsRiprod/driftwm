@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use cosmic_text::{Attrs, Buffer, Color, Family, Metrics, Shaping};
+use cosmic_text::{Attrs, Buffer, Color, Family, Shaping};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::utils::Transform;
@@ -21,10 +21,9 @@ pub struct Labels {
 fn raster(text: &str, font_size: f64, color: [u8; 4], scale: i32) -> Option<Label> {
     driftwm::text::with_text_engine(|fs, cache| {
         let size = (font_size * f64::from(scale)) as f32;
-        let mut buffer = Buffer::new(fs, Metrics::new(size, (size * 1.3).round()));
-        buffer.set_size(fs, None, None);
+        let mut buffer = Buffer::new(fs, super::editor::line_metrics(size));
+        buffer.set_size(None, None);
         buffer.set_text(
-            fs,
             text,
             &Attrs::new().family(Family::SansSerif),
             Shaping::Advanced,

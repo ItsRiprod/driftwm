@@ -109,7 +109,7 @@ impl DriftWm {
             let mut texts = self.annotations.texts.borrow_mut();
             texts.remove(id);
             texts
-                .view(id, &text, &kind, font_size, scale, false)
+                .view(id, &text, &kind, font_size, scale, true)
                 .ok_or("fonts are not loaded yet")?;
         }
         self.annotations.editing = Some(Editing { id, repeat: None });

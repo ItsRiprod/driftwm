@@ -5,11 +5,14 @@ built=$("$root/dev/target-dir")/release
 for name in driftwm driftly; do
     [[ -x $built/$name ]] || { echo "install: $built/$name is not built" >&2; exit 1; }
 done
-stamp=$(date +%Y%m%d-%H%M%S)
-mkdir -p "$root/dist/$stamp"
-cp "$built/driftwm" "$built/driftly" "$root/../config.reference.toml" "$root"/rofi/rofi-* "$root/dist/$stamp/"
-ln -sfn "$stamp" "$root/dist/current.new"
-mv -T "$root/dist/current.new" "$root/dist/current"
+files=("$built/driftwm" "$built/driftly" "$root/../config.reference.toml" "$root"/rofi/rofi-*)
+installed() {
+    local file
+    [[ $(find "$root/dist/current/" -type f 2>/dev/null | wc -l) -eq ${#files[@]} ]] || return 1
+    for file in "${files[@]}"; do
+        cmp -s "$file" "$root/dist/current/${file##*/}" || return 1
+    done
+}
 in_use() {
     local exe
     for exe in /proc/[0-9]*/exe; do
@@ -17,10 +20,20 @@ in_use() {
     done
     return 1
 }
-mapfile -t old < <(find "$root/dist" -mindepth 1 -maxdepth 1 -type d ! -name "$stamp" | sort | head -n -2)
-for dir in "${old[@]}"; do
-    in_use "$dir" || rm -rf "$dir"
-done
+if installed; then
+    echo "dist/current is already this build"
+else
+    stamp=$(date +%Y%m%d-%H%M%S)
+    mkdir -p "$root/dist/$stamp"
+    cp "${files[@]}" "$root/dist/$stamp/"
+    ln -sfn "$stamp" "$root/dist/current.new"
+    mv -T "$root/dist/current.new" "$root/dist/current"
+    mapfile -t old < <(find "$root/dist" -mindepth 1 -maxdepth 1 -type d ! -name "$stamp" | sort | head -n -2)
+    for dir in "${old[@]}"; do
+        in_use "$dir" || rm -rf "$dir"
+    done
+    echo "installed $stamp; it takes effect at the next login to the driftly session"
+fi
 config_home=${XDG_CONFIG_HOME:-$HOME/.config}
 install -Dm644 "$root/../resources/driftwm-portals.conf" "$config_home/xdg-desktop-portal/driftly-portals.conf"
 sed 's/driftwm session/driftly session/' "$root/../resources/driftwm-shutdown.target" |
@@ -30,4 +43,3 @@ if [[ ! -e $config_home/driftly/driftly.lua ]]; then
     install -Dm644 "$root/dev/driftly.lua" "$config_home/driftly/driftly.lua"
     echo "wrote a starter config to $config_home/driftly/driftly.lua"
 fi
-echo "installed $stamp; it takes effect at the next login to the driftly session"

@@ -145,13 +145,13 @@ fn shape_line(
     weight: FontWeight,
 ) -> Buffer {
     let mut buffer = Buffer::new(fs, Metrics::new(size, size * 1.25));
-    buffer.set_wrap(fs, Wrap::None);
+    buffer.set_wrap(Wrap::None);
     // No width constraint → never wraps; generous height fits the single line.
-    buffer.set_size(fs, None, Some(size * 4.0));
+    buffer.set_size(None, Some(size * 4.0));
     let attrs = Attrs::new()
         .family(family_of(font))
         .weight(weight_of(weight));
-    buffer.set_text(fs, text, &attrs, Shaping::Advanced, None);
+    buffer.set_text(text, &attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(fs, false);
     buffer
 }

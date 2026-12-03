@@ -504,6 +504,38 @@ fn a_note_is_hit_anywhere_on_its_text_and_grows_with_it() {
 }
 
 #[test]
+fn a_note_shows_its_markdown_source_only_on_the_line_being_typed() {
+    let source = "# **wide**\nx";
+    let (mut f, _server, _events) = editing(source);
+    let plain = ModifiersState::default();
+    let size = |f: &mut Fixture, index: usize| {
+        let bounds = f.state().annotation_query()[index].bounds.unwrap();
+        (bounds.w, bounds.h)
+    };
+    let formatted = size(&mut f, 0);
+    press(&mut f, plain, Keysym::Up);
+    let revealed = size(&mut f, 0);
+    assert!(
+        revealed.0 > formatted.0 + 10.0,
+        "{revealed:?} against {formatted:?}"
+    );
+    press(&mut f, plain, Keysym::Down);
+    assert_eq!(size(&mut f, 0), formatted);
+    press(&mut f, plain, Keysym::Escape);
+    assert_eq!(text_of(&mut f), source);
+    f.state()
+        .annotations
+        .set(vec![note(1, source), note(2, "wide\nx")])
+        .unwrap();
+    assert_eq!(size(&mut f, 0), formatted);
+    let unmarked = size(&mut f, 1);
+    assert!(
+        formatted.0 > unmarked.0 && formatted.1 > unmarked.1,
+        "a heading is larger: {formatted:?} against {unmarked:?}"
+    );
+}
+
+#[test]
 fn a_held_key_repeats_until_it_is_released() {
     let (mut f, _server, _events) = editing("");
     key_press(&mut f, KEY_X);

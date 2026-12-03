@@ -11,35 +11,17 @@ packages=(
     xdg-desktop-portal xdg-desktop-portal-wlr pipewire wireplumber libnotify rofi
 )
 
+. "$root/dev/lib.sh"
+
 later=()
 
-step() { printf '\n==> %s\n' "$*"; }
-note() { printf '    %s\n' "$*"; }
-fail() {
-    printf 'setup: %s\n' "$*" >&2
-    exit 1
-}
-
-update=false
-case ${1:-} in
-"") ;;
---update) update=true ;;
-*)
-    echo "usage: driftly/dev/setup [--update]" >&2
+[[ $# -eq 0 ]] || {
+    echo "usage: driftly/dev/setup" >&2
     exit 2
-    ;;
-esac
-
+}
 [[ $EUID -ne 0 ]] || fail "run it as your user; it asks for sudo when it needs it"
 command -v pacman >/dev/null || fail "this script is for Arch Linux; elsewhere follow the README"
 git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || fail "$repo is not a git checkout"
-
-if $update; then
-    step "Updating $repo"
-    [[ -z $(git -C "$repo" status --porcelain --untracked-files=no) ]] ||
-        fail "the checkout has uncommitted changes; commit or stash them first"
-    git -C "$repo" pull --ff-only
-fi
 
 missing=$(pacman -T "${packages[@]}" || true)
 cargo --version >/dev/null 2>&1 || command -v rustup >/dev/null || missing="$missing rustup"
@@ -53,11 +35,7 @@ if ! cargo --version >/dev/null 2>&1; then
     rustup default stable
 fi
 
-step "Building"
-(cd "$repo" && nice -n 19 cargo build --release --locked)
-
-step "Installing"
-"$root/dev/install"
+"$root/dev/update"
 
 entry=$(sed "s|@SESSION@|$root/dev/session|" "$root/dev/driftly.desktop")
 if [[ ! -f $sessions/driftly.desktop || $(<"$sessions/driftly.desktop") != "$entry" ]]; then
@@ -105,17 +83,8 @@ if pacman -Q driftwm >/dev/null 2>&1; then
     later+=("the stock driftwm package is not needed; after logging in to driftly, remove it with: sudo pacman -R driftwm")
 fi
 
-step "Checking the config"
-if ! env -u DRIFTWM_CONFIG "$root/dist/current/driftwm" --check-config; then
-    later+=("driftly.lua has an error (above); driftly still starts, on its defaults, and shows the error")
-fi
-
-step "Done"
-if systemctl --user -q is-active driftly.service; then
-    note "The new build takes effect at your next login."
-else
-    note "Log out and pick \"driftly\" at the login screen."
-fi
+step "Set up"
+systemctl --user -q is-active driftly.service || note "Log out and pick \"driftly\" at the login screen."
 for line in "${later[@]}"; do
     note "$line"
 done

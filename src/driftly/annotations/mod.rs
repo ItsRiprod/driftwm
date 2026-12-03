@@ -3,6 +3,7 @@ pub mod editor;
 pub mod highlight;
 pub mod input;
 pub mod ipc;
+pub mod markdown;
 pub mod standins;
 pub mod text;
 

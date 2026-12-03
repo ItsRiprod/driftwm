@@ -212,6 +212,22 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
   base16-ocean.dark theme), each line's colors set as cosmic-text attribute spans; the grammars
   load once on a worker thread at startup and code draws uncolored until they land, then the view
   rebuilds because readiness is part of its cache key
+- a plain or sticky note is Markdown (`src/driftly/annotations/markdown.rs`): pulldown-cmark
+  parses the raw text on every change, each element paints its style over the bytes it covers,
+  and what no text event covers is syntax. The result is one list of styled byte ranges per line,
+  set as cosmic-text attribute spans the way code colors are. Syntax is hidden by a span of font
+  size 0 that keeps the body line height (a line takes its height from its spans), so the buffer
+  always holds the source and cursor offsets never need mapping. The line the cursor is on is
+  styled with its syntax shown instead, restyled when the cursor changes line; a view that is not
+  typed into reveals nothing
+- never hidden: leading whitespace, list markers, task boxes, quote prefixes, fence lines, rules,
+  images, and a line that would otherwise show nothing
+- colors come from the look at raster time (`Ground`), so a change of ink restyles without a new
+  layout: dimmed tones are the ink at lower alpha, and a fenced block takes syntect colors only
+  over the dark backing of a plain note
+- the view is drawn through a `cosmic_text::Renderer` (`Canvas`) instead of `Editor::draw`,
+  because that drops a color's alpha: `Canvas` applies it and skips glyphs with none, which is
+  what keeps hidden syntax from being rastered at size 0
 - the `edited` event carries the raw text; `Shape::set_text` in `driftly-core` turns a leading
   ` ```lang ` line or a shebang into the code block's `lang` on both sides, so the compositor's copy
   and the daemon's agree without another round trip
@@ -257,7 +273,7 @@ Small hook calls in upstream files; everything else is in new files under `src/d
 
 | File | Hook |
 |---|---|
-| `Cargo.toml` | path dependencies on `driftly-core` and `driftly-config`; the `driftly` crates as workspace members |
+| `Cargo.toml` | path dependencies on `driftly-core` and `driftly-config`; the `driftly` crates as workspace members; `pulldown-cmark`; cosmic-text 0.19 instead of 0.17, for text decorations (drop this hook when upstream moves) |
 | `src/main.rs` | `mod driftly;`; installs `driftly::config_watch` on the event loop |
 | `src/render/mod.rs` | `mod annotations;` with `#[path = "../driftly/render.rs"]` |
 | `src/tests/mod.rs` | `mod annotations;` and the focus warp tests, each with `#[path]` into `src/driftly/tests/` |
@@ -271,7 +287,7 @@ Small hook calls in upstream files; everything else is in new files under `src/d
 | `src/render/mod.rs` | compile shaders; push attached items before each window, and before each stand-in's chrome; the `above` and `below` buckets and the blur prefix |
 | `src/input/pointer.rs` | `annotation_button` first in `on_pointer_button` |
 | `src/input/keyboard.rs` | `annotation_key` in the key filter (Escape and Enter during a pick, every key while typing) |
-| `src/text.rs` | `with_text_engine` |
+| `src/text.rs` | `with_text_engine`; the three buffer setters in `shape_line` without the font system argument, as cosmic-text 0.19 takes them |
 | `src/handlers/mod.rs` | `send_selection` for text copied out of a note |
 | `src/state/session_store.rs` | `materialize_entry` and `valid_entry_geometry` made `pub(crate)` |
 | `src/state/mod.rs` | `valid_entry_geometry` added to the existing `pub(crate) use session_store::{..}` |
@@ -495,4 +511,5 @@ use it for real recordings, then retire the Python version.
 | Frequent driftwm releases (12 between July and late October 2026) conflict with the fork | rebase per release while the diff is small; stay on a tagged release, not `main` |
 | Stroke rendering cost at high item counts | S2 decides the technique; cache per item and zoom bucket |
 | No input-method composition in note editing | accepted; revisit if needed |
+| cosmic-text 0.19 joins two decorated runs with equal decoration data across the plain glyphs between them (two links on a line shared one underline) | every decorated span carries its index in the unused overline color; remove when cosmic-text checks that the runs touch |
 | Building and testing load the machine | builds at low priority on 8 cores; one full test run per milestone, failing modules rerun alone; no soak, load or mutation runs |

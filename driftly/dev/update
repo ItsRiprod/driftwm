@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+repo=$(cd "$root/.." && pwd)
+. "$root/dev/lib.sh"
+
+later=()
+
+[[ $# -eq 0 ]] || {
+    echo "usage: driftly/dev/update" >&2
+    exit 2
+}
+[[ $EUID -ne 0 ]] || fail "run it as your user"
+git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || fail "$repo is not a git checkout"
+
+step "Fetching"
+if [[ -n $(git -C "$repo" status --porcelain --untracked-files=no) ]]; then
+    note "skipped: the checkout has uncommitted changes, so it is built as it is"
+elif ! git -C "$repo" rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1; then
+    note "skipped: the checkout follows no remote branch"
+elif ! git -C "$repo" pull --ff-only; then
+    later+=("the pull failed (above), so the checkout was built as it was")
+fi
+
+step "Building"
+(cd "$repo" && nice -n 19 cargo build --release --locked)
+
+step "Installing"
+"$root/dev/install"
+
+step "Checking the config"
+if ! env -u DRIFTWM_CONFIG "$root/dist/current/driftwm" --check-config; then
+    later+=("driftly.lua has an error (above); driftly still starts, on its defaults, and shows the error")
+fi
+
+current=$(readlink -f "$root/dist/current")
+for exe in /proc/[0-9]*/exe; do
+    running=$(readlink "$exe" 2>/dev/null) || continue
+    if [[ $running == "$root"/dist/*/driftwm && $running != "$current/driftwm" ]]; then
+        later+=("the running session is on an older build; log out and back in to use this one")
+        break
+    fi
+done
+
+step "Done"
+for line in "${later[@]}"; do
+    note "$line"
+done

@@ -40,21 +40,26 @@ git clone https://github.com/ItsRiprod/driftwm.git ~/driftwm && ~/driftwm/driftl
 
 Then log out and pick "driftly" at the login screen. The stock driftwm package is not needed.
 
-To update later, or to move over from the old fork session:
+To update later:
 
 ```bash
-~/driftwm/driftly/dev/setup --update
+~/driftwm/driftly/dev/update
 ```
 
-`driftly/dev/setup` only does what is missing, so running it again is safe. It asks for `sudo` only to install packages and the login entry. In order, it:
+`driftly/dev/update` needs no `sudo` and is safe to run as often as you like; when nothing changed it installs nothing. In order, it:
 
-1. with `--update`, pulls (`git pull --ff-only`; it stops if the checkout has uncommitted changes),
-2. installs the packages that are missing (`base-devel git python seatd libinput libdisplay-info mesa libxkbcommon xdg-desktop-portal xdg-desktop-portal-wlr pipewire wireplumber libnotify rofi`, and `rustup` when there is no `cargo`),
-3. builds with `cargo build --release --locked`,
-4. runs `driftly/dev/install`, which copies `driftwm`, `driftly`, the rofi scripts and `config.reference.toml` into `driftly/dist/<stamp>`, points `driftly/dist/current` at it, installs `~/.config/xdg-desktop-portal/driftly-portals.conf` and `~/.config/systemd/user/driftly-shutdown.target`, and writes a starter `~/.config/driftly/driftly.lua` when there is none,
-5. installs `/usr/share/wayland-sessions/driftly.desktop` when it is missing or out of date,
-6. moves over from the old fork session: removes its `driftwm-fork.desktop` entry, moves `~/.local/share/driftmark-native` to `~/.local/share/driftly`, deletes the old `driftmark/` build folder, and names old config files it no longer reads,
-7. checks `driftly.lua` with `driftwm --check-config`.
+1. pulls (`git pull --ff-only`) when the checkout has no uncommitted changes; otherwise, or when the branch follows no remote branch, it skips the pull and builds the checkout as it is, and a pull that fails is reported and the build goes on,
+2. builds with `cargo build --release --locked` at low priority (`CARGO_BUILD_JOBS=8` in front limits it to 8 cores),
+3. runs `driftly/dev/install`, which copies `driftwm`, `driftly`, the rofi scripts and `config.reference.toml` into `driftly/dist/<stamp>` and points `driftly/dist/current` at it, unless `dist/current` already holds exactly those files; it also installs `~/.config/xdg-desktop-portal/driftly-portals.conf` and `~/.config/systemd/user/driftly-shutdown.target`, and writes a starter `~/.config/driftly/driftly.lua` when there is none,
+4. checks `driftly.lua` with `driftwm --check-config`,
+5. says so when the running session is still on an older build. A new build takes effect at the next login.
+
+`driftly/dev/setup` is for the first install, and for moving over from the old fork session. It only does what is missing, so running it again is safe, and it asks for `sudo` only to install packages and the login entry. In order, it:
+
+1. installs the packages that are missing (`base-devel git python seatd libinput libdisplay-info mesa libxkbcommon xdg-desktop-portal xdg-desktop-portal-wlr pipewire wireplumber libnotify rofi`, and `rustup` when there is no `cargo`),
+2. runs `driftly/dev/update`,
+3. installs `/usr/share/wayland-sessions/driftly.desktop` when it is missing or out of date,
+4. moves over from the old fork session: removes its `driftwm-fork.desktop` entry, moves `~/.local/share/driftmark-native` to `~/.local/share/driftly`, deletes the old `driftmark/` build folder, and names old config files it no longer reads.
 
 Optional: `xwayland-satellite` for X11 apps, `hyprpicker` for the color picker key, and a terminal (`Super+Return` runs the first of foot, alacritty, kitty and friends; bind another one in the config). Lua is built in, so no `lua` package is needed.
 
