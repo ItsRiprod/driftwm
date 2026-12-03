@@ -300,6 +300,7 @@ impl DriftWm {
             decoration_scale: 1,
             render: RenderCache::new(),
             annotations: Default::default(),
+            tiling: Default::default(),
             window_animations: Default::default(),
             closing_snapshots: Vec::new(),
             standin_fades: Vec::new(),

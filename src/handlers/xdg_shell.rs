@@ -304,6 +304,7 @@ impl XdgShellHandler for DriftWm {
         }
 
         if let Some(ref window) = window {
+            self.tile_closing(window, fs_output.is_some());
             // Pick a window to follow when the destroyed one was focused.
             // Priority: explicit parent (xdg_toplevel.set_parent), then the
             // MRU history entry that's spatially related (cluster member or

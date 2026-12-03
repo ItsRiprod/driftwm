@@ -725,6 +725,7 @@ pub struct DriftWm {
     pub decoration_scale: i32,
     pub render: RenderCache,
     pub annotations: crate::driftly::annotations::Annotations,
+    pub tiling: crate::driftly::tiling::Tiling,
     /// Per-window open/close/move/resize/fullscreen animation bookkeeping,
     /// keyed by stable `ElementId`. Render-only; the stage stays authoritative.
     pub(crate) window_animations: window_animation::WindowAnimations,

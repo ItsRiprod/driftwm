@@ -106,6 +106,7 @@ pub struct Annotations {
     pub selected: Vec<Id>,
     pub ui_scale: f64,
     pub locked: bool,
+    pub hidden: bool,
     pub drag: Vec<Drag>,
     pub marquee: Option<Rect>,
     pub pick: Option<PickState>,
@@ -127,6 +128,7 @@ impl Default for Annotations {
             selected: Vec::new(),
             ui_scale: 1.0,
             locked: false,
+            hidden: false,
             drag: Vec::new(),
             marquee: None,
             pick: None,
@@ -195,7 +197,15 @@ impl Annotations {
     }
 
     pub fn chrome(&self) -> &[Id] {
-        if self.locked { &[] } else { &self.selected }
+        if self.locked || self.hidden {
+            &[]
+        } else {
+            &self.selected
+        }
+    }
+
+    pub fn shown(&self) -> &[Item] {
+        if self.hidden { &[] } else { &self.items }
     }
 
     pub fn drop_chrome(&mut self) {
@@ -499,7 +509,7 @@ impl DriftWm {
     }
 
     fn annotation_paint_order(&self) -> Vec<&Item> {
-        let items = &self.annotations.items;
+        let items = self.annotations.shown();
         let mut attached: Vec<(usize, &Item)> = items
             .iter()
             .filter_map(|item| match item.layer {
@@ -561,7 +571,7 @@ impl DriftWm {
     ) -> Option<Id> {
         let reach = HIT_REACH / self.zoom();
         self.annotations
-            .items
+            .shown()
             .iter()
             .filter(|item| item.id != except)
             .filter_map(|item| Some((item, self.annotation_rect(item)?.inflate(reach, reach))))

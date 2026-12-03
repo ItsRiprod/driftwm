@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use driftly_core::model::{MAX_EXTENT, MIN_SIZE, Rect};
 use driftly_core::protocol::{Event, MAX_HINT, Pick, PickMode, Request, Response};
 use serde::Serialize;
+use smithay::output::Output;
 
 use crate::ipc::protocol::Response as Reply;
 use crate::state::DriftWm;
@@ -52,6 +53,7 @@ impl DriftWm {
             self.drop_annotation_edit();
             self.annotation_laser(false);
             self.annotations.locked = false;
+            self.annotations.hidden = false;
         }
     }
 
@@ -82,28 +84,34 @@ impl DriftWm {
         self.begin_annotation_pick(pick)
     }
 
-    fn annotation_view(&self) -> Result<Response, String> {
-        let output = self.active_output().ok_or("driftwm has no output")?;
-        let (camera, zoom) = self.landing_view_on(&output);
-        let size = crate::state::output_logical_size(&output);
-        let usable = self.usable_area_on(&output);
+    pub(crate) fn annotation_area(&self, output: &Output) -> (Rect, Rect, f64) {
+        let (camera, zoom) = self.landing_view_on(output);
+        let usable = self.usable_area_on(output);
         let usable = Rect::new(
             f64::from(usable.loc.x),
             f64::from(usable.loc.y),
             f64::from(usable.size.w),
             f64::from(usable.size.h),
         );
+        let area = Rect::new(
+            camera.x + usable.x / zoom,
+            camera.y + usable.y / zoom,
+            usable.w / zoom,
+            usable.h / zoom,
+        );
+        (usable, area, zoom)
+    }
+
+    fn annotation_view(&self) -> Result<Response, String> {
+        let output = self.active_output().ok_or("driftwm has no output")?;
+        let (usable, area, zoom) = self.annotation_area(&output);
+        let size = crate::state::output_logical_size(&output);
         Ok(Response::View {
             output: output.name(),
             size: [f64::from(size.w), f64::from(size.h)],
             zoom,
             usable,
-            area: Rect::new(
-                camera.x + usable.x / zoom,
-                camera.y + usable.y / zoom,
-                usable.w / zoom,
-                usable.h / zoom,
-            ),
+            area,
         })
     }
 
@@ -122,8 +130,9 @@ impl DriftWm {
             Request::CancelPick => self.cancel_annotation_pick(),
             Request::Edit { id: Some(id) } => self.begin_annotation_edit(id)?,
             Request::Edit { id: None } => self.finish_annotation_edit(),
-            Request::Flags { locked } => {
+            Request::Flags { locked, hidden } => {
                 self.annotations.locked = locked;
+                self.annotations.hidden = hidden;
                 self.annotations.drop_chrome();
             }
             Request::Laser { on } => self.annotation_laser(on),
@@ -154,6 +163,24 @@ impl DriftWm {
                 let ids = self.dismiss_standins(&ids)?;
                 self.mark_all_dirty();
                 return Ok(Response::Dismissed { ids });
+            }
+            Request::Tiling { auto, gap, padding } => {
+                self.tiling.configure(auto, gap, padding)?;
+            }
+            Request::Send { window, frame } => {
+                let placed = self.tile_send(window, frame)?;
+                self.mark_all_dirty();
+                return Ok(placed);
+            }
+            Request::Shove { window, direction } => {
+                let shoved = self.tile_shove(window, direction)?;
+                self.mark_all_dirty();
+                return Ok(shoved);
+            }
+            Request::Grid { frame } => {
+                let gridded = self.tile_grid(frame)?;
+                self.mark_all_dirty();
+                return Ok(gridded);
             }
             Request::Subscribe => unreachable!("Subscribe needs the stream"),
         }

@@ -17,12 +17,13 @@ use std::process::{ExitCode, Stdio};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use driftly_core::model::{Anchor, Heads, NoteStyle, Point, Route};
+use driftly_core::tiling::Direction;
 use driftly_core::tools::Tool;
 use serde_json::Value;
 
 use command::{
-    ArrowArgs, BoardAction, Command, Direction, FitTarget, Flag, Geometry, LayerArg, MarkArgs,
-    NoteArgs, Reply, SessionAction, SetArgs, SpaceAction, SpaceTarget, Switch, Target, flip_point,
+    ArrowArgs, BoardAction, Command, FitTarget, Flag, Geometry, LayerArg, MarkArgs, NoteArgs,
+    Reply, SessionAction, SetArgs, SpaceAction, SpaceTarget, Switch, Target, flip_point,
 };
 
 #[derive(Parser)]
@@ -53,6 +54,14 @@ enum RouteOpt {
     Straight,
     Elbow,
     Curve,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DirectionOpt {
+    Left,
+    Right,
+    Up,
+    Down,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -157,7 +166,7 @@ enum SpaceSub {
     /// Go to the previous space
     Prev,
     /// Give the focused window the half of its frame (or of the screen) on that side and stack the other windows in the rest
-    Move { direction: Direction },
+    Move { direction: DirectionOpt },
     /// Arrange the windows in a space in a grid (the current space unless one is named)
     Tile { target: Option<String> },
     /// List the spaces as JSON
@@ -441,6 +450,15 @@ fn flag(flag: Flag, switch: Switch) -> Command {
     Command::Flag { flag, switch }
 }
 
+fn direction(direction: DirectionOpt) -> Direction {
+    match direction {
+        DirectionOpt::Left => Direction::Left,
+        DirectionOpt::Right => Direction::Right,
+        DirectionOpt::Up => Direction::Up,
+        DirectionOpt::Down => Direction::Down,
+    }
+}
+
 fn route(route: RouteOpt) -> Route {
     match route {
         RouteOpt::Straight => Route::Straight,
@@ -656,7 +674,9 @@ fn command(sub: Sub) -> Result<Command, String> {
         Sub::Space { action } => Command::Space {
             action: match action {
                 SpaceSub::Assign { slot, id, view } => SpaceAction::Assign { slot, id, view },
-                SpaceSub::Move { direction } => SpaceAction::Move { direction },
+                SpaceSub::Move { direction: side } => SpaceAction::Move {
+                    direction: direction(side),
+                },
                 SpaceSub::Unassign { slot } => SpaceAction::Unassign { slot },
                 SpaceSub::Go { target, create } => SpaceAction::Go {
                     target: space_target(&target, create)?,

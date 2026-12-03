@@ -1,7 +1,7 @@
 # driftly: architecture and plan
 
-Option B: a Rust daemon owns the board, and an annotation layer inside a driftwm fork owns
-drawing and interaction. The fork may stay a fork permanently; its change stays small and
+Option B: a Rust daemon owns the board, and a layer inside a driftwm fork owns drawing,
+interaction and where windows sit inside a frame. The fork may stay a fork permanently; its change stays small and
 self-contained so each driftwm release rebases cheaply.
 
 Facts about driftwm are tagged VERIFIED (read in source at tag `v0.21.0`, commit
@@ -27,9 +27,10 @@ reference, at any z position.
 
 | Component | Language | Lives in | Owns |
 |---|---|---|---|
-| `driftly-core` | Rust | `driftly/crates/driftly-core` in this repo, no smithay | item model, IPC types, anchor resolution, connector routing, hit-testing, reveal timing; text measurement is passed in by the caller |
+| `driftly-core` | Rust | `driftly/crates/driftly-core` in this repo, no smithay | item model, IPC types, anchor resolution, connector routing, hit-testing, reveal timing, the tiling geometry (`tiling`); text measurement is passed in by the caller |
 | `driftly-config` | Rust | `driftly/crates/driftly-config` in this repo, no smithay | evaluates `driftly.lua` (mlua, Lua 5.4 vendored), the `dl` API and the built-in `driftly.whiteboard` and `driftly.spaces` modules |
 | annotation glue (bin crate) | Rust | the compositor (`src/driftly/annotations`, `src/driftly/render.rs`, `src/driftly/shaders`) | render elements, text layout, input hit-testing and grabs, keyboard intercept for note editing, pick sessions, IPC dispatch, effects |
+| tiling glue (bin crate) | Rust | the compositor (`src/driftly/tiling.rs`) | where windows sit inside a frame: a new window's half, the hole a closed one leaves, send, shove and grid |
 | config glue (lib and bin crate) | Rust | the compositor (`src/driftly/config.rs`, `src/driftly/config_watch.rs`) | turns `driftly.lua` into driftwm's config, hot reload |
 | `driftly` | Rust | `driftly/crates/driftly` in this repo | board, persistence, undo, selection, pen, whiteboard settings, CLI |
 
@@ -63,7 +64,9 @@ compositor). Nothing reads TOML at runtime.
   the session
 - `driftly binds` prints the bindings as JSON for the `mod+slash` cheatsheet and the menu
 
-The compositor holds only a transient display list, sent whole by the daemon after every change.
+The compositor holds only a transient display list, sent whole by the daemon after every change,
+hidden or not: hiding the board is a flag (`flags { hidden }`), so the frames stay known to the
+tiling while nothing is drawn or clickable.
 The daemon exits when driftwm closes the connection: the IPC socket belongs to one compositor
 instance, and its exit ends the session the daemon was started in. On exit the daemon clears the
 list, so nothing stale stays on screen.
@@ -123,7 +126,11 @@ out-of-range input with a message and changes nothing.
 | `pick { pick: { token, mode, hint } }` | start a pick session; the result arrives as an event |
 | `cancel_pick` | end the pick session |
 | `edit { id }` | start typing into a note, a frame's title or an arrow's label; `null` ends it |
-| `flags { locked }` | items ignore the pointer, picks draw no dim and no hint, selection handles are not drawn |
+| `flags { locked, hidden }` | locked: items ignore the pointer, picks draw no dim and no hint, selection handles are not drawn; hidden: nothing is drawn or hit, `query` and the tiling still see every item |
+| `tiling { auto, gap, padding }` | the tiling settings from the `whiteboard` table (each length 0 to 1000); sent once when the daemon starts |
+| `send { window, frame }` | put the window into that frame (an item id): beside the largest tiling window there, else in a free spot; a window already more than half inside stays; answered with `placed { rect }` |
+| `shove { window, direction }` | give the window that half of its frame (of the view when it is in none) and stack the other tiling windows in the rest; answered with `shoved { rect, others }` |
+| `grid { frame }` | arrange the frame's tiling windows in an even grid, in reading order; answered with `gridded { windows, columns }` |
 | `laser { on }` | the pointer dot and trail |
 | `pointer` | where the pointer is on the canvas and the window under it |
 | `query` | each item's canvas origin, resolved bounds and, for a connector, its two routed ends |
@@ -171,6 +178,32 @@ Stand-ins (`src/driftly/annotations/standins.rs`, served from `ipc.rs`):
 - marks attached to a stand-in are pushed before its chrome in `compose_frame`; pick candidates,
   arrow ends and arrow routing see stand-ins like windows
 
+Tiling (`src/driftly/tiling.rs`, geometry in `driftly_core::tiling`):
+
+- a window is in a frame when more than half of its visual frame is inside; of several frames the
+  smallest wins. A window's rectangle is its position plus the size last asked of it
+  (`requested_element_size`), so a second change made before the client repaints starts from the
+  first one's result
+- opening: at a window's first sized commit `tile_opening` runs right after its window rules are
+  resolved. When the window that had the focus at `new_toplevel` (`auto_anchor_snapshot`) tiles and
+  is in a frame, that window is resized to one half and the new one is given the other as a window
+  rule `size` and `position` laid over its own rule. driftwm's rule path does the rest: it
+  configures the size, waits for the next commit and maps the window centered on the half, so the
+  window is never drawn at another place or size. The half is kept in `opening` between the two
+  commits. A tiled window is raised and focused without `navigate_to_window`, so camera and zoom
+  stay
+- not tiled on opening: a dialog, a widget, a window adopted into a stand-in, a fullscreen, fit or
+  pinned one, and a window whose rule sets `position`
+- closing: `tile_closing` in `toplevel_destroyed`, after the suspend conversion returned (a window
+  that becomes a stand-in keeps its place) and before the window leaves the stage. The windows
+  that border the closed one grow into it (`heirs`), the one it was split from first. A window
+  that dies between its two opening commits gives its half back the same way. A fullscreen
+  window's close moves nothing
+- every placement is one `resize_element_to` (size clamped to the client's own limits, position
+  written with it, animated by driftwm), followed by `pointer_follows` and the session-store
+  write. A window under an interactive move or resize is left alone
+- `partners` (which window was split from which) is the only layout state; there is no tree
+
 Selection gestures, in `annotation_button` before the modifier check that hands other presses to
 driftwm (exactly the configured `mod_key` plus alt, left button, board not locked and not empty):
 
@@ -214,7 +247,8 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
   rebuilds because readiness is part of its cache key
 - a plain or sticky note is Markdown (`src/driftly/annotations/markdown.rs`): pulldown-cmark
   parses the raw text on every change, each element paints its style over the bytes it covers,
-  and what no text event covers is syntax. The result is one list of styled byte ranges per line,
+  and what no text event covers is syntax. Strong emphasis written with underscores underlines
+  instead of emboldening, told apart by the first byte of its range. The result is one list of styled byte ranges per line,
   set as cosmic-text attribute spans the way code colors are. Syntax is hidden by a span of font
   size 0 that keeps the body line height (a line takes its height from its spans), so the buffer
   always holds the source and cursor offsets never need mapping. The line the cursor is on is
@@ -268,19 +302,21 @@ Drawing notes from slice 2:
 ### Hooks in driftwm
 
 Small hook calls in upstream files; everything else is in new files under `src/driftly/`
-(`annotations/`, `render.rs`, three shaders in `shaders/`, `config.rs`, `config_watch.rs`, and
-`tests/annotations.rs` and `tests/focus_warp.rs`).
+(`annotations/`, `render.rs`, `tiling.rs`, three shaders in `shaders/`, `config.rs`,
+`config_watch.rs`, and `tests/annotations.rs`, `tests/tiling.rs` and `tests/focus_warp.rs`).
 
 | File | Hook |
 |---|---|
 | `Cargo.toml` | path dependencies on `driftly-core` and `driftly-config`; the `driftly` crates as workspace members; `pulldown-cmark`; cosmic-text 0.19 instead of 0.17, for text decorations (drop this hook when upstream moves) |
 | `src/main.rs` | `mod driftly;`; installs `driftly::config_watch` on the event loop |
 | `src/render/mod.rs` | `mod annotations;` with `#[path = "../driftly/render.rs"]` |
-| `src/tests/mod.rs` | `mod annotations;` and the focus warp tests, each with `#[path]` into `src/driftly/tests/` |
+| `src/tests/mod.rs` | `mod annotations;`, `mod tiling;` and the focus warp tests, each with `#[path]` into `src/driftly/tests/` |
 | `src/config/mod.rs` | `mod driftly;` with `#[path = "../driftly/config.rs"]`; every load and reload goes through `driftly::load` |
 | `src/config/toml.rs` | the default config path is `driftly.lua`, after `--config` and `DRIFTWM_CONFIG` |
 | `src/state/reload.rs` | a reload goes through `Config::reload_from`, which keeps the running config when the file is missing or broken |
-| `src/state/mod.rs`, `src/state/init.rs` | the `annotations` field |
+| `src/state/mod.rs`, `src/state/init.rs` | the `annotations` and `tiling` fields |
+| `src/handlers/compositor.rs` | `tile_opening` after the window rules are resolved; `tiled` joins the cases that raise and focus without `navigate_to_window` |
+| `src/handlers/xdg_shell.rs` | `tile_closing` in `toplevel_destroyed` |
 | `src/ipc/protocol.rs` | `Request::Annotate`, `Response::Annotations` |
 | `src/ipc/mod.rs` | route `Annotate` to `annotations::ipc::serve`; report a closed connection; `write_reply` and `write_line` made `pub(crate)` |
 | `src/ipc/client.rs` | print the new response |
@@ -308,36 +344,26 @@ Small hook calls in upstream files; everything else is in new files under `src/d
 
 ### Spaces
 
-The daemon owns spaces; the compositor only draws the badge and answers `view`.
+The daemon owns which frames are spaces and where the view goes; the compositor owns where
+windows sit inside a frame (see Tiling above), draws the badge and answers `view`.
 
 - the number lives on the frame shape (`slot`, omitted when empty, so boards written before keep
   loading and saving byte for byte); `Board::number` and `Board::claim` keep one frame per number,
   `insert_copies` clears it, `checkpoint` snapshots cover it, and a `changed` event keeps the
   daemon's number whatever the compositor sends back
 - a space's rectangle comes from the board and driftwm's window list (a frame around windows from
-  their visual frames, an attached one from `window`), never from `query`, which is empty while
-  the board is hidden
+  their visual frames, an attached one from `window`)
 - `fit` and `space go` share one path: `view`, then IPC `Zoom` (capped at 1, the reply is the
   zoom driftwm applied) and `Camera`, offset so the target sits in the middle of the usable area;
   `space go` remembers per output the view it left and where it landed, so a second press while
   the view is still there goes back (driftwm's own go-back is cleared by an IPC zoom)
-- every layout change places windows the same way: `Move` to the center that, after the
-  center-keeping `Resize`, puts the visual frame exactly on the target, sized from the committed
-  `State` geometry; inside a frame's `frame_padding`, `space_gap` apart
-- automatic tiling is a diff of consecutive window lists (`reflow`): an id that is new, and was
-  not fullscreen or pinned before, takes half of the window that was focused in the list before,
-  when that window is in a frame; an id that is gone, and is not fullscreen or pinned now, has its
-  hole filled by `space::heirs`, the windows on one side that together span it. A new window the
-  compositor has not put on screen yet refuses `Move`, so it waits in `arriving` and is tried
-  again on each list; before it is seated, the camera and zoom from the list before are restored
-  when the same output is still active, because the compositor's own placement may have panned
-  to where it first put the window. No layout
-  tree is kept: only `partners`, which window was split from which, to pick between two sides
-  that both fit
-- a window the compositor reports as `is_dialog`, a widget or a stand-in never tiles; a stand-in
-  that disappears as a window appears is a placeholder starting its app, and that list is skipped
+- `space send`, `space move` and `space tile` resolve the frame and the focused window here and
+  forward as `send`, `shove` and `grid`; the daemon places no window itself and keeps no layout
+  state. It sends the `whiteboard` table's `auto_tile`, `space_gap` and `frame_padding` as
+  `tiling` once at startup
 - with `focus_warps_pointer` the compositor moves the pointer to the focused window after an IPC
-  `Move` or `Resize` of it, so the pointer stays with a window the layout moves; a warp only leaves
+  `Move` or `Resize` of it and after a tiling placement, so the pointer stays with a window the
+  layout moves; a warp only leaves
   the pointer's output for focus the user asked for (a bound action, IPC `Focus`, a taskbar or
   switcher activation), never for a window that opened, closed or was moved
 - bookmark mirror: after every board change and every window list, each numbered frame's center
@@ -364,10 +390,7 @@ A session is a saved frame (`driftly session ...`), not driftwm's own session fi
   byte: `saved`, the session window a mark refers to (session files only), and `at`, the bound
   window's frame center when it was last seen
 - membership (`snapshot::capture`) works on a `Resolution`: the `query` bounds, origins and
-  routed ends while the board is shown; while it is hidden (`query` is empty) the daemon resolves
-  from the board itself: shape bounds plus half the stroke, an attached mark through `window`, a
-  frame around windows through `frame_rect`, a note by its top-left corner only (its text extent
-  is measured by the compositor), arrow ends at the center of what they are attached to
+  routed ends, the same whether the board is shown or hidden
 - windows come from driftwm's `State` (which already leaves out fullscreen and pinned windows),
   without widgets and stand-ins, plus `window` for the content rectangle and `csd`
 - paste: one `standin` request per saved window (a refused one is skipped and its marks go to the

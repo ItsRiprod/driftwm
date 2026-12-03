@@ -41,6 +41,7 @@ One presenter, keyboard first, recording at 1080p from a 3840x2160 monitor at ou
 | Plain and sticky notes are always Markdown; there is no switch and no separate style | user |
 | Markdown shows its source only on the line being typed, and is formatted everywhere else | user |
 | Markdown formatting only styles and hides the characters that are typed; drawn parts (a panel behind a fenced block, checkboxes) come later | user |
+| `__text__` underlines, as in Discord, instead of the bold standard Markdown gives it; `**text**` is the only bold | user |
 | Frames tile like Hyprland: a new window halves the focused one, a closed one gives its space back; more than half inside counts as inside | user |
 | The pointer follows keyboard focus and a window the layout moves | user |
 | Sessions: a frame saved with its marks and windows, pasted anywhere with each window as a dormant placeholder that starts its app on Enter | user |
@@ -49,6 +50,7 @@ One presenter, keyboard first, recording at 1080p from a 3840x2160 monitor at ou
 | The whiteboard keys leave the `mod+slash` cheatsheet, which shows one row that opens the menu | user |
 | A bound command that fails says why in a desktop notification (`--notify`) | user |
 | The project is named driftly (it was driftmark native) | user |
+| Frame tiling runs inside the compositor, on its open and close events; the daemon only names the frame and the window | user |
 | One Lua config, `~/.config/driftly/driftly.lua`, for the compositor and the daemon, shaped after Hyprland's Lua config; no TOML at runtime | user |
 
 ## Features
@@ -57,7 +59,7 @@ One presenter, keyboard first, recording at 1080p from a 3840x2160 monitor at ou
 
 | Kind | Behavior |
 |---|---|
-| Note | Text, edited in place. Plain (text with a subtle per-line backing), `--sticky` (opaque card, dark text, soft shadow) or a code block (`driftly code`: monospace text on a dark panel, colored for its language, the language on a label above the right edge; Tab indents and Enter keeps the indent). A plain or sticky note is Markdown: headings, bold, italic, strikethrough, inline code, links and `[[wikilinks]]`, lists, task items (a checked one is struck through), quotes and fenced code are formatted, and their markers are hidden, except on the line the cursor is on while typing, which shows its source. List markers, `[ ]`, `>`, fence lines and `---` stay as typed, dimmed; a fenced block is colored for its language on a plain note only; tables and images show as source; links and task boxes are not clickable. Font sizes s, m, l, xl. As wide as its longest line: it grows as you type and is not wrapped or resized by hand. Made over a window it attaches to that window. |
+| Note | Text, edited in place. Plain (text with a subtle per-line backing), `--sticky` (opaque card, dark text, soft shadow) or a code block (`driftly code`: monospace text on a dark panel, colored for its language, the language on a label above the right edge; Tab indents and Enter keeps the indent). A plain or sticky note is Markdown: headings, bold (`**`), underline (`__`), italic, strikethrough, inline code, links and `[[wikilinks]]`, lists, task items (a checked one is struck through), quotes and fenced code are formatted, and their markers are hidden, except on the line the cursor is on while typing, which shows its source. List markers, `[ ]`, `>`, fence lines and `---` stay as typed, dimmed; a fenced block is colored for its language on a plain note only; tables and images show as source; links and task boxes are not clickable. Font sizes s, m, l, xl. As wide as its longest line: it grows as you type and is not wrapped or resized by hand. Made over a window it attaches to that window. |
 | Connector (arrow) | Ends anchor to a canvas point, a window, or another annotation, and follow them every frame. Routes straight, elbow, curve; each picks sides from the anchors' relative positions, and a below-layer connector takes a route that does not run under other windows (a straight one bends only when a window is in its way). Heads end or both. Dash solid or dashed. Optional label chip, placed on a visible segment, beside the line when too long. Not required to come back when its window reopens; it does anyway, because window ends use the same binding as attached marks. An end at a clear note attaches to its text extents. |
 | Mark | One family replacing today's shapes and highlights: rectangle, ellipse, underline, freehand, frame, all made with `driftly mark KIND`. Optional fill. Frames carry a title tab and can be fitted around windows (`--around`), following them. |
 

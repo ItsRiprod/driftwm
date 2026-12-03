@@ -92,6 +92,8 @@ mod step_units;
 mod suspend_flows;
 mod suspended;
 mod tablet;
+#[path = "../driftly/tests/tiling.rs"]
+mod tiling;
 mod trackpad_send_events;
 mod translucent_fullscreen;
 mod virtual_keyboard;

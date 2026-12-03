@@ -153,7 +153,16 @@ impl<'a> Painter<'a> {
                 style.bold = true;
             }),
             Tag::Emphasis => self.syntax(range, |style| style.italic = true),
-            Tag::Strong => self.syntax(range, |style| style.bold = true),
+            Tag::Strong => {
+                let underscored = self.text.as_bytes().get(range.start) == Some(&b'_');
+                self.syntax(range, |style| {
+                    if underscored {
+                        style.underline = true;
+                    } else {
+                        style.bold = true;
+                    }
+                });
+            }
             Tag::Strikethrough => self.syntax(range, |style| style.strike = true),
             Tag::Link { .. } => self.syntax(range, |style| style.underline = true),
             Tag::BlockQuote(_) => {
@@ -382,6 +391,26 @@ mod tests {
         assert!(style_of(text, 1, "e").italic);
         assert!(style_of(text, 1, "f").mono);
         assert!(style_of(text, 1, "g").strike);
+    }
+
+    #[test]
+    fn doubled_underscores_underline_and_doubled_stars_embolden() {
+        let text = "__a__ **b** ___c___ _d_";
+        assert_eq!(
+            hidden(text, None, 0),
+            ["__", "__", "**", "**", "___", "___", "_", "_"]
+        );
+        let under = style_of(text, 0, "a");
+        assert_eq!((under.underline, under.bold), (true, false));
+        let bold = style_of(text, 0, "b");
+        assert_eq!((bold.underline, bold.bold), (false, true));
+        let both = style_of(text, 0, "c");
+        assert_eq!(
+            (both.underline, both.italic, both.bold),
+            (true, true, false)
+        );
+        let slanted = style_of(text, 0, "d");
+        assert_eq!((slanted.underline, slanted.italic), (false, true));
     }
 
     #[test]

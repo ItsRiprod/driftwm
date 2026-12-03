@@ -1,4 +1,5 @@
 use driftly_core::model::{Anchor, Heads, Id, NoteStyle, Point, Route};
+use driftly_core::tiling::Direction;
 use driftly_core::tools::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,32 +44,6 @@ pub enum FitTarget {
     Board,
     Selected,
     Id(Id),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum Direction {
-    Left,
-    Right,
-    Up,
-    Down,
-}
-
-impl Direction {
-    pub const ALL: [Self; 4] = [Self::Left, Self::Right, Self::Up, Self::Down];
-
-    pub fn horizontal(self) -> bool {
-        matches!(self, Self::Left | Self::Right)
-    }
-
-    pub fn unit(self) -> Point {
-        match self {
-            Self::Left => [-1.0, 0.0],
-            Self::Right => [1.0, 0.0],
-            Self::Up => [0.0, -1.0],
-            Self::Down => [0.0, 1.0],
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

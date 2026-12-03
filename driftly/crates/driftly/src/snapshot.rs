@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use driftly_core::model::{Anchor, Id, Point, Rect, Shape};
 
 use crate::board::{Board, Object, Placement, SavedWindow, Snapshot, VERSION};
-use crate::space::center;
+use driftly_core::tiling::center;
 
 #[derive(Debug, Default)]
 pub struct Resolution {

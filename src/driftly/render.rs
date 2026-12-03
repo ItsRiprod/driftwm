@@ -965,7 +965,7 @@ pub(super) fn push_attached<R: DriftRenderer>(
     text_scale: i32,
 ) {
     let items: Vec<(Item, Shape)> = annotations
-        .items
+        .shown()
         .iter()
         .rev()
         .filter(|item| item.layer == Layer::Attached(window))
@@ -1157,7 +1157,7 @@ pub(super) fn layer_elements<R: DriftRenderer>(
 ) -> Vec<OutputRenderElements<R>> {
     let items: Vec<(Item, Shape)> = state
         .annotations
-        .items
+        .shown()
         .iter()
         .rev()
         .filter(|item| item.layer == layer)
@@ -1165,7 +1165,11 @@ pub(super) fn layer_elements<R: DriftRenderer>(
         .collect();
     let picking = layer == Layer::Above && state.annotations.pick.is_some();
     let pointing = layer == Layer::Above && state.annotations.laser.is_some();
-    let wires = state.annotation_wires();
+    let wires = if state.annotations.hidden {
+        HashMap::new()
+    } else {
+        state.annotation_wires()
+    };
     let group = (layer == Layer::Above)
         .then(|| state.annotation_group_bounds(&wires))
         .flatten();

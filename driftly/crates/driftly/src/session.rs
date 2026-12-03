@@ -7,14 +7,15 @@ use driftly_core::model::{
 use driftly_core::protocol::{
     Change, Event, Pick, PickMode, Picked, Request, Response, SelectMode, WindowRef,
 };
+use driftly_core::tiling::{self, Direction};
 use driftly_core::tools::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::board::{Binding, Board, Object, Placement, SavedWindow, Snapshot, Store, valid_name};
 use crate::command::{
-    ArrowArgs, BoardAction, Command, Direction, FitTarget, Flag, Geometry, LayerArg, MarkArgs,
-    NoteArgs, Reply, SessionAction, SetArgs, SpaceAction, SpaceTarget, Switch, Target, flip,
+    ArrowArgs, BoardAction, Command, FitTarget, Flag, Geometry, LayerArg, MarkArgs, NoteArgs,
+    Reply, SessionAction, SetArgs, SpaceAction, SpaceTarget, Switch, Target, flip,
 };
 use crate::compositor::{Compositor, StateInfo, WindowInfo};
 use crate::config::Config;
@@ -77,25 +78,6 @@ struct Pending {
     reply: Responder,
 }
 
-#[derive(Clone)]
-struct Scene {
-    output: Option<String>,
-    camera: [f64; 2],
-    zoom: f64,
-}
-
-struct Known {
-    windows: Vec<WindowInfo>,
-    parked: Vec<u64>,
-    scene: Scene,
-}
-
-struct Arrival {
-    window: u64,
-    target: Rect,
-    scene: Scene,
-}
-
 #[derive(Clone, Copy)]
 struct Jump {
     space: Id,
@@ -125,9 +107,6 @@ pub struct Session {
     laser: bool,
     jumps: HashMap<String, Jump>,
     mirrored: [Option<[i64; 2]>; SLOTS as usize],
-    known: Option<Known>,
-    partners: HashMap<u64, u64>,
-    arriving: Vec<Arrival>,
     pub quit: bool,
 }
 
@@ -264,7 +243,7 @@ fn follow(binding: &mut Binding, window: &WindowInfo) -> bool {
         binding.title = title;
         touched = true;
     }
-    let at = Some(space::center(&window.rect()));
+    let at = Some(tiling::center(&window.rect()));
     if binding.at != at {
         binding.at = at;
         touched = true;
@@ -276,7 +255,7 @@ fn bound_window(windows: &[WindowInfo], binding: &Binding) -> Option<u64> {
     let app = |window: &&WindowInfo| window.app_id.as_deref().unwrap_or_default() == binding.app_id;
     let away = |window: &WindowInfo| {
         binding.at.map_or(0.0, |at| {
-            let middle = space::center(&window.rect());
+            let middle = tiling::center(&window.rect());
             (middle[0] - at[0]).hypot(middle[1] - at[1])
         })
     };
@@ -352,12 +331,16 @@ impl Session {
             laser: false,
             jumps: HashMap::new(),
             mirrored,
-            known: None,
-            partners: HashMap::new(),
-            arriving: Vec::new(),
             quit: false,
         };
         session.compositor.request(&Request::Ui { scale })?;
+        let defaults = &session.config.defaults;
+        let tiling = Request::Tiling {
+            auto: defaults.auto_tile,
+            gap: defaults.space_gap,
+            padding: defaults.frame_padding,
+        };
+        session.compositor.request(&tiling)?;
         session.open(&name);
         session.sync()?;
         Ok(session)
@@ -475,7 +458,6 @@ impl Session {
             .board
             .objects
             .iter()
-            .filter(|_| !self.hide)
             .filter_map(|object| self.item(object))
             .collect();
         let (locked, board) = (self.locked, &self.board);
@@ -497,7 +479,7 @@ impl Session {
         for slot in 1..=SLOTS {
             let wanted = match self.board.space(slot).map(|object| object.id) {
                 Some(id) => match self.frame_rect(id) {
-                    Ok(rect) => Some(space::center(&rect).map(|v| v.round() as i64)),
+                    Ok(rect) => Some(tiling::center(&rect).map(|v| v.round() as i64)),
                     Err(_) => continue,
                 },
                 None => None,
@@ -1059,14 +1041,20 @@ impl Session {
         };
         match flag {
             Flag::Lock => {
-                self.compositor.request(&Request::Flags { locked: on })?;
+                self.compositor.request(&Request::Flags {
+                    locked: on,
+                    hidden: self.hide,
+                })?;
                 self.locked = on;
                 self.sync()?;
                 Ok(json!({ "locked": on }))
             }
             Flag::Hide => {
+                self.compositor.request(&Request::Flags {
+                    locked: self.locked,
+                    hidden: on,
+                })?;
                 self.hide = on;
-                self.sync()?;
                 Ok(json!({ "hide": on }))
             }
             Flag::Laser => {
@@ -1120,7 +1108,7 @@ impl Session {
 
     fn fit_to(&mut self, view: &View, bounds: &Rect, margin: f64) -> Result<Value, String> {
         let zoom = view.zoom_to_fit(bounds, margin);
-        let at = space::center(bounds);
+        let at = tiling::center(bounds);
         let applied = self.look(view, at, zoom)?;
         Ok(json!({ "center": [at[0], -at[1]], "zoom": applied, "whole": applied <= zoom + 1e-9 }))
     }
@@ -1817,7 +1805,7 @@ impl Session {
 
     fn members(&mut self, id: Id, area: &Rect) -> Result<Vec<SavedWindow>, String> {
         let mut ids: Vec<u64> = self
-            .inside_of(area, None)
+            .inside_of(area)
             .iter()
             .map(|window| window.id)
             .collect();
@@ -1879,67 +1867,18 @@ impl Session {
                 resolution.frames.insert(id, rect);
             }
         }
-        if !self.hide {
-            let Response::Items { items } = self.compositor.request(&Request::Query)? else {
-                return Err("bad reply from driftwm".into());
-            };
-            for item in items {
-                if let Some(bounds) = item.bounds {
-                    resolution.bounds.insert(item.id, bounds);
-                }
-                if let Some(origin) = item.origin {
-                    resolution.origins.insert(item.id, origin);
-                }
-                if let Some(ends) = item.ends {
-                    resolution.ends.insert(item.id, ends);
-                }
+        let Response::Items { items } = self.compositor.request(&Request::Query)? else {
+            return Err("bad reply from driftwm".into());
+        };
+        for item in items {
+            if let Some(bounds) = item.bounds {
+                resolution.bounds.insert(item.id, bounds);
             }
-            return Ok(resolution);
-        }
-        let objects = self.board.objects.clone();
-        for object in &objects {
-            let origin = match &object.placement {
-                Placement::Below | Placement::Above => [0.0, 0.0],
-                Placement::Attached(binding) => {
-                    match binding.window.map(|window| self.window(window)) {
-                        Some(Ok(window)) => [window.rect.x, window.rect.y],
-                        _ => continue,
-                    }
-                }
-            };
-            resolution.origins.insert(object.id, origin);
-            if is_arrow(object) {
-                continue;
+            if let Some(origin) = item.origin {
+                resolution.origins.insert(item.id, origin);
             }
-            let half = object.width * self.scale / 2.0;
-            let bounds = resolution
-                .frames
-                .get(&object.id)
-                .copied()
-                .unwrap_or_else(|| {
-                    let mut shape = object.shape.clone();
-                    shape.translate(origin[0], origin[1]);
-                    shape.bounds()
-                });
-            resolution
-                .bounds
-                .insert(object.id, bounds.inflate(half, half));
-        }
-        for object in &objects {
-            let Shape::Connector { from, to, .. } = &object.shape else {
-                continue;
-            };
-            let end = |index: usize, anchor: &Anchor| match anchor {
-                Anchor::Point(point) => Some(*point),
-                Anchor::Item(id) => resolution.bounds.get(id).map(space::center),
-                Anchor::Window(_) => object.anchors[index]
-                    .as_ref()
-                    .and_then(|binding| binding.window)
-                    .and_then(|id| self.windows.iter().find(|window| window.id == id))
-                    .map(|window| space::center(&window.rect())),
-            };
-            if let (Some(start), Some(finish)) = (end(0, from), end(1, to)) {
-                resolution.ends.insert(object.id, [start, finish]);
+            if let Some(ends) = item.ends {
+                resolution.ends.insert(item.id, ends);
             }
         }
         Ok(resolution)
@@ -2041,7 +1980,7 @@ impl Session {
             .windows
             .iter()
             .filter(|window| window.suspended)
-            .filter(|window| space.rect.contains(space::center(&window.rect())))
+            .filter(|window| space.rect.contains(tiling::center(&window.rect())))
             .map(|window| window.id)
             .collect();
         let mut launched = Vec::new();
@@ -2140,7 +2079,7 @@ impl Session {
     fn frame_of(&mut self, rect: &Rect) -> Option<Space> {
         self.spaces()
             .into_iter()
-            .filter(|space| space::majority(&space.rect, rect))
+            .filter(|space| tiling::majority(&space.rect, rect))
             .min_by(|a, b| (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h)))
     }
 
@@ -2159,7 +2098,7 @@ impl Session {
                 let home = self.home(view, window);
                 let from = home
                     .as_ref()
-                    .map_or(view.center(), |space| space::center(&space.rect));
+                    .map_or(view.center(), |space| tiling::center(&space.rect));
                 let mut others = self.spaces();
                 others.retain(|space| Some(space.id) != home.as_ref().map(|home| home.id));
                 let rects: Vec<Rect> = others.iter().map(|space| space.rect).collect();
@@ -2269,7 +2208,7 @@ impl Session {
         }
         let fitted = self.fit_to(view, &space.rect, 0.0)?;
         let landed = (
-            space::center(&space.rect),
+            tiling::center(&space.rect),
             fitted["zoom"].as_f64().unwrap_or(view.zoom),
         );
         self.jumps.insert(
@@ -2302,159 +2241,13 @@ impl Session {
         self.visit(&view, &space, false).map(|_| ())
     }
 
-    fn inner(&self, rect: &Rect) -> Rect {
-        let pad = self
-            .config
-            .defaults
-            .frame_padding
-            .min(rect.w / 4.0)
-            .min(rect.h / 4.0);
-        rect.inflate(-pad, -pad)
-    }
-
-    fn inside_of(&self, rect: &Rect, except: Option<u64>) -> Vec<WindowInfo> {
+    fn inside_of(&self, rect: &Rect) -> Vec<WindowInfo> {
         self.windows
             .iter()
-            .filter(|window| !window.is_widget && Some(window.id) != except)
-            .filter(|window| space::majority(rect, &window.rect()))
+            .filter(|window| !window.is_widget)
+            .filter(|window| tiling::majority(rect, &window.rect()))
             .cloned()
             .collect()
-    }
-
-    fn tiles_in(&self, rect: &Rect, except: Option<u64>) -> Vec<(u64, Rect)> {
-        self.inside_of(rect, except)
-            .iter()
-            .filter(|window| window.tiles())
-            .map(|window| (window.id, window.rect()))
-            .collect()
-    }
-
-    fn rearrange(&mut self, from: &[(u64, Rect)], to: Vec<(u64, Rect)>) -> Result<(), String> {
-        let moves: Vec<(u64, Rect, Rect)> = to
-            .into_iter()
-            .filter_map(|(id, target)| {
-                let current = from.iter().find(|(known, _)| *known == id)?.1;
-                Some((id, current, target))
-            })
-            .collect();
-        self.arrange(&moves)
-    }
-
-    fn pair(&mut self, anchor: (u64, Rect), slot: &Rect, newcomer: u64) -> Result<Rect, String> {
-        let [keep, new] = space::halve(slot, self.config.defaults.space_gap);
-        self.arrange(&[(anchor.0, anchor.1, keep)])?;
-        self.partners.insert(newcomer, anchor.0);
-        self.partners.insert(anchor.0, newcomer);
-        Ok(new)
-    }
-
-    fn vacate(&mut self, id: u64, rect: &Rect) -> Result<(), String> {
-        let partner = self.partners.remove(&id);
-        self.partners.retain(|_, other| *other != id);
-        let Some(space) = self
-            .frame_of(rect)
-            .filter(|_| self.config.defaults.auto_tile)
-        else {
-            return Ok(());
-        };
-        let others = self.tiles_in(&space.rect, Some(id));
-        let grown = space::heirs(rect, &others, partner, self.config.defaults.space_gap);
-        self.rearrange(&others, grown)
-    }
-
-    fn look_back(&mut self, scene: &Scene, now: &Scene) -> Result<(), String> {
-        if scene.output != now.output {
-            return Ok(());
-        }
-        self.compositor.driftwm(&json!({ "Zoom": scene.zoom }))?;
-        self.compositor
-            .driftwm(&json!({ "Camera": scene.camera }))
-            .map(|_| ())
-    }
-
-    fn seat(&mut self, now: &Scene) {
-        for arrival in std::mem::take(&mut self.arriving) {
-            let Some(from) = self
-                .windows
-                .iter()
-                .find(|window| window.id == arrival.window)
-                .map(WindowInfo::rect)
-            else {
-                continue;
-            };
-            let seated = self
-                .look_back(&arrival.scene, now)
-                .and_then(|()| self.arrange(&[(arrival.window, from, arrival.target)]));
-            match seated {
-                Ok(()) => {}
-                Err(error) if error.contains("not on screen yet") => self.arriving.push(arrival),
-                Err(error) => self.warnings.push(error),
-            }
-        }
-    }
-
-    fn reflow(&mut self, parked: Vec<u64>, scene: Scene) -> Result<(), String> {
-        let now = self.windows.clone();
-        let seen = Known {
-            windows: now.clone(),
-            parked: parked.clone(),
-            scene: scene.clone(),
-        };
-        let Some(past) = self.known.replace(seen) else {
-            return Ok(());
-        };
-        if !self.config.defaults.auto_tile {
-            return Ok(());
-        }
-        let (before, held) = (past.windows, past.parked);
-        let missing = |window: &&WindowInfo| {
-            !now.iter().any(|known| known.id == window.id) && !parked.contains(&window.id)
-        };
-        let adopted = before.iter().filter(missing).any(|window| window.suspended);
-        for window in before
-            .iter()
-            .filter(missing)
-            .filter(|window| window.tiles())
-        {
-            self.vacate(window.id, &window.rect())?;
-        }
-        let anchor = before
-            .iter()
-            .find(|window| window.is_focused && window.tiles())
-            .filter(|window| now.iter().any(|known| known.id == window.id));
-        let mut slot = anchor.map(WindowInfo::rect);
-        for window in now.iter().filter(|window| window.tiles() && !adopted) {
-            let fresh =
-                !before.iter().any(|known| known.id == window.id) && !held.contains(&window.id);
-            let (Some(anchor), Some(rect)) = (anchor, slot) else {
-                break;
-            };
-            if !fresh || self.frame_of(&rect).is_none() {
-                continue;
-            }
-            let current = now
-                .iter()
-                .find(|known| known.id == anchor.id)
-                .map_or(rect, WindowInfo::rect);
-            let new = self.pair((anchor.id, current), &rect, window.id)?;
-            slot = Some(space::halve(&rect, self.config.defaults.space_gap)[0]);
-            self.arriving.push(Arrival {
-                window: window.id,
-                target: new,
-                scene: past.scene.clone(),
-            });
-        }
-        self.seat(&scene);
-        Ok(())
-    }
-
-    fn arrange(&mut self, moves: &[(u64, Rect, Rect)]) -> Result<(), String> {
-        for (id, from, to) in moves {
-            for request in space::place(*id, from, to) {
-                self.compositor.driftwm(&request)?;
-            }
-        }
-        Ok(())
     }
 
     fn send(&mut self, target: SpaceTarget, follow: bool, create: bool) -> Result<Value, String> {
@@ -2465,37 +2258,18 @@ impl Session {
             .find(|window| window.is_focused && !window.is_widget)
             .cloned()
             .ok_or("no window that can move is focused; a fullscreen, pinned or widget window cannot go into a space")?;
-        let from = window.rect();
-        let space = self.find(&target, &view, Some(&from), create)?;
-        let mut spot = from;
-        if !space::majority(&space.rect, &from) {
-            let mates = self.inside_of(&space.rect, Some(window.id));
-            let anchor = mates
-                .iter()
-                .filter(|mate| mate.tiles())
-                .map(|mate| (mate.id, mate.rect()))
-                .max_by(|a, b| (a.1.w * a.1.h).total_cmp(&(b.1.w * b.1.h)));
-            self.vacate(window.id, &from)?;
-            spot = match anchor {
-                Some(anchor) if window.tiles() && self.config.defaults.auto_tile => {
-                    self.pair(anchor, &anchor.1, window.id)?
-                }
-                _ => {
-                    let taken: Vec<Rect> = mates.iter().map(WindowInfo::rect).collect();
-                    space::free_spot(
-                        &self.inner(&space.rect),
-                        &from,
-                        &taken,
-                        self.config.defaults.space_gap,
-                    )
-                }
-            };
-            self.arrange(&[(window.id, from, spot)])?;
-        }
+        let space = self.find(&target, &view, Some(&window.rect()), create)?;
+        let request = Request::Send {
+            window: window.id,
+            frame: space.id,
+        };
+        let Response::Placed { rect } = self.compositor.request(&request)? else {
+            return Err("bad reply from driftwm".into());
+        };
         let mut answer = json!({
             "space": space.id,
             "window": window.id,
-            "rect": [spot.x, -spot.y, spot.w, spot.h],
+            "rect": [rect.x, -rect.y, rect.w, rect.h],
         });
         if follow {
             answer["view"] = self.visit(&view, &space, false)?;
@@ -2509,41 +2283,30 @@ impl Session {
     }
 
     fn shift(&mut self, direction: Direction) -> Result<Value, String> {
-        let view = self.view()?;
         let window = self
             .windows
             .iter()
             .find(|window| window.is_focused && window.tiles())
-            .cloned()
+            .map(|window| window.id)
             .ok_or("no window that can move is focused")?;
-        let from = window.rect();
-        let gap = self.config.defaults.space_gap;
-        let (area, scope) = match self.frame_of(&from) {
-            Some(space) => (self.inner(&space.rect), space.rect),
-            None => (view.area.inflate(-gap, -gap), view.area),
+        let request = Request::Shove { window, direction };
+        let Response::Shoved { rect, others } = self.compositor.request(&request)? else {
+            return Err("bad reply from driftwm".into());
         };
-        let others = self.tiles_in(&scope, Some(window.id));
-        let (mine, rest) = space::shove(&area, &from, &others, direction, gap, view.zoom);
-        self.arrange(&[(window.id, from, mine)])?;
-        let moved: Vec<u64> = rest.iter().map(|(id, _)| *id).collect();
-        self.rearrange(&others, rest)?;
         Ok(json!({
-            "window": window.id,
-            "rect": [mine.x, -mine.y, mine.w, mine.h],
-            "others": moved,
+            "window": window,
+            "rect": [rect.x, -rect.y, rect.w, rect.h],
+            "others": others,
         }))
     }
 
     fn tile(&mut self, target: Option<SpaceTarget>) -> Result<Value, String> {
         let space = self.target_space(target)?;
-        let windows = self.tiles_in(&space.rect, None);
-        let area = self.inner(&space.rect);
-        let gap = self.config.defaults.space_gap;
-        let columns = space::columns(&area, windows.len(), gap);
-        let cells = space::grid(&area, windows.len(), gap);
-        let order = space::reading_order(windows.clone(), columns);
-        self.rearrange(&windows, order.iter().copied().zip(cells).collect())?;
-        Ok(json!({ "space": space.id, "windows": order, "columns": columns }))
+        let request = Request::Grid { frame: space.id };
+        let Response::Gridded { windows, columns } = self.compositor.request(&request)? else {
+            return Err("bad reply from driftwm".into());
+        };
+        Ok(json!({ "space": space.id, "windows": windows, "columns": columns }))
     }
 
     fn frame_here(&mut self, slot: u8) -> Result<Id, String> {
@@ -2619,7 +2382,7 @@ impl Session {
             .map(|space| {
                 let rect = space.rect;
                 let windows: Vec<u64> = self
-                    .inside_of(&rect, None)
+                    .inside_of(&rect)
                     .iter()
                     .map(|window| window.id)
                     .collect();
@@ -2766,18 +2529,8 @@ impl Session {
     }
 
     pub fn windows(&mut self, state: StateInfo) {
-        let parked = state.parked();
-        let scene = Scene {
-            output: state.active_output(),
-            camera: state.camera,
-            zoom: state.zoom,
-        };
         self.windows = state.windows;
-        let rebound = self.rebind();
-        if let Err(error) = self.reflow(parked, scene) {
-            self.warnings.push(error);
-        }
-        if !rebound {
+        if !self.rebind() {
             self.mirror();
         } else if let Err(error) = self.sync() {
             self.warnings.push(error);
@@ -2791,7 +2544,10 @@ impl Session {
         }
         let _ = self.compositor.request(&Request::Edit { id: None });
         let _ = self.compositor.request(&Request::Laser { on: false });
-        let _ = self.compositor.request(&Request::Flags { locked: false });
+        let _ = self.compositor.request(&Request::Flags {
+            locked: false,
+            hidden: false,
+        });
         self.save();
         let _ = self.compositor.request(&Request::Set { items: Vec::new() });
     }

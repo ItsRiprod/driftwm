@@ -331,7 +331,7 @@ impl DriftWm {
             self.finish_annotation_edit();
         }
         let modifiers = self.seat.get_keyboard().unwrap().modifier_state();
-        if button != BTN_LEFT || self.annotations.locked || self.annotations.items.is_empty() {
+        if button != BTN_LEFT || self.annotations.locked || self.annotations.shown().is_empty() {
             return false;
         }
         let screen = self.screen_of(canvas);

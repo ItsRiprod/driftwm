@@ -505,6 +505,12 @@ impl CompositorHandler for DriftWm {
                                 .unwrap() = stored;
                         });
                     }
+                    let (applied, tiled) = self.tile_opening(
+                        &window,
+                        &root,
+                        applied,
+                        has_size && adopted_sid.is_none() && !hidden_for_adopt,
+                    );
 
                     // Effective decoration mode priority:
                     //   1. Explicit window rule wins.
@@ -867,6 +873,7 @@ impl CompositorHandler for DriftWm {
                                 placed_at_cursor && reset && self.zoom() < 1.0 - 1e-9;
                             if self.stage.is_pinned(&window)
                                 || placed_at_cursor && !cursor_overview_rescue
+                                || tiled
                             {
                                 let serial = smithay::utils::SERIAL_COUNTER.next_serial();
                                 self.raise_and_focus(&window, serial);

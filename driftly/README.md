@@ -29,6 +29,7 @@ are relative to this folder.
 nice -n 19 cargo build --release -j 8                       # the compositor, the daemon and the command
 cargo test -p driftly-core -p driftly-config -p driftly     # the daemon, its core and the config
 cargo test --bin driftwm annotations -- --include-ignored   # the compositor's in-process annotation tests
+cargo test --bin driftwm tests::tiling                      # the compositor's in-process tiling tests
 dev/install                                                 # make the tested build the one the session uses
 ```
 
@@ -114,9 +115,11 @@ and a drag selects. Your driftwm key bindings keep working. The focused applicat
 until typing ends. A note made over a window attaches to it.
 
 A note and a sticky note are Markdown. Headings (`#` to `######`), `**bold**`, `*italic*`,
-`~~struck~~`, `` `code` ``, `[links](url)` and `[[wikilinks]]`, lists, task items (`- [x]` strikes
-its text), `>` quotes and fenced code blocks are formatted and their markers hidden. While you
-type, the line the cursor is on shows its source; every other line stays formatted.
+`__underline__`, `~~struck~~`, `` `code` ``, `[links](url)` and `[[wikilinks]]`, lists, task items
+(`- [x]` strikes its text), `>` quotes and fenced code blocks are formatted and their markers
+hidden. While you type, the line the cursor is on shows its source; every other line stays
+formatted. Doubled underscores underline as they do in Discord, where standard Markdown makes
+them bold; `_one_` is still italic.
 
 In a code block Tab indents by four spaces (the selected lines, if any) and Shift+Tab takes one
 level back; Enter keeps the indent of the line above. Its language is, in order: a first line like
@@ -198,12 +201,14 @@ number shows on a blue badge at its top right corner. A space is named by its nu
 or locked, and only move the focused monitor. A window is in a frame when more than half of it is
 inside.
 
-Frames tile on their own (`auto_tile`, on by default). A window that opens while the focused
-window is in a frame takes half of that window's space, split across its longer side, and the view
-goes back to where it was. When a window in a frame closes or is sent away, the windows that
-exactly border one of its sides grow into the hole; the window it was split from is preferred.
-Dialogs (a window with a parent, or of a fixed size), widgets, placeholders, pinned and fullscreen
-windows are never tiled.
+Frames tile on their own (`auto_tile`, on by default), and the compositor does it, so a window
+never shows anywhere but in its place. A window that opens while the focused window is in a frame
+takes half of that window's space, split across its longer side: it is told that size before it is
+first shown, and the view stays where it is. A window that keeps its own size sits in the middle of
+its half. When a window in a frame closes or is sent away, the windows that exactly border one of
+its sides grow into the hole; the window it was split from is preferred. Dialogs (a window with a
+parent, or of a fixed size), widgets, placeholders, pinned and fullscreen windows are never tiled,
+and neither is a window whose window rule sets its `position`.
 
 Numbered frames are the bar's workspaces. The daemon owns driftwm bookmarks 1 to 9: bookmark N
 exists while a frame is space N and sits at its center, so a bar's ext-workspace list (waybar's

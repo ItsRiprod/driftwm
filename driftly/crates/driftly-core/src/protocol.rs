@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Anchor, Heads, Id, Item, Point, Rect, Route, Shape, Style};
+use crate::tiling::Direction;
 use crate::tools::Tool;
 
 pub const MAX_HINT: usize = 200;
@@ -26,6 +27,8 @@ pub enum Request {
     },
     Flags {
         locked: bool,
+        #[serde(default)]
+        hidden: bool,
     },
     Laser {
         on: bool,
@@ -44,6 +47,22 @@ pub enum Request {
     },
     Dismiss {
         ids: Vec<u64>,
+    },
+    Tiling {
+        auto: bool,
+        gap: f64,
+        padding: f64,
+    },
+    Send {
+        window: u64,
+        frame: Id,
+    },
+    Shove {
+        window: u64,
+        direction: Direction,
+    },
+    Grid {
+        frame: Id,
     },
     Subscribe,
 }
@@ -107,6 +126,17 @@ pub enum Response {
     },
     Dismissed {
         ids: Vec<u64>,
+    },
+    Placed {
+        rect: Rect,
+    },
+    Shoved {
+        rect: Rect,
+        others: Vec<u64>,
+    },
+    Gridded {
+        windows: Vec<u64>,
+        columns: usize,
     },
 }
 
@@ -238,6 +268,45 @@ mod tests {
         assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), placed);
         let old = "{\"id\":4,\"app_id\":\"code\",\"title\":\"x\",\"rect\":{\"x\":0.0,\"y\":0.0,\"w\":1.0,\"h\":1.0}}";
         assert!(!serde_json::from_str::<WindowRef>(old).unwrap().csd);
+    }
+
+    #[test]
+    fn tiling_requests_have_a_stable_wire_form() {
+        let flags = Request::Flags {
+            locked: false,
+            hidden: true,
+        };
+        let text = serde_json::to_string(&flags).unwrap();
+        assert_eq!(text, "{\"flags\":{\"locked\":false,\"hidden\":true}}");
+        assert_eq!(
+            serde_json::from_str::<Request>("{\"flags\":{\"locked\":true}}").unwrap(),
+            Request::Flags {
+                locked: true,
+                hidden: false,
+            },
+            "a daemon from before the flag still locks"
+        );
+        let shove = Request::Shove {
+            window: 4,
+            direction: Direction::Left,
+        };
+        let text = serde_json::to_string(&shove).unwrap();
+        assert_eq!(text, "{\"shove\":{\"window\":4,\"direction\":\"left\"}}");
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), shove);
+        let send = Request::Send {
+            window: 4,
+            frame: 9,
+        };
+        let text = serde_json::to_string(&send).unwrap();
+        assert_eq!(text, "{\"send\":{\"window\":4,\"frame\":9}}");
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), send);
+        let gridded = Response::Gridded {
+            windows: vec![3, 1],
+            columns: 2,
+        };
+        let text = serde_json::to_string(&gridded).unwrap();
+        assert_eq!(text, "{\"gridded\":{\"windows\":[3,1],\"columns\":2}}");
+        assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), gridded);
     }
 
     #[test]

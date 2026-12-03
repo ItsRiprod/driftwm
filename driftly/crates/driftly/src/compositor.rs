@@ -59,35 +59,15 @@ struct Parked {
 }
 
 #[derive(Deserialize)]
-struct OutputInfo {
-    name: String,
-    #[serde(default)]
-    active: bool,
-}
-
-#[derive(Deserialize)]
 pub struct StateInfo {
     pub windows: Vec<WindowInfo>,
-    #[serde(default)]
-    pub camera: [f64; 2],
-    #[serde(default)]
-    pub zoom: f64,
     #[serde(default)]
     fullscreen: Vec<Parked>,
     #[serde(default)]
     pinned: Vec<Parked>,
-    #[serde(default)]
-    outputs: Vec<OutputInfo>,
 }
 
 impl StateInfo {
-    pub fn active_output(&self) -> Option<String> {
-        self.outputs
-            .iter()
-            .find(|output| output.active)
-            .map(|output| output.name.clone())
-    }
-
     pub fn pid_of(&self, id: u64) -> Option<u32> {
         self.windows
             .iter()
@@ -101,14 +81,6 @@ impl StateInfo {
                     .map(|window| window.pid),
             )
             .find_map(|pid| pid)
-    }
-
-    pub fn parked(&self) -> Vec<u64> {
-        self.fullscreen
-            .iter()
-            .chain(&self.pinned)
-            .map(|window| window.id)
-            .collect()
     }
 }
 
