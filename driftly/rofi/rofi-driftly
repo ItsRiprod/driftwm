@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+import importlib.util
+import json
+import os
+import shlex
+import subprocess
+import sys
+from collections import Counter
+from html import escape
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve()
+DRIFTLY = os.environ.get("DRIFTLY") or "driftly"
+
+sys.dont_write_bytecode = True
+_loader = SourceFileLoader("rofi_keybinds", str(SCRIPT.with_name("rofi-keybinds")))
+keybinds = importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.name, _loader))
+sys.modules[_loader.name] = keybinds
+_loader.exec_module(keybinds)
+
+HOT_KEYS = {"new": "Alt+n", "save": "Alt+s", "delete": "Alt+d", "send": "Alt+m", "tile": "Alt+t", "rename": "Alt+r"}
+PROMPT_THEME = "window {width: 420px;} listview {enabled: false;}"
+CONFIRM_THEME = "window {width: 340px;} listview {lines: 2;}"
+MENU_THEME = (
+    "window {width: 760px;} mainbox {children: [inputbar, message, listview, mode-switcher];} "
+    "element selected.active {background-color: var(bg-sel, #33ccff26); text-color: var(accent2, #00ff99); "
+    "border: 0 0 0 3px; border-color: var(accent2, #00ff99);}"
+)
+
+
+class Failure(Exception):
+    pass
+
+
+def driftly(*args):
+    result = subprocess.run([DRIFTLY, *args], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise Failure(result.stderr.strip().removeprefix("driftly: ") or f"driftly {args[0]} failed")
+    return json.loads(result.stdout) if result.stdout.strip() else None
+
+
+def perform(*args):
+    subprocess.run([DRIFTLY, "--notify", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def run_later(*args):
+    keybinds.after_rofi(DRIFTLY, "--notify", *args)
+
+
+def then(step, *args):
+    keybinds.after_rofi(sys.executable, str(SCRIPT), "--then", step, *args)
+
+
+def key_label(key):
+    *mods, last = key.split("+")
+    return "+".join(mods + [last.upper()])
+
+
+def message(enter, *keys):
+    return " · ".join([f"Enter: {enter}"] + [f"{key_label(HOT_KEYS[key])}: {what}" for key, what in keys])
+
+
+def key_for(*command):
+    return next((b.key for b in keybinds.driftly_binds() if keybinds.driftly_command(b) == list(command)), None)
+
+
+def faint(text):
+    return f'<span alpha="55%" size="small">{escape(text, quote=False)}</span>'
+
+
+def entry(text, info, active=False):
+    flags = "\x1factive\x1ftrue" if active else ""
+    return f"{text}\0info\x1f{info}{flags}"
+
+
+def notice(text):
+    return f"{escape(text, quote=False)}\0nonselectable\x1ftrue"
+
+
+def plural(count, word):
+    return f"{count} {word}" + ("" if count == 1 else "s")
+
+
+def tool(bind):
+    category, _, what = bind.description.partition(":")
+    what = what.strip()
+    return keybinds.Bind(bind.key, what[:1].upper() + what[1:], category, bind.run)
+
+
+KEYLESS_TOOLS = {
+    "Heads on both ends of the selected arrow": "set --heads both",
+    "One head on the selected arrow": "set --heads end",
+}
+
+
+def tools_rows():
+    driftly("status")
+    tools = [
+        tool(b) for b in keybinds.driftly_binds()
+        if b.description.startswith(keybinds.WHITEBOARD_PREFIXES) and not keybinds.is_whiteboard_menu(b)
+    ]
+    tools += [
+        keybinds.Bind("", what, "Whiteboard", f"spawn {DRIFTLY} --notify {command}")
+        for what, command in KEYLESS_TOOLS.items()
+    ]
+    if not tools:
+        return [notice('No whiteboard keys: add require("driftly.whiteboard") to driftly.lua.')]
+    width = min(keybinds.KEY_COLUMN_MAX, max(len(t.key) for t in tools))
+    return [keybinds.row(t, width) for t in tools]
+
+
+def tools_act(press, info):
+    if press == "enter":
+        keybinds.run_driftwm(info)
+        return True
+    return False
+
+
+def boards_rows():
+    listing = driftly("board", "list")
+    return [
+        entry(
+            escape(name, quote=False) + ("  " + faint("open") if name == listing["current"] else ""),
+            json.dumps({"name": name, "open": name == listing["current"]}),
+            active=name == listing["current"],
+        )
+        for name in listing["boards"]
+    ]
+
+
+def boards_act(press, info):
+    board = json.loads(info)
+    name = board["name"]
+    if press == "enter":
+        if not board["open"]:
+            run_later("board", "switch", name)
+    elif press == "new":
+        then("board-new")
+    elif press == "save":
+        then("board-save")
+    elif press == "delete":
+        then("board-delete", name)
+    else:
+        return False
+    return True
+
+
+def spaces_rows():
+    spaces = driftly("space", "list")
+    if not spaces:
+        key = key_for("mark", "frame")
+        return [notice("No frames on this board yet. " + (f"Draw one with {key}." if key else "Draw one with: driftly mark frame"))]
+    return [
+        entry(
+            f'<span font_family="monospace">{space["slot"] or " "}</span>  '
+            f'{escape(space["title"] or "Untitled frame", quote=False)}  {faint(plural(len(space["windows"]), "window"))}',
+            json.dumps({"id": space["id"], "title": space["title"]}),
+        )
+        for space in spaces
+    ]
+
+
+def spaces_act(press, info):
+    space = json.loads(info)
+    target = f'item:{space["id"]}'
+    if press == "enter":
+        run_later("space", "go", target)
+    elif press == "send":
+        run_later("space", "send", target)
+    elif press == "tile":
+        run_later("space", "tile", target)
+    elif press == "save":
+        then("space-save", str(space["id"]), space["title"])
+    else:
+        return False
+    return True
+
+
+def apps(app_ids):
+    counts = Counter(app_id.rsplit(".", 1)[-1] for app_id in app_ids)
+    return ", ".join(f"{count} {app}" if count > 1 else app for app, count in counts.items()) or "no windows"
+
+
+def sessions_rows():
+    sessions = driftly("session", "list")
+    if not sessions:
+        key = key_for("session", "save")
+        return [notice("No sessions yet. " + (f"Select a frame and press {key}." if key else "Select a frame and run: driftly session save"))]
+    return [
+        entry(
+            f'{escape(session["name"], quote=False)}  {faint(plural(session["marks"], "mark") + " · " + apps(session["apps"]))}',
+            session["name"],
+        )
+        for session in sessions
+    ]
+
+
+def sessions_act(press, name):
+    if press == "enter":
+        run_later("session", "paste", name)
+    elif press == "rename":
+        then("session-rename", name)
+    elif press == "delete":
+        then("session-delete", name)
+    else:
+        return False
+    return True
+
+
+MODES = {
+    "Tools": (tools_rows, tools_act, message("run")),
+    "Boards": (boards_rows, boards_act, message(
+        "open", ("new", "new board"), ("save", "save a copy as"), ("delete", "delete"))),
+    "Spaces": (spaces_rows, spaces_act, message(
+        "go there", ("send", "move the window there"), ("tile", "tile"), ("save", "save as session"))),
+    "Sessions": (sessions_rows, sessions_act, message(
+        "paste, then click where it goes", ("rename", "rename"), ("delete", "delete"))),
+}
+
+
+def ask(prompt, initial=""):
+    command = ["rofi", "-dmenu", "-p", prompt, "-theme-str", PROMPT_THEME]
+    if initial:
+        command += ["-filter", initial]
+    result = subprocess.run(command, input="", capture_output=True, text=True)
+    answer = result.stdout.strip()
+    return answer if result.returncode == 0 and answer else None
+
+
+def confirm(question):
+    result = subprocess.run(
+        ["rofi", "-dmenu", "-i", "-no-custom", "-p", question, "-theme-str", CONFIRM_THEME],
+        input="No\nYes\n", capture_output=True, text=True,
+    )
+    return result.stdout.strip() == "Yes"
+
+
+def taken(kind, name):
+    try:
+        listing = driftly(kind, "list")
+    except Failure:
+        return False
+    return name in (listing["boards"] if kind == "board" else [saved["name"] for saved in listing])
+
+
+def save_as(kind, name, *command):
+    if name is None:
+        return
+    replace = taken(kind, name)
+    if replace and not confirm(f"Replace {kind} {name}?"):
+        return
+    perform(*command, *(["--force"] if replace else []))
+
+
+def board_new():
+    name = ask("New board")
+    if name:
+        perform("board", "new", name)
+
+
+def board_save():
+    name = ask("Save a copy as")
+    save_as("board", name, "board", "save", name)
+
+
+def board_delete(name):
+    if confirm(f"Delete board {name}?"):
+        perform("board", "delete", name)
+
+
+def space_save(frame, title):
+    name = ask("Save as session", title)
+    save_as("session", name, "session", "save", frame, "--name", name)
+
+
+def session_rename(name):
+    new = ask(f"Rename {name} to", name)
+    if new and new != name:
+        perform("session", "rename", name, new)
+
+
+def session_delete(name):
+    if confirm(f"Delete session {name}?"):
+        perform("session", "delete", name)
+
+
+STEPS = {
+    "board-new": board_new,
+    "board-save": board_save,
+    "board-delete": board_delete,
+    "space-save": space_save,
+    "session-rename": session_rename,
+    "session-delete": session_delete,
+}
+
+
+def rofi_command():
+    modes = ",".join(f"{name}:{shlex.quote(str(SCRIPT))} {name.lower()}" for name in MODES)
+    command = ["rofi", "-modes", modes, "-show", next(iter(MODES)), "-theme-str", MENU_THEME]
+    for number, key in enumerate(HOT_KEYS.values(), 1):
+        command += [f"-kb-custom-{number}", key]
+    return command
+
+
+def press():
+    retv = int(os.environ.get("ROFI_RETV") or 0)
+    if retv == 1:
+        return "enter"
+    if 10 <= retv < 10 + len(HOT_KEYS):
+        return list(HOT_KEYS)[retv - 10]
+    return None
+
+
+def serve(name):
+    rows, act, hint = MODES[name]
+    info = os.environ.get("ROFI_INFO")
+    key = press()
+    if key and info is not None and act(key, info):
+        return
+    try:
+        listed = rows()
+    except Failure as failure:
+        text = str(failure)
+        listed = [notice(text[:1].upper() + text[1:])]
+    header = [f"\0prompt\x1f{name}", f"\0message\x1f{hint}", "\0markup-rows\x1ftrue",
+              "\0no-custom\x1ftrue", "\0use-hot-keys\x1ftrue"]
+    sys.stdout.write("\n".join(header + listed) + "\n")
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] == ["--then"]:
+        STEPS[args[1]](*args[2:])
+    elif args:
+        serve(next(name for name in MODES if name.lower() == args[0]))
+    elif subprocess.run(["pkill", "-x", "rofi"]).returncode != 0:
+        os.execvp("rofi", rofi_command())
+
+
+if __name__ == "__main__":
+    main()

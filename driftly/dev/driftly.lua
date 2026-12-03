@@ -7,6 +7,7 @@ require("driftly.spaces")
 local mainMod = "SUPER"
 
 dl.bind(mainMod .. " + Space", dl.dsp.exec_launcher(), { description = "App launcher" })
+dl.bind(mainMod .. " + slash", dl.dsp.spawn("pkill -x rofi || rofi -modi keys:rofi-keybinds -show keys"), { description = "Keybind cheatsheet" })
 
 dl.on("driftly.start", function()
     -- dl.exec_cmd("waybar")

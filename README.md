@@ -30,58 +30,58 @@ A personal fork of [driftwm](https://github.com/malbiruk/driftwm) `v0.21.1`, on 
 - **driftly**: a whiteboard on the canvas. Marks, arrows, notes and code blocks around real windows; frames that work as numbered workspaces and tile their windows; saved sessions. The compositor draws it and the `driftly` daemon owns it ([driftly/README.md](driftly/README.md)).
 - **A Lua config**: `~/.config/driftly/driftly.lua`, read by the compositor and the `driftly` daemon, with hot reload. The fork reads no TOML config.
 
-### Build the fork
+### Install the fork
 
-On Arch, install the build tools, the libraries driftwm links against, and what the session uses at run time:
-
-```bash
-sudo pacman -S --needed base-devel git rustup python seatd libinput libdisplay-info mesa libxkbcommon \
-  xdg-desktop-portal xdg-desktop-portal-wlr pipewire wireplumber libnotify rofi
-rustup default stable
-```
-
-Other distributions: Rust 1.88 or newer plus the build dependencies under [Build from source](#build-from-source). `dev/install` needs `python3`. Lua is built in, so no `lua` package is needed. Optional: `xwayland-satellite` for X11 apps, `hyprpicker` for the color picker key, and a terminal (`Super+Return` runs the first of foot, alacritty, kitty and friends; bind another one in the config).
+On Arch Linux, one command installs everything, from packages to the login entry:
 
 ```bash
-git clone https://github.com/ItsRiprod/driftwm.git
-cd driftwm
-cargo build --release
+git clone https://github.com/ItsRiprod/driftwm.git ~/driftwm && ~/driftwm/driftly/dev/setup
 ```
 
-This builds `driftwm` and `driftly` into `target/release`.
+Then log out and pick "driftly" at the login screen. The stock driftwm package is not needed.
 
-### Run the fork
+To update later, or to move over from the old fork session:
 
-The fork runs as its own login session, "driftly". It does not need the stock driftwm package.
+```bash
+~/driftwm/driftly/dev/setup --update
+```
 
-1. Install the build and the session entry:
+`driftly/dev/setup` only does what is missing, so running it again is safe. It asks for `sudo` only to install packages and the login entry. In order, it:
 
-   ```bash
-   driftly/dev/install
-   cd driftly
-   sed "s|@SESSION@|$PWD/dev/session|" dev/driftly.desktop | sudo install -Dm644 /dev/stdin /usr/share/wayland-sessions/driftly.desktop
-   ```
+1. with `--update`, pulls (`git pull --ff-only`; it stops if the checkout has uncommitted changes),
+2. installs the packages that are missing (`base-devel git python seatd libinput libdisplay-info mesa libxkbcommon xdg-desktop-portal xdg-desktop-portal-wlr pipewire wireplumber libnotify rofi`, and `rustup` when there is no `cargo`),
+3. builds with `cargo build --release --locked`,
+4. runs `driftly/dev/install`, which copies `driftwm`, `driftly`, the rofi scripts and `config.reference.toml` into `driftly/dist/<stamp>`, points `driftly/dist/current` at it, installs `~/.config/xdg-desktop-portal/driftly-portals.conf` and `~/.config/systemd/user/driftly-shutdown.target`, and writes a starter `~/.config/driftly/driftly.lua` when there is none,
+5. installs `/usr/share/wayland-sessions/driftly.desktop` when it is missing or out of date,
+6. moves over from the old fork session: removes its `driftwm-fork.desktop` entry, moves `~/.local/share/driftmark-native` to `~/.local/share/driftly`, deletes the old `driftmark/` build folder, and names old config files it no longer reads,
+7. checks `driftly.lua` with `driftwm --check-config`.
 
-   `dev/install` copies `driftwm`, `driftly` and `config.reference.toml` into `driftly/dist/<stamp>` and points `driftly/dist/current` at it. It also installs `~/.config/xdg-desktop-portal/driftly-portals.conf` and `~/.config/systemd/user/driftly-shutdown.target`, and writes a starter `~/.config/driftly/driftly.lua` when there is none.
-2. Log out and pick "driftly" at the login screen.
-3. Edit `~/.config/driftly/driftly.lua`, for example:
+Optional: `xwayland-satellite` for X11 apps, `hyprpicker` for the color picker key, and a terminal (`Super+Return` runs the first of foot, alacritty, kitty and friends; bind another one in the config). Lua is built in, so no `lua` package is needed.
 
-   ```lua
-   require("driftly.whiteboard")
-   require("driftly.spaces")
+Other distributions: install Rust 1.88 or newer, `python3` and the build dependencies under [Build from source](#build-from-source), then run `cargo build --release` and `driftly/dev/install`, and install the login entry from `driftly/`:
 
-   dl.bind("SUPER + Return", dl.dsp.exec("ghostty"), { description = "Terminal" })
-   ```
+```bash
+sed "s|@SESSION@|$PWD/dev/session|" dev/driftly.desktop | sudo install -Dm644 /dev/stdin /usr/share/wayland-sessions/driftly.desktop
+```
+
+### Configure the fork
+
+Edit `~/.config/driftly/driftly.lua`, for example:
+
+```lua
+require("driftly.whiteboard")
+require("driftly.spaces")
+
+dl.bind("SUPER + Return", dl.dsp.exec("ghostty"), { description = "Terminal" })
+```
 
 `driftly.whiteboard` adds the whiteboard keys (on `mod+alt`) and starts the `driftly` daemon at login. `driftly.spaces` adds the space keys (`mod+1` to `9` and friends). The session puts `driftly/dist/current` first on `PATH`, so `driftly` and `driftwm msg` in bindings and scripts run the installed build.
 
 Saving `driftly.lua`, or any file it loads, reloads the config. A mistake keeps the previous config and shows the error with its file and line in driftwm's error bar. At login a broken config does not stop the session: driftwm starts on its defaults and shows the error. The config API is in [driftly/README.md](driftly/README.md#configuration).
 
-Coming from the old fork session: remove its entry with `sudo rm /usr/share/wayland-sessions/driftwm-fork.desktop`. The stock driftwm package is no longer needed; `sudo pacman -R driftwm` also removes its "driftwm" login entry.
+Coming from the old fork session or from stock driftwm, the stock package is no longer needed once you are in driftly; `sudo pacman -R driftwm` also removes its "driftwm" login entry.
 
-After `git pull`, run `cargo build --release` and `driftly/dev/install` again, then log out and in. Run the `sed` line again only if `driftly/dev/driftly.desktop` changed.
-
-The whiteboard menu (`mod+alt+space`) needs the `rofi-driftly` script, which is not in this repository. Everything else works from the keys and the `driftly` command.
+The whiteboard menu (`mod+alt+space`) and the keybind cheatsheet (`rofi -modi keys:rofi-keybinds -show keys`, on `mod+slash` in the starter config) are the rofi scripts in `driftly/rofi/`; `dev/install` puts them next to the binaries, on the session's `PATH`.
 
 ## Features
 

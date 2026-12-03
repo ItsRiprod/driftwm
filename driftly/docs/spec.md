@@ -204,7 +204,7 @@ whose center is inside it (or that the frame fits around).
   click-to-place pick starts once rofi has closed), `alt+r` renames, `alt+d` deletes.
 - Names are asked for in a second small rofi; deletes and overwrites ask to confirm. An empty tab
   says what to do, and every tab says so when the daemon is not running.
-- The key cheatsheet (`mod+slash`, `~/.local/bin/rofi-keybinds`) lists every binding of
+- The key cheatsheet (`mod+slash`, `rofi/rofi-keybinds`) lists every binding of
   `driftly.lua` with its description (from `driftly binds`) and runs the chosen one on Enter. When the config has the menu key, the
   `Whiteboard:`, `Recording:`, `Session:` and `Lesson:` bindings are replaced there by one
   "Whiteboard menu" row; `Space:` bindings stay. No in-app key reference or toolbar.

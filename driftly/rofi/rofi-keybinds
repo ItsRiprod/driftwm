@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+# Keybind cheatsheet (rofi -show keys): compositor binds, Ghostty, and ~/.config/rofi/keybinds.d/<app>.tsv ("key<TAB>description" lines)
+import os
+import re
+import shutil
+import subprocess
+import sys
+import json
+import tomllib
+from dataclasses import dataclass
+from html import escape
+from pathlib import Path
+
+CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+CUSTOM_DIR = CONFIG_HOME / "rofi" / "keybinds.d"
+KEY_COLUMN_MAX = 22
+
+
+@dataclass
+class Bind:
+    key: str
+    description: str
+    source: str
+    run: str = ""
+
+
+def humanize(action):
+    name, _, argument = action.partition(":")
+    words = re.sub(r"[-_]+", " ", name).strip()
+    return words[:1].upper() + words[1:] + (f" ({argument})" if argument else "")
+
+
+def split_comment(line):
+    quote = None
+    escaped = False
+    for i, ch in enumerate(line):
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#":
+            return line[:i], line[i + 1:].strip()
+    return line, ""
+
+
+KEY_NAMES = {
+    "return": "Enter", "escape": "Esc", "space": "Space", "tab": "Tab",
+    "period": ".", "comma": ",", "equal": "=", "minus": "-", "slash": "/",
+    "backslash": "\\", "semicolon": ";", "apostrophe": "'", "grave": "`",
+    "bracketleft": "[", "bracketright": "]", "print": "Print",
+}
+MODIFIER_ORDER = ["super", "ctrl", "alt", "shift", "mod3"]
+
+
+def key_name(key):
+    name = KEY_NAMES.get(key.lower())
+    if name is None and not key[:1].isalnum():
+        name = key
+    if name is None:
+        name = key[4:] if key.startswith("XF86") else key
+        name = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name)
+        name = " ".join(part[:1].upper() + part[1:] for part in re.split(r"[-_ ]", name))
+    return name
+
+
+def display_key(mods, name):
+    return "+".join([m.capitalize() for m in mods] + [name])
+
+
+DRIFTLY = os.environ.get("DRIFTLY") or "driftly"
+DRIFTWM_SECTIONS = {
+    "keybindings": ("keys", ""),
+    "mouse.on-window": ("mouse", ""),
+    "mouse.on-canvas": ("mouse", " (empty canvas)"),
+    "mouse.anywhere": ("mouse", ""),
+}
+DRIFTWM_MODIFIERS = {"logo": "super", "control": "ctrl"}
+DRIFTWM_MOUSE_TRIGGERS = {
+    "left": "Left click", "right": "Right click", "middle": "Middle click",
+    "wheel-scroll": "Scroll", "wheel-up": "Scroll up", "wheel-down": "Scroll down",
+}
+DRIFTWM_DRAG_ACTIONS = {
+    "move-window", "move-snapped-windows", "resize-window", "resize-window-snapped",
+    "pan-viewport", "zoom", "center-nearest", "focus-nearest",
+}
+
+
+REFERENCE = Path(__file__).resolve().parent / "config.reference.toml"
+
+
+def reference_entries():
+    if not REFERENCE.exists():
+        return
+    section = ""
+    for raw in REFERENCE.read_text().splitlines():
+        if raw.startswith("["):
+            section = raw.strip("[] ")
+            continue
+        if not raw.startswith("# ") or raw.startswith("# #"):
+            continue
+        assignment, _ = split_comment(raw[2:])
+        try:
+            parsed = tomllib.loads(assignment)
+        except tomllib.TOMLDecodeError:
+            continue
+        if len(parsed) == 1:
+            ((key, value),) = parsed.items()
+            yield section, key, value, ""
+
+
+def driftly_listing():
+    try:
+        result = subprocess.run([DRIFTLY, "binds"], capture_output=True, text=True)
+        return json.loads(result.stdout) if result.returncode == 0 else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def driftly_binds():
+    listing = driftly_listing()
+    mod_key = listing.get("mod_key", "super")
+    disabled = set(listing.get("disable_defaults") or [])
+    user = [
+        (f"{b['section']}.{b['context']}" if b["context"] else b["section"], b["trigger"], b["action"], b["description"] or "")
+        for b in listing.get("binds", [])
+    ]
+
+    merged = {}
+    for from_reference, entries in ((True, reference_entries()), (False, user)):
+        for section, combo, action, comment in entries:
+            if section not in DRIFTWM_SECTIONS or not isinstance(action, str):
+                continue
+            category, _ = DRIFTWM_SECTIONS[section]
+            if from_reference and category in disabled:
+                continue
+            *mods, key = combo.split("+")
+            mods = {DRIFTWM_MODIFIERS.get(m.lower(), m.lower()) for m in mods}
+            mods = sorted({mod_key if m == "mod" else m for m in mods}, key=MODIFIER_ORDER.index)
+            if category == "mouse" and key.lower() not in DRIFTWM_MOUSE_TRIGGERS:
+                continue
+            slot = (section, tuple(mods), key.lower())
+            if action == "none":
+                merged.pop(slot, None)
+            else:
+                merged[slot] = (mods, key, action, comment)
+
+    binds = []
+    order = list(DRIFTWM_SECTIONS)
+    for (section, *_), (mods, key, action, comment) in sorted(merged.items(), key=lambda item: order.index(item[0][0])):
+        category, context = DRIFTWM_SECTIONS[section]
+        verb, _, argument = action.partition(" ")
+        if comment:
+            description = comment
+        elif verb in ("exec", "spawn"):
+            description = "Run " + argument
+        else:
+            description = humanize(action)
+        if category == "mouse":
+            label = display_key(mods, DRIFTWM_MOUSE_TRIGGERS[key.lower()])
+            run = "" if verb in DRIFTWM_DRAG_ACTIONS else action
+        else:
+            label = display_key(mods, key_name(key))
+            run = action
+        binds.append(Bind(label, description + context, "driftly", run))
+    return binds
+
+
+def after_rofi(*command):
+    subprocess.Popen(
+        ["sh", "-c", 'tail --pid="$1" -f /dev/null; shift; exec "$@"', "sh", str(rofi_pid()), *command],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def run_driftwm(action):
+    after_rofi("driftwm", "msg", "action", action)
+
+
+WHITEBOARD_PREFIXES = ("Whiteboard:", "Recording:", "Session:", "Lesson:")
+
+
+def driftly_command(bind):
+    words = bind.run.split()
+    if len(words) > 2 and words[0] == "spawn" and Path(words[1]).name == "driftly":
+        return [word for word in words[2:] if word != "--notify"]
+    return None
+
+
+def is_whiteboard_menu(bind):
+    return driftly_command(bind) == ["menu"]
+
+
+def declutter(binds):
+    if not any(is_whiteboard_menu(b) for b in binds):
+        return binds
+    return [
+        Bind(b.key, "Whiteboard menu", b.source, b.run) if is_whiteboard_menu(b) else b
+        for b in binds
+        if is_whiteboard_menu(b) or not b.description.startswith(WHITEBOARD_PREFIXES)
+    ]
+
+
+COMPOSITORS = {
+    "driftly": (driftly_binds, run_driftwm),
+}
+
+
+def rofi_pid():
+    pid = os.getppid()
+    while pid > 1:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        if stat[stat.index("(") + 1:stat.rindex(")")] == "rofi":
+            return pid
+        pid = int(stat[stat.rindex(")") + 2:].split()[1])
+    return os.getppid()
+
+
+def ghostty_binds():
+    if not shutil.which("ghostty"):
+        return []
+    listing = subprocess.run(["ghostty", "+list-keybinds"], capture_output=True, text=True).stdout
+    binds = []
+    for line in listing.splitlines():
+        match = re.match(r"keybind = (.+?[^+])=(.+)$", line)
+        if match:
+            trigger, action = match.groups()
+            binds.append(Bind(
+                "+".join(key_name(part) for part in re.split(r"\+(?=.)", trigger)),
+                humanize(action), "Ghostty",
+            ))
+    return binds
+
+
+def custom_binds():
+    binds = []
+    for path in sorted(CUSTOM_DIR.glob("*.tsv")) if CUSTOM_DIR.is_dir() else []:
+        for line in path.read_text().splitlines():
+            key, tab, description = line.partition("\t")
+            if tab and key.strip() and not key.startswith("#"):
+                binds.append(Bind(key.strip(), description.strip(), path.stem))
+    return binds
+
+
+def row(bind, width):
+    key = bind.key if len(bind.key) <= width else bind.key[:width - 1] + "~"
+    text = (
+        f'<span font_family="monospace">{escape(key.ljust(width), quote=False)}</span>  '
+        f'{escape(bind.description, quote=False)}  '
+        f'<span alpha="55%" size="small">{escape(bind.source, quote=False)}</span>'
+    )
+    return f"{text}\0info\x1f{bind.run}\x1fmeta\x1f{bind.key} {bind.description} {bind.source}"
+
+
+def main():
+    compositor = COMPOSITORS.get(os.environ.get("XDG_CURRENT_DESKTOP", ""))
+    if os.environ.get("ROFI_RETV") == "1":
+        action = os.environ.get("ROFI_INFO", "")
+        if action and compositor:
+            compositor[1](action)
+        return
+    binds = declutter(compositor[0]() if compositor else []) + ghostty_binds() + custom_binds()
+    width = min(KEY_COLUMN_MAX, max((len(b.key) for b in binds), default=0))
+    out = ["\0prompt\x1fKeys", "\0markup-rows\x1ftrue", "\0no-custom\x1ftrue"]
+    out += [row(b, width) for b in binds]
+    sys.stdout.write("\n".join(out) + "\n")
+
+
+if __name__ == "__main__":
+    main()

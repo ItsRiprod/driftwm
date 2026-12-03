@@ -19,7 +19,8 @@ are relative to this folder.
 | `crates/driftly` | the daemon and the `driftly` command |
 | `crates/driftly-config` | evaluates `driftly.lua` for the compositor and the daemon; holds the built-in `driftly.whiteboard` and `driftly.spaces` modules |
 | `../src/driftly/` | the fork's code inside the compositor: the annotation layer (`annotations/`, `render.rs`, `shaders/`), the Lua config glue (`config.rs`), hot reload (`config_watch.rs`) and their in-process tests (`tests/`) |
-| `dev/` | the fork session, the installer and the session entry |
+| `dev/` | `setup` (install and update in one command), the fork session, the installer, the session entry and the starter config |
+| `rofi/` | `rofi-driftly` (the whiteboard menu) and `rofi-keybinds` (the key cheatsheet, a rofi script mode) |
 | `docs/` | spec, architecture, spike notes |
 
 ## Build and test
@@ -168,7 +169,7 @@ A bound command that fails says why in a desktop notification: every binding in 
 ## Menu
 
 `mod+alt+space` (`driftly menu`) opens a rofi window with four tabs; `ctrl+Tab` or a click on a
-tab switches. It runs `rofi-driftly` (from `PATH`, else `~/.local/bin`) with the path of the
+tab switches. It runs `rofi-driftly` (from `PATH`, where `dev/install` puts it, else `~/.local/bin`) with the path of the
 `driftly` binary the key ran in `DRIFTLY`, so the menu calls that same binary. Each tab's top line
 shows its keys.
 
@@ -280,7 +281,8 @@ Development builds go to cargo's target folder; `dev/install` copies a tested pa
 reads at login. A running session keeps the binaries it started with.
 
 ```sh
-dev/install     # after the tests pass; takes effect at the next login
+dev/install          # after the tests pass; takes effect at the next login
+dev/setup --update   # pull, build, install and migrate in one go; see the top-level README
 ```
 
 `dev/install` also copies `../config.reference.toml` next to the binaries (the keybind

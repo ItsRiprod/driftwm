@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+repo=$(cd "$root/.." && pwd)
+config_home=${XDG_CONFIG_HOME:-$HOME/.config}
+data_home=${XDG_DATA_HOME:-$HOME/.local/share}
+sessions=/usr/share/wayland-sessions
+packages=(
+    base-devel git python seatd libinput libdisplay-info mesa libxkbcommon
+    xdg-desktop-portal xdg-desktop-portal-wlr pipewire wireplumber libnotify rofi
+)
+
+later=()
+
+step() { printf '\n==> %s\n' "$*"; }
+note() { printf '    %s\n' "$*"; }
+fail() {
+    printf 'setup: %s\n' "$*" >&2
+    exit 1
+}
+
+update=false
+case ${1:-} in
+"") ;;
+--update) update=true ;;
+*)
+    echo "usage: driftly/dev/setup [--update]" >&2
+    exit 2
+    ;;
+esac
+
+[[ $EUID -ne 0 ]] || fail "run it as your user; it asks for sudo when it needs it"
+command -v pacman >/dev/null || fail "this script is for Arch Linux; elsewhere follow the README"
+git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || fail "$repo is not a git checkout"
+
+if $update; then
+    step "Updating $repo"
+    [[ -z $(git -C "$repo" status --porcelain --untracked-files=no) ]] ||
+        fail "the checkout has uncommitted changes; commit or stash them first"
+    git -C "$repo" pull --ff-only
+fi
+
+missing=$(pacman -T "${packages[@]}" || true)
+cargo --version >/dev/null 2>&1 || command -v rustup >/dev/null || missing="$missing rustup"
+if [[ -n ${missing// /} ]]; then
+    step "Installing packages:$(printf ' %s' $missing)"
+    # shellcheck disable=SC2086
+    sudo pacman -S --needed $missing
+fi
+if ! cargo --version >/dev/null 2>&1; then
+    step "Setting up Rust"
+    rustup default stable
+fi
+
+step "Building"
+(cd "$repo" && nice -n 19 cargo build --release --locked)
+
+step "Installing"
+"$root/dev/install"
+
+entry=$(sed "s|@SESSION@|$root/dev/session|" "$root/dev/driftly.desktop")
+if [[ ! -f $sessions/driftly.desktop || $(<"$sessions/driftly.desktop") != "$entry" ]]; then
+    step "Installing the login entry"
+    printf '%s\n' "$entry" | sudo install -Dm644 /dev/stdin "$sessions/driftly.desktop"
+fi
+
+if [[ -f $sessions/driftwm-fork.desktop ]]; then
+    step "Removing the old fork session's login entry"
+    sudo rm "$sessions/driftwm-fork.desktop"
+fi
+
+old_data=$data_home/driftmark-native
+if [[ -L $old_data && $(readlink -f "$old_data") == "$(readlink -f "$data_home/driftly")" ]]; then
+    rm "$old_data"
+elif [[ -d $old_data && ! -e $data_home/driftly ]]; then
+    step "Moving whiteboard boards and sessions to $data_home/driftly"
+    mv "$old_data" "$data_home/driftly"
+fi
+
+running_from() {
+    local exe
+    for exe in /proc/[0-9]*/exe; do
+        [[ $(readlink "$exe" 2>/dev/null) == "$1"/* ]] && return 0
+    done
+    return 1
+}
+old_build=$repo/driftmark
+if [[ -d $old_build && -z $(git -C "$repo" ls-files driftmark) ]]; then
+    if running_from "$old_build"; then
+        later+=("the old build in $old_build is still running; run setup again after logging out to remove it")
+    else
+        step "Removing the old build folder $old_build"
+        rm -rf "$old_build"
+    fi
+fi
+
+if [[ -f $config_home/driftmark-native/config.toml ]]; then
+    later+=("$config_home/driftmark-native/config.toml is not read anymore; move its settings into driftly.lua as dl.config({ whiteboard = { ... } })")
+fi
+if [[ -f $config_home/driftwm/config.toml ]]; then
+    later+=("$config_home/driftwm/config.toml is not read anymore; driftly reads $config_home/driftly/driftly.lua")
+fi
+if pacman -Q driftwm >/dev/null 2>&1; then
+    later+=("the stock driftwm package is not needed; after logging in to driftly, remove it with: sudo pacman -R driftwm")
+fi
+
+step "Checking the config"
+if ! env -u DRIFTWM_CONFIG "$root/dist/current/driftwm" --check-config; then
+    later+=("driftly.lua has an error (above); driftly still starts, on its defaults, and shows the error")
+fi
+
+step "Done"
+if systemctl --user -q is-active driftly.service; then
+    note "The new build takes effect at your next login."
+else
+    note "Log out and pick \"driftly\" at the login screen."
+fi
+for line in "${later[@]}"; do
+    note "$line"
+done
