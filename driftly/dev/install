@@ -7,7 +7,7 @@ for name in driftwm driftly; do
 done
 stamp=$(date +%Y%m%d-%H%M%S)
 mkdir -p "$root/dist/$stamp"
-cp "$built/driftwm" "$built/driftly" "$root/dist/$stamp/"
+cp "$built/driftwm" "$built/driftly" "$root/../config.reference.toml" "$root/dist/$stamp/"
 ln -sfn "$stamp" "$root/dist/current.new"
 mv -T "$root/dist/current.new" "$root/dist/current"
 in_use() {
@@ -21,6 +21,13 @@ mapfile -t old < <(find "$root/dist" -mindepth 1 -maxdepth 1 -type d ! -name "$s
 for dir in "${old[@]}"; do
     in_use "$dir" || rm -rf "$dir"
 done
-portals=${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal/driftly-portals.conf
-install -Dm644 "$root/../resources/driftwm-portals.conf" "$portals"
+config_home=${XDG_CONFIG_HOME:-$HOME/.config}
+install -Dm644 "$root/../resources/driftwm-portals.conf" "$config_home/xdg-desktop-portal/driftly-portals.conf"
+sed 's/driftwm session/driftly session/' "$root/../resources/driftwm-shutdown.target" |
+    install -Dm644 /dev/stdin "$config_home/systemd/user/driftly-shutdown.target"
+systemctl --user daemon-reload
+if [[ ! -e $config_home/driftly/driftly.lua ]]; then
+    install -Dm644 "$root/dev/driftly.lua" "$config_home/driftly/driftly.lua"
+    echo "wrote a starter config to $config_home/driftly/driftly.lua"
+fi
 echo "installed $stamp; it takes effect at the next login to the driftly session"

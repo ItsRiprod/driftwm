@@ -32,7 +32,15 @@ A personal fork of [driftwm](https://github.com/malbiruk/driftwm) `v0.21.1`, on 
 
 ### Build the fork
 
-Install Rust 1.88 or newer and the build dependencies listed under [Build from source](#build-from-source). `dev/install` also needs `python3`. Lua is built in, so no `lua` package is needed.
+On Arch, install the build tools, the libraries driftwm links against, and what the session uses at run time:
+
+```bash
+sudo pacman -S --needed base-devel git rustup python seatd libinput libdisplay-info mesa libxkbcommon \
+  xdg-desktop-portal xdg-desktop-portal-wlr pipewire wireplumber libnotify rofi
+rustup default stable
+```
+
+Other distributions: Rust 1.88 or newer plus the build dependencies under [Build from source](#build-from-source). `dev/install` needs `python3`. Lua is built in, so no `lua` package is needed. Optional: `xwayland-satellite` for X11 apps, `hyprpicker` for the color picker key, and a terminal (`Super+Return` runs the first of foot, alacritty, kitty and friends; bind another one in the config).
 
 ```bash
 git clone https://github.com/ItsRiprod/driftwm.git
@@ -44,10 +52,9 @@ This builds `driftwm` and `driftly` into `target/release`.
 
 ### Run the fork
 
-The fork runs as its own login session, "driftly", next to a normal driftwm install.
+The fork runs as its own login session, "driftly". It does not need the stock driftwm package.
 
-1. Install stock driftwm. The driftly session uses its `driftwm-shutdown.target`.
-2. Install the build and the session entry:
+1. Install the build and the session entry:
 
    ```bash
    driftly/dev/install
@@ -55,8 +62,9 @@ The fork runs as its own login session, "driftly", next to a normal driftwm inst
    sed "s|@SESSION@|$PWD/dev/session|" dev/driftly.desktop | sudo install -Dm644 /dev/stdin /usr/share/wayland-sessions/driftly.desktop
    ```
 
-   `dev/install` copies `driftwm` and `driftly` into `driftly/dist/<stamp>`, points `driftly/dist/current` at it, and installs `~/.config/xdg-desktop-portal/driftly-portals.conf`.
-3. Write `~/.config/driftly/driftly.lua`, for example:
+   `dev/install` copies `driftwm`, `driftly` and `config.reference.toml` into `driftly/dist/<stamp>` and points `driftly/dist/current` at it. It also installs `~/.config/xdg-desktop-portal/driftly-portals.conf` and `~/.config/systemd/user/driftly-shutdown.target`, and writes a starter `~/.config/driftly/driftly.lua` when there is none.
+2. Log out and pick "driftly" at the login screen.
+3. Edit `~/.config/driftly/driftly.lua`, for example:
 
    ```lua
    require("driftly.whiteboard")
@@ -65,13 +73,11 @@ The fork runs as its own login session, "driftly", next to a normal driftwm inst
    dl.bind("SUPER + Return", dl.dsp.exec("ghostty"), { description = "Terminal" })
    ```
 
-4. Log out and pick "driftly" at the login screen.
-
 `driftly.whiteboard` adds the whiteboard keys (on `mod+alt`) and starts the `driftly` daemon at login. `driftly.spaces` adds the space keys (`mod+1` to `9` and friends). The session puts `driftly/dist/current` first on `PATH`, so `driftly` and `driftwm msg` in bindings and scripts run the installed build.
 
 Saving `driftly.lua`, or any file it loads, reloads the config. A mistake keeps the previous config and shows the error with its file and line in driftwm's error bar. At login a broken config does not stop the session: driftwm starts on its defaults and shows the error. The config API is in [driftly/README.md](driftly/README.md#configuration).
 
-Coming from the old fork session: remove its entry with `sudo rm /usr/share/wayland-sessions/driftwm-fork.desktop`.
+Coming from the old fork session: remove its entry with `sudo rm /usr/share/wayland-sessions/driftwm-fork.desktop`. The stock driftwm package is no longer needed; `sudo pacman -R driftwm` also removes its "driftwm" login entry.
 
 After `git pull`, run `cargo build --release` and `driftly/dev/install` again, then log out and in. Run the `sed` line again only if `driftly/dev/driftly.desktop` changed.
 

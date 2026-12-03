@@ -273,7 +273,8 @@ file this version cannot read is moved aside.
 
 ## The fork session
 
-The fork runs as its own login session, "driftly", next to stock driftwm, Hyprland and Plasma.
+The fork runs as its own login session, "driftly", next to Hyprland, Plasma or anything else.
+It does not need the stock driftwm package.
 Development builds go to cargo's target folder; `dev/install` copies a tested pair of binaries
 (`driftwm` and `driftly`) to `dist/TIMESTAMP` and points `dist/current` at it, which the session
 reads at login. A running session keeps the binaries it started with.
@@ -282,9 +283,13 @@ reads at login. A running session keeps the binaries it started with.
 dev/install     # after the tests pass; takes effect at the next login
 ```
 
-`dev/install` also installs `~/.config/xdg-desktop-portal/driftly-portals.conf`, a copy of
-`../resources/driftwm-portals.conf`. The session entry sets `DesktopNames=driftly`, so the portal
-looks for that file name.
+`dev/install` also copies `../config.reference.toml` next to the binaries (the keybind
+cheatsheet reads driftwm's default bindings from it) and installs two files that stock driftwm
+would otherwise provide: `~/.config/xdg-desktop-portal/driftly-portals.conf`, a copy of
+`../resources/driftwm-portals.conf` under the name the portal looks for in a session that reports
+itself as `driftly`, and `~/.config/systemd/user/driftly-shutdown.target`, which the session starts
+at logout to stop everything bound to `graphical-session.target`. When there is no
+`~/.config/driftly/driftly.lua`, it writes the starter config from `dev/driftly.lua`.
 
 Install the session entry once, from this folder, and again whenever the repository moves (the
 entry holds the full path of `dev/session`):
@@ -293,11 +298,8 @@ entry holds the full path of `dev/session`):
 sed "s|@SESSION@|$PWD/dev/session|" dev/driftly.desktop | sudo install -Dm644 /dev/stdin /usr/share/wayland-sessions/driftly.desktop
 ```
 
-The session needs a stock driftwm install as well: it uses that package's
-`driftwm-shutdown.target`.
-
-Write `~/.config/driftly/driftly.lua` (see "Configuration"), log out and pick "driftly" at the
-login screen. `dev/session` then starts `dist/current/driftwm` under the systemd user unit
+Log out and pick "driftly" at the login screen, then make `~/.config/driftly/driftly.lua` yours
+(see "Configuration"). `dev/session` then starts `dist/current/driftwm` under the systemd user unit
 `driftly`, with `dist/current` first on `PATH`, so `driftly` and `driftwm msg` in bindings and
 scripts run the installed build. The daemon is started by `require("driftly.whiteboard")`.
 

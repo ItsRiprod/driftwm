@@ -27,5 +27,5 @@ systemd-run --user --wait --collect --quiet --unit=driftly \
     -E PATH="$bin:$PATH" \
     "$bin/driftwm" --backend udev
 
-systemctl --user start --job-mode=replace-irreversibly driftwm-shutdown.target
+systemctl --user start --job-mode=replace-irreversibly driftly-shutdown.target
 systemctl --user unset-environment WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_ID
