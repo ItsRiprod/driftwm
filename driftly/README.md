@@ -54,7 +54,6 @@ window's top-left corner, Y downward.
 | `driftly mark frame --around [ID,ID]` | a frame that fits around windows and follows them; without ids click each window, then Enter |
 | `driftly note [--sticky]` | a note at the pointer, ready to type; Escape (or a click elsewhere) finishes, and a note left empty disappears |
 | `driftly note --at X,Y --text T [--size s\|m\|l\|xl] [--window ID]` | a note without the pointer |
-| `driftly code [--lang L]` | a code block at the pointer, ready to type: monospace text on a dark panel, colored for its language, with the language on a label above its right edge; takes the same `--at`, `--text`, `--size`, `--window`, `--color` (the label) and `--layer` as `note` |
 | `driftly edit [ID]` | type into a note, a frame's title or an arrow's label; double-clicking one does the same; refuses a selection of several |
 | `driftly arrow` | drag from the start to the end, or click the start and then the end; an end over a window or a shape attaches to it |
 | `driftly arrow --from END --to END` | an end is `X,Y`, `window:ID` or `item:ID` |
@@ -64,7 +63,6 @@ window's top-left corner, Y downward.
 | `driftly set [ID] --color --width --fill --no-fill --layer` | change the selection or the named annotation; each option changes every selected annotation it fits and skips the rest, the reply says how many changed, and an option nothing fits is an error; `--layer attached` takes `--window ID` or a click on the window |
 | `driftly set [ID] --route --heads --dashed --solid` | an arrow's route, heads and line |
 | `driftly set [ID] --size S` | a note's text size |
-| `driftly set [ID] --lang [L]` | a code block's language; without a name rofi asks for it |
 | `driftly label TEXT [--id ID]` | a frame's title or an arrow's label, without typing in place; refuses a selection of several |
 | `driftly laser [on\|off]` | a red dot with a fading trail under the pointer |
 | `driftly lock` / `unlock` / `toggle lock` | annotations ignore the pointer; drawing commands still work and no longer dim the screen |
@@ -117,7 +115,8 @@ until typing ends. A note made over a window attaches to it.
 A note and a sticky note are Markdown. Headings (`#` to `######`), `**bold**`, `*italic*`,
 `__underline__`, `~~struck~~`, `` `code` ``, `[links](url)` and `[[wikilinks]]`, lists, task items
 (`- [x]` strikes its text), `>` quotes and fenced code blocks are formatted and their markers
-hidden. A bullet is drawn as a dot and a task item as a checkbox; click a checkbox to tick or
+hidden. A fenced code block sits on a dark rounded panel, in monospace, colored for the language
+named after its opening fence. A bullet is drawn as a dot and a task item as a checkbox; click a checkbox to tick or
 untick it, whether or not you are typing in the note. While you type, the line the cursor is on
 shows its source; every other line stays formatted. Doubled underscores underline as they do in
 Discord, where standard Markdown makes them bold; `_one_` is still italic.
@@ -129,13 +128,14 @@ Shift+Enter adds a line inside the item, lined up under its text. Tab nests the 
 selected items) under the one before, Shift+Tab moves it back out. Enter on a `>` line continues
 the quote, and on an empty one ends it.
 
-In a code block Tab indents by four spaces (the selected lines, if any) and Shift+Tab takes one
-level back; Enter keeps the indent of the line above. Its language is, in order: a first line like
-` ```rust ` (taken off the text when typing ends), else a shebang such as `#!/usr/bin/env python3`
-(kept), else what `--lang` or `set --lang` gave it, else the language last chosen with `--lang`,
-`set --lang` or a fence (the pen keeps it; `pen --reset` forgets it). A name is any of the 75 or so
-syntaxes bundled with syntect, by name or file extension (`rust`, `rs`, `python`, `py`, `java`,
-`sh`); a name it does not know shows on the label and the code stays uncolored.
+Type ` ```rust ` and Enter to start a code block: the closing fence is added below the cursor.
+Inside a block Enter keeps the indent of the line, and Enter on a line holding only indent clears
+it. Tab indents to the next stop (four spaces, or the step the block already uses, or a tab if the
+block indents with tabs), or indents every selected line; Shift+Tab takes one level back, and
+Backspace in the indent steps back to the last stop. The language is the name after the opening
+fence, else a shebang such as `#!/usr/bin/env python3` on the first line. A name is any of the 75
+or so syntaxes bundled with syntect, by name or file extension (`rust`, `rs`, `python`, `py`,
+`java`, `sh`); a name it does not know leaves the code uncolored.
 
 Arrows follow whatever their ends are attached to. Ends that share a side of a window or shape
 are spread along it. Deleting a shape also deletes the arrows attached to it (one undo step
@@ -155,7 +155,6 @@ To move one key, `dl.unbind` it after the `require` and bind your own.
 | `mod+alt+space` | the whiteboard menu: tools, boards, spaces, sessions |
 | `mod+alt+n` / `shift+n` | note / sticky note at the pointer |
 | `mod+alt+t` | type into the selected note, title or label |
-| `mod+alt+grave` / `shift+grave` | code block at the pointer / language of the selected code block (asked in rofi); grave is the backtick key, left of 1 |
 | `mod+alt+b` / `o` / `u` / `m` / `f` | box / ellipse / underline / highlighter pen / frame |
 | `mod+alt+shift+f` | frame around clicked windows |
 | `mod+alt+a` / `e` / `r` | arrow: straight / right-angle / curved |
@@ -425,8 +424,7 @@ renamed to `NAME.json.unreadable-TIMESTAMP`, never overwritten.
   window.
 - Typing covers what the US layout produces; there is no compose key or input method.
 - A note is as wide as its longest line; there is no wrapping and no manual resize.
-- A note's Markdown draws only checkboxes and bullets: no panel behind a fenced block, no tables
-  or images, and links do not react to clicks.
+- A note's Markdown shows tables and images as source, and links do not react to clicks.
 - Code is colored with syntect's bundled syntaxes and one dark theme (base16-ocean.dark); TypeScript,
   TOML, Kotlin and Swift are not among them.
 - Only tested on one output at scale 1.

@@ -1,3 +1,4 @@
+pub mod code;
 pub mod editing;
 pub mod editor;
 pub mod highlight;
@@ -6,6 +7,7 @@ pub mod ipc;
 pub mod lists;
 pub mod markdown;
 pub mod marks;
+pub mod rewrite;
 pub mod standins;
 pub mod text;
 
@@ -332,9 +334,8 @@ impl DriftWm {
         let shape = self.annotation_canvas_shape(item)?;
         match &shape {
             Shape::Connector { .. } => None,
-            Shape::Note { at, text, .. } => {
-                let (width, height) = self
-                    .annotations
+            Shape::Note { at, text, .. } => Some(
+                self.annotations
                     .texts
                     .borrow_mut()
                     .view(
@@ -345,9 +346,9 @@ impl DriftWm {
                         self.decoration_scale,
                         self.annotations.is_editing(item.id),
                     )?
-                    .extent()?;
-                Some(Rect::new(at[0], at[1], width, height))
-            }
+                    .frame()?
+                    .translate(at[0], at[1]),
+            ),
             _ => {
                 let half = item.style.width / 2.0;
                 Some(shape.bounds().inflate(half, half))

@@ -3,8 +3,6 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::code;
-
 pub type Id = u64;
 pub type Point = [f64; 2];
 
@@ -193,7 +191,6 @@ pub enum NoteStyle {
     #[default]
     Plain,
     Sticky,
-    Code,
 }
 
 impl<'de> Deserialize<'de> for NoteStyle {
@@ -204,7 +201,7 @@ impl<'de> Deserialize<'de> for NoteStyle {
             type Value = NoteStyle;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("plain, sticky or code")
+                f.write_str("plain or sticky")
             }
 
             fn visit_bool<E: serde::de::Error>(self, sticky: bool) -> Result<NoteStyle, E> {
@@ -219,8 +216,7 @@ impl<'de> Deserialize<'de> for NoteStyle {
                 match name {
                     "plain" => Ok(NoteStyle::Plain),
                     "sticky" => Ok(NoteStyle::Sticky),
-                    "code" => Ok(NoteStyle::Code),
-                    _ => Err(E::unknown_variant(name, &["plain", "sticky", "code"])),
+                    _ => Err(E::unknown_variant(name, &["plain", "sticky"])),
                 }
             }
         }
@@ -278,8 +274,6 @@ pub enum Shape {
         text: String,
         #[serde(default, alias = "sticky")]
         style: NoteStyle,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        lang: Option<String>,
     },
 }
 
@@ -360,21 +354,6 @@ impl Shape {
 
     pub fn set_text(&mut self, value: String) -> bool {
         match self {
-            Shape::Note {
-                text,
-                style: NoteStyle::Code,
-                lang,
-                ..
-            } => match code::fence(&value) {
-                Some(fenced) => {
-                    *lang = fenced.lang.or(lang.take());
-                    *text = fenced.body.to_string();
-                }
-                None => {
-                    *lang = code::shebang(&value).or(lang.take());
-                    *text = value;
-                }
-            },
             Shape::Note { text, .. } => *text = value,
             Shape::Frame { title, .. } => *title = value,
             Shape::Connector { label, .. } => *label = value,
@@ -384,27 +363,6 @@ impl Shape {
             | Shape::Freehand { .. } => return false,
         }
         true
-    }
-
-    pub fn lang(&self) -> Option<&str> {
-        match self {
-            Shape::Note { lang, .. } => lang.as_deref(),
-            _ => None,
-        }
-    }
-
-    pub fn set_lang(&mut self, value: String) -> bool {
-        match self {
-            Shape::Note {
-                style: NoteStyle::Code,
-                lang,
-                ..
-            } => {
-                *lang = Some(value);
-                true
-            }
-            _ => false,
-        }
     }
 
     pub fn text_limit(&self) -> usize {
@@ -520,25 +478,14 @@ impl Shape {
                 }
                 Ok(())
             }
-            Shape::Note {
-                at,
-                text,
-                style,
-                lang,
-            } => {
+            Shape::Note { at, text, .. } => {
                 if !point_in_range(at) {
                     return Err("a point is out of range".into());
                 }
                 if text.chars().count() > MAX_TEXT {
                     return Err(format!("a note is at most {MAX_TEXT} characters"));
                 }
-                match (style, lang) {
-                    (_, None) => Ok(()),
-                    (NoteStyle::Code, Some(lang)) => code::check_lang(lang),
-                    (NoteStyle::Plain | NoteStyle::Sticky, Some(_)) => {
-                        Err("only a code block has a language".into())
-                    }
-                }
+                Ok(())
             }
         }
     }
@@ -705,7 +652,6 @@ mod tests {
             at: [0.0, 0.0],
             text: String::new(),
             style: NoteStyle::Plain,
-            lang: None,
         };
         assert!(!note.set_slot(Some(1)), "only a frame is a space");
     }
@@ -720,7 +666,6 @@ mod tests {
                 at: [1.0, 2.0],
                 text: "Start".into(),
                 style: NoteStyle::Sticky,
-                lang: None,
             }
         );
         assert_eq!(
@@ -742,56 +687,15 @@ mod tests {
         );
     }
 
-    fn code(text: &str, lang: Option<&str>) -> Shape {
-        Shape::Note {
-            at: [0.0, 0.0],
-            text: text.into(),
-            style: NoteStyle::Code,
-            lang: lang.map(str::to_string),
-        }
-    }
-
     #[test]
-    fn typing_into_a_code_block_takes_its_language_from_a_fence_or_a_shebang() {
-        let mut block = code("", Some("go"));
-        block.set_text("```Python\nprint(1)".into());
-        assert_eq!(block, code("print(1)", Some("python")));
-        block.set_text("#!/bin/bash\necho".into());
-        assert_eq!(block, code("#!/bin/bash\necho", Some("bash")));
-        block.set_text("```\nkeep".into());
-        assert_eq!(
-            block,
-            code("keep", Some("bash")),
-            "a bare fence keeps the language"
-        );
-        block.set_text("plain".into());
-        assert_eq!(block, code("plain", Some("bash")));
+    fn a_plain_note_keeps_a_fence_it_is_given() {
         let mut note = Shape::Note {
             at: [0.0, 0.0],
             text: String::new(),
             style: NoteStyle::Plain,
-            lang: None,
         };
         note.set_text("```rust\nx".into());
-        assert_eq!(
-            note.text(),
-            Some("```rust\nx"),
-            "a plain note keeps its fence"
-        );
-        assert!(!note.set_lang("rust".into()));
-    }
-
-    #[test]
-    fn only_a_code_block_carries_a_valid_language() {
-        assert!(item(code("x", Some("c++"))).validate().is_ok());
-        assert!(item(code("x", Some("two words"))).validate().is_err());
-        let sticky = Shape::Note {
-            at: [0.0, 0.0],
-            text: String::new(),
-            style: NoteStyle::Sticky,
-            lang: Some("rust".into()),
-        };
-        assert!(item(sticky).validate().is_err());
+        assert_eq!(note.text(), Some("```rust\nx"));
     }
 
     #[test]

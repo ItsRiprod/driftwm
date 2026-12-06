@@ -337,18 +337,6 @@ fn note(id: u64, text: &str) -> Item {
         at: [100.0, 100.0],
         text: text.into(),
         style: NoteStyle::Plain,
-        lang: None,
-    };
-    item
-}
-
-fn code(id: u64, text: &str, lang: Option<&str>) -> Item {
-    let mut item = rect(id, Layer::Below, 0.0, 0.0);
-    item.shape = Shape::Note {
-        at: [100.0, 100.0],
-        text: text.into(),
-        style: NoteStyle::Code,
-        lang: lang.map(str::to_string),
     };
     item
 }
@@ -433,13 +421,9 @@ fn typing_edits_a_note_and_escape_reports_the_text() {
 }
 
 #[test]
-fn a_code_block_indents_with_tab_and_takes_its_language_from_a_fence() {
-    let (mut f, _server, mut events) = editing_item(code(1, "", Some("go")));
+fn a_fence_closes_itself_and_its_body_keeps_its_indent_until_an_empty_enter() {
+    let (mut f, _server, mut events) = editing_item(note(1, ""));
     let plain = ModifiersState::default();
-    let shift = ModifiersState {
-        shift: true,
-        ..plain
-    };
     for c in "```py".chars() {
         assert!(press(&mut f, plain, Keysym::from_char(c)));
     }
@@ -449,39 +433,45 @@ fn a_code_block_indents_with_tab_and_takes_its_language_from_a_fence() {
         Keysym::f,
         Keysym::Return,
         Keysym::Tab,
+        Keysym::x,
+        Keysym::Return,
+        Keysym::Return,
+        Keysym::y,
     ] {
         assert!(press(&mut f, plain, sym));
     }
-    for sym in [Keysym::x, Keysym::Return, Keysym::y] {
-        assert!(press(&mut f, plain, sym));
-    }
-    assert!(press(&mut f, shift, Keysym::ISO_Left_Tab));
     assert!(press(&mut f, plain, Keysym::Escape));
     let mut line = String::new();
     events.read_line(&mut line).unwrap();
     assert!(
-        line.contains("```py\\nif\\n    x\\ny"),
+        line.contains("```py\\nif\\n    x\\ny\\n```"),
         "the daemon gets the raw text: {line}"
     );
-    assert_eq!(
-        f.state().annotations.items[0].shape,
-        code(1, "if\n    x\ny", Some("py")).shape,
-        "Enter keeps the indent, shift+Tab takes it back, the fence becomes the language"
-    );
+    assert_eq!(text_of(&mut f), "```py\nif\n    x\ny\n```");
 }
 
 #[test]
-fn a_code_block_is_padded_wider_than_a_note_with_the_same_text() {
+fn a_code_block_widens_its_note_outward_and_keeps_the_text_in_place() {
     fonts();
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));
     f.state()
         .annotations
-        .set(vec![note(1, "same"), code(2, "same", None)])
+        .set(vec![note(1, "same"), note(2, "```\nsame\n```")])
         .unwrap();
     let query = f.state().annotation_query();
     let (prose, block) = (query[0].bounds.unwrap(), query[1].bounds.unwrap());
-    assert!(block.h > prose.h + 10.0, "{block:?} against {prose:?}");
+    let outset = prose.x - block.x;
+    assert!(outset > 0.0, "{block:?} against {prose:?}");
+    assert_eq!(
+        prose.y - block.y,
+        outset,
+        "the text stays where it was placed"
+    );
+    assert!(
+        block.h > prose.h + 2.0 * outset,
+        "{block:?} against {prose:?}"
+    );
     assert_eq!(
         under(&mut f, block.right() - 2.0, block.bottom() - 2.0),
         Some(2)

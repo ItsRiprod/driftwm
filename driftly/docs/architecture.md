@@ -143,7 +143,7 @@ out-of-range input with a message and changes nothing.
 An `Item` has an id, a layer (`below`, `{attached: WINDOW}`, `above`), a style (color, width, font
 size) and a shape: `rect`, `ellipse`, `underline`, `freehand`, `frame` (title, optional `around`
 window ids and padding, optional space number `slot` 1 to 9, drawn as a badge), `connector` (two anchors, route, heads, dashed, label), `note` (top-left
-corner, text, style `plain`, `sticky` or `code`, and a code block's `lang`; a note written before
+corner, text, style `plain` or `sticky`; a note written before
 styles carries `sticky: true` and still loads). An anchor is
 `{point: [x, y]}`, `{window: ID}` or `{item: ID}`; a connector is below or above, never attached,
 and cannot anchor to a connector. A below or above item is in canvas coordinates (Y down, as inside
@@ -240,11 +240,14 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
   selection served by `SelectionHandler::send_selection`
 - the item keeps its old text until typing ends, so the daemon and the compositor never disagree
   mid-edit; the daemon gets one `edited` event and records one undo step
-- a code block's view is monospace and recolored on every text change (not on cursor moves) by
-  syntect (`src/driftly/annotations/highlight.rs`, pure-Rust regex, bundled grammars and the
-  base16-ocean.dark theme), each line's colors set as cosmic-text attribute spans; the grammars
-  load once on a worker thread at startup and code draws uncolored until they land, then the view
-  rebuilds because readiness is part of its cache key
+- code blocks are found once per text by `code::blocks` (`src/driftly/annotations/code.rs`): each
+  block's fence lines, the byte range of every body line without its quote or list prefix, and its
+  language. Painting, the panel and code editing all read this one list
+- code is colored on every text change (not on cursor moves) by syntect
+  (`src/driftly/annotations/highlight.rs`, pure-Rust regex, bundled grammars and the
+  base16-ocean.dark theme), each body line's colors set as cosmic-text attribute spans; the
+  grammars load once on a worker thread at startup and code draws in the theme's foreground until
+  they land, then the view rebuilds because readiness is part of its cache key
 - a plain or sticky note is Markdown (`src/driftly/annotations/markdown.rs`): pulldown-cmark
   parses the raw text on every change, each element paints its style over the bytes it covers,
   and what no text event covers is syntax. Strong emphasis written with underscores underlines
@@ -254,8 +257,15 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
   always holds the source and cursor offsets never need mapping. The line the cursor is on is
   styled with its syntax shown instead, restyled when the cursor changes line; a view that is not
   typed into reveals nothing
-- never hidden: leading whitespace, list numbers, quote prefixes, fence lines, rules, images, and a
-  line that would otherwise show nothing
+- never hidden: leading whitespace, list numbers, quote prefixes, rules, images, and a line that
+  would otherwise show nothing, except a fence line
+- a code block's fence lines are hidden off the typed line and their rows shrink to padding (a row
+  takes the tallest line height among its spans, so the hidden span's line height sets it); a
+  fence row that keeps a visible quote prefix keeps its full height. The raster draws one rounded
+  panel in the theme's background behind each block, from its first row to its last, as wide as
+  the note, in place of the per-line backing. A note holding a block grows its margin outward by
+  the panel's inset and its frame moves out by the same amount, so the text does not move when a
+  block appears
 - drawn marks: off the typed line a bullet and a task's `[ ]` are tagged with cosmic-text's
   `Attrs::metadata` and drawn transparent, the box at half size in monospace so open and checked
   boxes take the same width; a task item's own bullet is hidden. `marks.rs` finds the tagged
@@ -263,7 +273,9 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
   to the shape. The same glyph geometry is the click target, so what is drawn is what toggles
 - a line of only `-` under text parses as a setext heading; it is painted as the text plus a list
   marker (one dash) or a rule (more) instead, since that is what is being typed
-- list editing (`src/driftly/annotations/lists.rs`) is pure text in, text and cursor out: Enter,
+- list and code editing (`lists.rs`, `code.rs`) are pure text in, text and cursor out, built on
+  the shared line and shift helpers in `rewrite.rs`. A key goes to the code rules when the cursor
+  (or every selected line) is in one code block, else to the list rules. List editing: Enter,
   Shift+Enter, Tab and Shift+Tab on a note rebuild the buffer from the rewritten text and put the
   cursor and selection back. The outline comes from pulldown-cmark plus every line shaped like a
   list item that the parser folded into a paragraph (an empty item or a list not starting at 1
@@ -273,14 +285,13 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
   (`commit_annotation_text`), so the daemon records one undo step; the press is swallowed so the
   client under it never sees the release
 - colors come from the look at raster time (`Ground`), so a change of ink restyles without a new
-  layout: dimmed tones are the ink at lower alpha, and a fenced block takes syntect colors only
-  over the dark backing of a plain note
+  layout: dimmed tones are the ink at lower alpha; code keeps the theme's colors on either note
+  because it always sits on the theme's background, and so does the cursor while it is in a block
 - the view is drawn through a `cosmic_text::Renderer` (`Canvas`) instead of `Editor::draw`,
   because that drops a color's alpha: `Canvas` applies it and skips glyphs with none, which is
   what keeps hidden syntax from being rastered at size 0
-- the `edited` event carries the raw text; `Shape::set_text` in `driftly-core` turns a leading
-  ` ```lang ` line or a shebang into the code block's `lang` on both sides, so the compositor's copy
-  and the daemon's agree without another round trip
+- the `edited` event carries the raw text, so the compositor's copy and the daemon's agree without
+  another round trip
 
 The laser is a calloop timer at 60 Hz that samples the pointer only while it is on; it asks for a
 frame when the pointer moved or the trail is still fading, so a resting laser costs no frames.

@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use driftly_core::code::{check_lang, fence};
 use driftly_core::model::{
     Anchor, Color, Heads, Id, Item, Layer, NoteStyle, Point, Rect, Route, SLOTS, Shape, Style,
 };
@@ -34,7 +33,6 @@ struct Pen {
     color: Option<Color>,
     width: Option<f64>,
     route: Option<Route>,
-    lang: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -135,7 +133,6 @@ struct Restyle {
     route: Option<Route>,
     heads: Option<Heads>,
     dashed: Option<bool>,
-    lang: Option<String>,
 }
 
 impl Restyle {
@@ -149,7 +146,6 @@ impl Restyle {
             || self.fill.is_some() && shape.clone().set_fill(true)
             || self.font.is_some() && matches!(shape, Shape::Note { .. })
             || self.rerouted() && matches!(shape, Shape::Connector { .. })
-            || self.lang.is_some() && is_code(shape)
     }
 
     fn apply(&self, object: &mut Object, highlighter: f64) {
@@ -162,9 +158,6 @@ impl Restyle {
         }
         if let (Some(font), Shape::Note { .. }) = (self.font, &object.shape) {
             object.font = Some(font);
-        }
-        if let Some(lang) = &self.lang {
-            object.shape.set_lang(lang.clone());
         }
         if let Shape::Connector {
             route,
@@ -206,16 +199,6 @@ fn attach_to(object: &mut Object, from: Point, window: &WindowRef) {
     if let Shape::Frame { pad, .. } = &mut object.shape {
         *pad = 0.0;
     }
-}
-
-fn is_code(shape: &Shape) -> bool {
-    matches!(
-        shape,
-        Shape::Note {
-            style: NoteStyle::Code,
-            ..
-        }
-    )
 }
 
 fn is_arrow(object: &Object) -> bool {
@@ -906,12 +889,7 @@ impl Session {
         let role = match args.style {
             NoteStyle::Plain => &defaults.note,
             NoteStyle::Sticky => &defaults.sticky,
-            NoteStyle::Code => &defaults.code,
         };
-        let explicit = args
-            .lang
-            .map(|lang| check_lang(&lang).map(|()| lang.to_ascii_lowercase()))
-            .transpose()?;
         let color = match (args.color.as_deref(), self.pen.color) {
             (Some(text), _) => self.config.color(text)?,
             (None, Some(color)) => color,
@@ -946,22 +924,13 @@ impl Session {
         };
 
         let edit = args.text.is_none();
-        let lang = match args.style {
-            NoteStyle::Code => explicit.clone().or_else(|| self.pen.lang.clone()),
-            NoteStyle::Plain | NoteStyle::Sticky => None,
-        };
         let mut shape = Shape::Note {
             at: [at[0] - origin[0], at[1] - origin[1]],
             text: String::new(),
             style: args.style,
-            lang,
         };
         if let Some(text) = args.text {
-            self.choose_lang(&text);
             shape.set_text(text);
-        }
-        if args.style == NoteStyle::Code && explicit.is_some() {
-            self.pen.lang = explicit;
         }
         let id = self.add(Object {
             id: 0,
@@ -980,12 +949,6 @@ impl Session {
         Ok(json!({ "id": id }))
     }
 
-    fn choose_lang(&mut self, text: &str) {
-        if let Some(lang) = fence(text).and_then(|fenced| fenced.lang) {
-            self.pen.lang = Some(lang);
-        }
-    }
-
     fn edited(&mut self, id: Id, text: String) -> Result<(), String> {
         let fresh = self.fresh.take_if(|fresh| *fresh == id).is_some();
         let Some(object) = self.board.object(id) else {
@@ -993,7 +956,7 @@ impl Session {
         };
         let is_note = matches!(object.shape, Shape::Note { .. });
         let mut after = object.shape.clone();
-        after.set_text(text.clone());
+        after.set_text(text);
         if is_note && after.text().unwrap_or_default().trim().is_empty() {
             if fresh {
                 self.history.forget();
@@ -1004,11 +967,7 @@ impl Session {
             self.dirty = true;
             return self.sync();
         }
-        let unchanged = after == object.shape;
-        if is_code(&after) {
-            self.choose_lang(&text);
-        }
-        if unchanged {
+        if after == object.shape {
             return Ok(());
         }
         if !fresh {
@@ -1223,10 +1182,6 @@ impl Session {
             route: args.route,
             heads: args.heads,
             dashed: args.dashed,
-            lang: args
-                .lang
-                .map(|lang| check_lang(&lang).map(|()| lang.to_ascii_lowercase()))
-                .transpose()?,
         };
         if restyle.fill.is_some() && self.unfit(&ids, |object| object.shape.clone().set_fill(true))
         {
@@ -1245,12 +1200,6 @@ impl Session {
         }
         if restyle.rerouted() && self.unfit(&ids, is_arrow) {
             return Err("only an arrow has a route, heads and dashes".into());
-        }
-        if restyle.lang.is_some() && self.unfit(&ids, |object| is_code(&object.shape)) {
-            return Err("only a code block has a language".into());
-        }
-        if restyle.lang.is_some() {
-            self.pen.lang.clone_from(&restyle.lang);
         }
         let attachable: Vec<Id> = ids
             .iter()
@@ -1385,7 +1334,6 @@ impl Session {
             "color": self.pen.color.map(|color| color.to_string()),
             "width": self.pen.width,
             "route": self.pen.route,
-            "lang": self.pen.lang,
         })
     }
 
@@ -2592,10 +2540,6 @@ fn article_of(shape: &Shape) -> &'static str {
         Shape::Freehand { .. } => "a freehand stroke",
         Shape::Frame { .. } => "a frame",
         Shape::Connector { .. } => "an arrow",
-        Shape::Note {
-            style: NoteStyle::Code,
-            ..
-        } => "a code block",
         Shape::Note { .. } => "a note",
     }
 }
@@ -2652,7 +2596,6 @@ mod tests {
                 at: [0.0, 0.0],
                 text: "hi".into(),
                 style: NoteStyle::Plain,
-                lang: None,
             },
         ]
     }

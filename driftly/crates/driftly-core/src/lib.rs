@@ -1,4 +1,3 @@
-pub mod code;
 pub mod edit;
 pub mod model;
 pub mod outline;

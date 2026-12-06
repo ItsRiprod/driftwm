@@ -6,20 +6,23 @@ use cosmic_text::{
     Motion, PhysicalGlyph, Renderer, Selection, Shaping, Style as Slant, SwashCache,
     UnderlineStyle, Weight,
 };
-use driftly_core::code;
-use driftly_core::model::{Id, NoteStyle, Shape};
+use driftly_core::model::{Id, Rect, Shape};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::input::keyboard::{Keysym, ModifiersState, keysyms};
 use smithay::utils::Transform;
 
-use super::lists::{self, Position, Rewrite};
-use super::markdown::{self, Tone};
+use super::code::{self, TAB_WIDTH};
+use super::highlight;
+use super::lists;
+use super::markdown::{self, Panel, Tone};
 use super::marks::{self, Target};
+use super::rewrite::{Position, Rewrite};
 
 const PAD: f64 = 5.0;
-const CODE_PAD: f64 = 12.0;
-const TAB_WIDTH: u16 = 4;
+const PANEL_INSET: f64 = 10.0;
+const PANEL_RADIUS: f64 = 6.0;
+const FENCE_ROW: f32 = 0.6;
 const SELECTION: [u8; 4] = [10, 132, 255, 150];
 const HIDDEN: Color = Color::rgba(0, 0, 0, 0);
 const LINE_SPACING: f32 = 1.3;
@@ -40,37 +43,17 @@ pub enum Key {
     Unindent,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextKind {
     Prose,
     Markdown,
-    Code { lang: Option<String> },
 }
 
 impl TextKind {
     pub fn of(shape: &Shape) -> Self {
         match shape {
-            Shape::Note {
-                style: NoteStyle::Code,
-                lang,
-                ..
-            } => Self::Code { lang: lang.clone() },
             Shape::Note { .. } => Self::Markdown,
             _ => Self::Prose,
-        }
-    }
-
-    fn family(&self) -> Family<'static> {
-        match self {
-            Self::Prose | Self::Markdown => Family::SansSerif,
-            Self::Code { .. } => Family::Monospace,
-        }
-    }
-
-    fn pad(&self) -> f64 {
-        match self {
-            Self::Prose | Self::Markdown => PAD,
-            Self::Code { .. } => CODE_PAD,
         }
     }
 }
@@ -85,21 +68,42 @@ pub struct Look {
 #[derive(Clone, Copy, PartialEq)]
 struct Ground {
     ink: [u8; 4],
-    dark: bool,
 }
 
 impl Ground {
     fn of(look: &Look) -> Self {
-        Self {
-            ink: look.color,
-            dark: look.backing.is_some(),
-        }
+        Self { ink: look.color }
     }
 
     fn tint(&self, share: f32) -> Color {
         let [r, g, b, a] = self.ink;
         Color::rgba(r, g, b, (f32::from(a) * share) as u8)
     }
+}
+
+fn reach(buffer: &Buffer, panel: &Panel, inset: f32) -> Option<(f32, f32, f32)> {
+    let mut runs = buffer
+        .layout_runs()
+        .filter(|run| panel.lines.contains(&run.line_i));
+    let first = runs.next()?;
+    let x_at = |column: usize| {
+        first
+            .glyphs
+            .iter()
+            .find(|glyph| glyph.start >= column)
+            .map_or(0.0, |glyph| glyph.x)
+    };
+    let floor = match panel.floor {
+        0 => f32::MIN,
+        floor => x_at(floor),
+    };
+    let left = (x_at(panel.column) - inset).max(floor);
+    let bottom = runs
+        .last()
+        .map_or(first.line_top + first.line_height, |run| {
+            run.line_top + run.line_height
+        });
+    Some((left, first.line_top, bottom))
 }
 
 pub fn line_metrics(size: f32) -> Metrics {
@@ -109,6 +113,7 @@ pub fn line_metrics(size: f32) -> Metrics {
 fn markdown_attrs(
     style: &markdown::Style,
     body: Metrics,
+    row: f32,
     ground: &Ground,
     span: usize,
 ) -> Attrs<'static> {
@@ -118,9 +123,7 @@ fn markdown_attrs(
         Family::SansSerif
     });
     if style.hidden {
-        return attrs
-            .metrics(Metrics::new(0.0, body.line_height))
-            .color(HIDDEN);
+        return attrs.metrics(Metrics::new(0.0, row)).color(HIDDEN);
     }
     let scale = usize::from(style.heading)
         .checked_sub(1)
@@ -240,6 +243,7 @@ pub struct TextView {
     scale: i32,
     revealed: Option<usize>,
     ground: Ground,
+    panels: Vec<Panel>,
     extent: Option<(f64, f64)>,
     drawn: Option<u64>,
     buffer: Option<MemoryRenderBuffer>,
@@ -281,23 +285,20 @@ impl TextView {
             buffer.set_tab_width(TAB_WIDTH);
             buffer.set_text(
                 text,
-                &Attrs::new().family(kind.family()),
+                &Attrs::new().family(Family::SansSerif),
                 Shaping::Advanced,
                 None,
             );
             let mut editor = Editor::new(buffer);
-            editor.set_auto_indent(matches!(kind, TextKind::Code { .. }));
             editor.action(fs, Action::Motion(Motion::BufferEnd));
             Self {
                 editor,
-                kind: kind.clone(),
+                kind: *kind,
                 scale: *scale,
                 source: source.clone(),
                 revealed: None,
-                ground: Ground {
-                    ink: [u8::MAX; 4],
-                    dark: false,
-                },
+                ground: Ground { ink: [u8::MAX; 4] },
+                panels: Vec::new(),
                 extent: None,
                 drawn: None,
                 buffer: None,
@@ -307,8 +308,19 @@ impl TextView {
         Some(view)
     }
 
+    fn outset(&self) -> f64 {
+        match self.panels.is_empty() {
+            true => 0.0,
+            false => PANEL_INSET - PAD,
+        }
+    }
+
+    fn margin(&self) -> f64 {
+        PAD + self.outset()
+    }
+
     fn pad(&self) -> i32 {
-        (self.kind.pad() * f64::from(self.scale)).round() as i32
+        (self.margin() * f64::from(self.scale)).round() as i32
     }
 
     fn cursor_line(&self) -> Option<usize> {
@@ -347,60 +359,33 @@ impl TextView {
     }
 
     fn style(&mut self) {
-        match &self.kind {
+        match self.kind {
             TextKind::Prose => {}
             TextKind::Markdown => self.format(),
-            TextKind::Code { lang } => self.highlight(lang.clone()),
         }
     }
 
     fn format(&mut self) {
-        let mut lines = markdown::spans(&self.text(), self.revealed, self.ground.dark).into_iter();
+        let formatted = markdown::spans(&self.text(), self.revealed);
+        let mut lines = formatted.lines.into_iter();
+        let panels = formatted.panels;
         let ground = self.ground;
         self.editor.with_buffer_mut(|buffer| {
             let body = buffer.metrics();
+            let fence = (body.line_height * FENCE_ROW).round();
             let defaults = Attrs::new().family(Family::SansSerif);
-            for line in &mut buffer.lines {
+            for (index, line) in buffer.lines.iter_mut().enumerate() {
+                let collapsed = panels.iter().any(|panel| panel.collapsed.contains(&index));
+                let row = if collapsed { fence } else { body.line_height };
                 let mut attrs = AttrsList::new(&defaults);
                 let spans = lines.next().unwrap_or_default();
                 for (span, (range, style)) in spans.into_iter().enumerate() {
-                    attrs.add_span(range, &markdown_attrs(&style, body, &ground, span));
+                    attrs.add_span(range, &markdown_attrs(&style, body, row, &ground, span));
                 }
                 line.set_attrs_list(attrs);
             }
         });
-    }
-
-    fn highlight(&mut self, lang: Option<String>) {
-        let text = self.text();
-        let fenced = code::fence(&text);
-        let lang = fenced
-            .as_ref()
-            .map(|fenced| fenced.lang.clone())
-            .unwrap_or_else(|| code::shebang(&text))
-            .or(lang);
-        let skipped = usize::from(fenced.is_some());
-        let family = self.kind.family();
-        self.editor.with_buffer_mut(|buffer| {
-            let painted = super::highlight::spans(
-                lang.as_deref(),
-                buffer.lines.iter().skip(skipped).map(|line| line.text()),
-            );
-            let defaults = Attrs::new().family(family);
-            for (index, line) in buffer.lines.iter_mut().enumerate() {
-                let mut attrs = AttrsList::new(&defaults);
-                let spans = index
-                    .checked_sub(skipped)
-                    .and_then(|index| painted.get(index));
-                for (range, [r, g, b, a]) in spans.into_iter().flatten() {
-                    attrs.add_span(
-                        range.clone(),
-                        &defaults.clone().color(Color::rgba(*r, *g, *b, *a)),
-                    );
-                }
-                line.set_attrs_list(attrs);
-            }
-        });
+        self.panels = panels;
     }
 
     pub fn text(&self) -> String {
@@ -419,31 +404,33 @@ impl TextView {
             return None;
         }
         let at = |cursor: Cursor| (cursor.line, cursor.index);
+        let anchor = match self.editor.selection() {
+            Selection::Normal(anchor) | Selection::Line(anchor) | Selection::Word(anchor) => {
+                Some(at(anchor))
+            }
+            Selection::None => None,
+        };
         let (before, rewrite) = match key {
             Key::Enter | Key::ShiftEnter => {
                 self.editor.delete_selection();
                 let text = self.text();
-                let rewrite = lists::enter(
-                    &text,
-                    at(self.editor.cursor()),
-                    matches!(key, Key::ShiftEnter),
-                );
+                let cursor = at(self.editor.cursor());
+                let keep = matches!(key, Key::ShiftEnter);
+                let rewrite =
+                    code::enter(&text, cursor, keep).or_else(|| lists::enter(&text, cursor, keep));
                 (text, rewrite)
             }
             Key::Indent | Key::Unindent => {
-                let anchor = match self.editor.selection() {
-                    Selection::Normal(anchor)
-                    | Selection::Line(anchor)
-                    | Selection::Word(anchor) => Some(at(anchor)),
-                    Selection::None => None,
-                };
                 let text = self.text();
-                let rewrite = lists::nest(
-                    &text,
-                    at(self.editor.cursor()),
-                    anchor,
-                    matches!(key, Key::Unindent),
-                );
+                let cursor = at(self.editor.cursor());
+                let outward = matches!(key, Key::Unindent);
+                let rewrite = code::nest(&text, cursor, anchor, outward)
+                    .or_else(|| lists::nest(&text, cursor, anchor, outward));
+                (text, rewrite)
+            }
+            Key::Backspace if anchor.is_none() => {
+                let text = self.text();
+                let rewrite = code::backspace(&text, at(self.editor.cursor()));
                 (text, rewrite)
             }
             _ => return None,
@@ -459,9 +446,13 @@ impl TextView {
     }
 
     fn replace(&mut self, text: &str, cursor: Cursor, selection: Selection) {
-        let family = self.kind.family();
         self.editor.with_buffer_mut(|buffer| {
-            buffer.set_text(text, &Attrs::new().family(family), Shaping::Advanced, None);
+            buffer.set_text(
+                text,
+                &Attrs::new().family(Family::SansSerif),
+                Shaping::Advanced,
+                None,
+            );
         });
         self.editor.set_cursor(cursor);
         self.editor.set_selection(selection);
@@ -478,7 +469,7 @@ impl TextView {
 
     pub fn task_at(&mut self, x: f64, y: f64) -> Option<Position> {
         let scale = f64::from(self.scale);
-        let pad = self.kind.pad();
+        let pad = self.margin();
         let (x, y) = (((x - pad) * scale) as f32, ((y - pad) * scale) as f32);
         let editor = &mut self.editor;
         driftwm::text::with_text_engine(|fs, _| {
@@ -510,7 +501,6 @@ impl TextView {
             self.rewrite(rewrite);
             return;
         }
-        let code = matches!(self.kind, TextKind::Code { .. });
         let editor = &mut self.editor;
         driftwm::text::with_text_engine(|fs, _| match key {
             Key::Insert(c) => editor.action(fs, Action::Insert(c)),
@@ -534,8 +524,6 @@ impl TextView {
                 editor.set_selection(Selection::Normal(cursor));
                 editor.action(fs, Action::Motion(Motion::BufferEnd));
             }
-            Key::Indent if code => editor.action(fs, Action::Indent),
-            Key::Unindent if code => editor.action(fs, Action::Unindent),
             Key::Indent | Key::Unindent => {}
         });
         match key {
@@ -563,7 +551,7 @@ impl TextView {
 
     pub fn point(&mut self, x: f64, y: f64, drag: bool) {
         let scale = f64::from(self.scale);
-        let pad = self.kind.pad();
+        let pad = self.margin();
         let (x, y) = (((x - pad) * scale) as i32, ((y - pad) * scale) as i32);
         let editor = &mut self.editor;
         driftwm::text::with_text_engine(|fs, _| {
@@ -597,13 +585,19 @@ impl TextView {
         if self.extent.is_none() {
             let (width, height) = self.measure()?;
             let scale = f64::from(self.scale);
-            let pad = self.kind.pad();
+            let pad = self.margin();
             self.extent = Some((
                 f64::from(width.ceil()) / scale + 2.0 * pad + 2.0,
                 f64::from(height.ceil()) / scale + 2.0 * pad,
             ));
         }
         self.extent
+    }
+
+    pub fn frame(&mut self) -> Option<Rect> {
+        let (width, height) = self.extent()?;
+        let outset = self.outset();
+        Some(Rect::new(-outset, -outset, width, height))
     }
 
     pub fn raster(&mut self, look: Look) -> Option<&MemoryRenderBuffer> {
@@ -621,14 +615,21 @@ impl TextView {
         let width = (width * f64::from(scale)).ceil() as i32;
         let height = (height * f64::from(scale)).ceil() as i32;
         let marker = self.ground.tint(MUTED).as_rgba();
+        let inset = (PANEL_INSET * f64::from(scale)) as f32;
+        let round = (PANEL_RADIUS * f64::from(scale)) as f32;
+        let panels = &self.panels;
         let editor = &mut self.editor;
         let buffer = driftwm::text::with_text_engine(|fs, cache| {
             editor.shape_as_needed(fs, true);
             let mut pixels = vec![0u8; (width * height * 4) as usize];
-            if let Some(backing) = look.backing {
-                let spread = 3 * scale;
-                editor.with_buffer(|buffer| {
-                    for run in buffer.layout_runs().filter(|run| run.line_w > 0.0) {
+            editor.with_buffer(|buffer| {
+                let paneled = |line: usize| panels.iter().any(|panel| panel.lines.contains(&line));
+                if let Some(backing) = look.backing {
+                    let spread = 3 * scale;
+                    for run in buffer
+                        .layout_runs()
+                        .filter(|run| run.line_w > 0.0 && !paneled(run.line_i))
+                    {
                         blend(
                             &mut pixels,
                             width,
@@ -642,11 +643,45 @@ impl TextView {
                             backing,
                         );
                     }
-                });
-            }
+                }
+                let right = buffer
+                    .layout_runs()
+                    .map(|run| run.line_w)
+                    .fold(0.0, f32::max);
+                let mut target = Target {
+                    pixels: &mut pixels,
+                    width,
+                    height,
+                    pad,
+                };
+                let shift = pad as f32;
+                for (left, top, bottom) in panels
+                    .iter()
+                    .filter_map(|panel| reach(buffer, panel, inset))
+                {
+                    target.rounded(
+                        (
+                            left + shift,
+                            top + shift,
+                            right + inset + shift,
+                            bottom + shift,
+                        ),
+                        round,
+                        highlight::background(),
+                    );
+                }
+            });
             let [r, g, b, a] = look.color;
             let text = Color::rgba(r, g, b, a);
-            let cursor = if look.cursor { text } else { HIDDEN };
+            let typing = editor.cursor().line;
+            let cursor = match look.cursor {
+                false => HIDDEN,
+                true if panels.iter().any(|panel| panel.lines.contains(&typing)) => {
+                    let [r, g, b, a] = highlight::foreground();
+                    Color::rgba(r, g, b, a)
+                }
+                true => text,
+            };
             let [sr, sg, sb, sa] = SELECTION;
             let mut canvas = Canvas {
                 fonts: fs,
@@ -702,8 +737,8 @@ impl Texts {
             text.to_string(),
             (font_size as f32).to_bits(),
             scale,
-            kind.clone(),
-            super::highlight::ready(),
+            *kind,
+            highlight::ready(),
         );
         let stale = self
             .views

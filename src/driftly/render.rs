@@ -29,7 +29,6 @@ use super::bridge::GlesBridge;
 use super::elements::PixelSnapRescaleElement;
 use super::{DriftRenderer, OutputRenderElements, WindowRenderAnimation, WindowTransformElement};
 use crate::driftly::annotations::editor::{Look, TextKind, Texts};
-use crate::driftly::annotations::highlight;
 use crate::driftly::annotations::{
     ACCENT, Annotations, Candidate, ElementKey, LASER_ID, PICK_ID, RenderCache, SELECTION_ID,
     Shaders,
@@ -45,8 +44,6 @@ const LIVE_PAD: [f64; 2] = [2.0, 0.0];
 const NOTE_INK: [u8; 4] = [28, 28, 30, 255];
 const NOTE_BACKING: [u8; 4] = [0, 0, 0, 120];
 const CARD_RADIUS: f64 = 4.0;
-const CODE_RADIUS: f64 = 8.0;
-const CODE_LABEL_SCALE: f64 = 0.75;
 const LASER: [u8; 3] = [255, 59, 48];
 const FILL_OPACITY: f64 = 0.16;
 const TITLE_TEXT: [u8; 4] = [28, 28, 30, 255];
@@ -456,11 +453,11 @@ impl<R: DriftRenderer> Painter<'_, R> {
         font_size: f64,
         look: Look,
         editing: bool,
-    ) -> Option<(MemoryRenderBuffer, f64, f64)> {
+    ) -> Option<(MemoryRenderBuffer, Rect)> {
         let mut texts = self.texts.borrow_mut();
         let view = texts.view(id, text, kind, font_size, self.text_scale, editing)?;
-        let (width, height) = view.extent()?;
-        Some((view.raster(look)?.clone(), width, height))
+        let frame = view.frame()?;
+        Some((view.raster(look)?.clone(), frame))
     }
 
     fn chip(
@@ -475,7 +472,7 @@ impl<R: DriftRenderer> Painter<'_, R> {
                 backing: None,
                 cursor: true,
             };
-            let (buffer, width, height) = self.live(
+            let (buffer, frame) = self.live(
                 chip.id,
                 chip.text,
                 &TextKind::Prose,
@@ -483,7 +480,7 @@ impl<R: DriftRenderer> Painter<'_, R> {
                 look,
                 true,
             )?;
-            (buffer, width, height, LIVE_PAD)
+            (buffer, frame.w, frame.h, LIVE_PAD)
         } else {
             let label = self.cache.labels.get(
                 chip.text,
@@ -509,14 +506,8 @@ impl<R: DriftRenderer> Painter<'_, R> {
         shape: &Shape,
         outlined: Option<f64>,
         placement: &Placement,
-    ) -> Option<Rect> {
-        let Shape::Note {
-            at,
-            text,
-            style,
-            lang,
-        } = shape
-        else {
+    ) -> Option<()> {
+        let Shape::Note { at, text, style } = shape else {
             return None;
         };
         let editing = self.editing == Some(item.id);
@@ -524,12 +515,11 @@ impl<R: DriftRenderer> Painter<'_, R> {
             color: match style {
                 NoteStyle::Plain => item.style.color.0,
                 NoteStyle::Sticky => NOTE_INK,
-                NoteStyle::Code => highlight::foreground(),
             },
             backing: (*style == NoteStyle::Plain).then_some(NOTE_BACKING),
             cursor: editing,
         };
-        let (buffer, width, height) = self.live(
+        let (buffer, frame) = self.live(
             item.id,
             text,
             &TextKind::of(shape),
@@ -537,7 +527,7 @@ impl<R: DriftRenderer> Painter<'_, R> {
             look,
             editing,
         )?;
-        let rect = Rect::new(at[0], at[1], width, height);
+        let rect = frame.translate(at[0], at[1]);
         if let Some(ui) = outlined {
             let margin = 3.0 * ui / placement.zoom;
             self.outline_rect(
@@ -548,37 +538,12 @@ impl<R: DriftRenderer> Painter<'_, R> {
                 placement,
             );
         }
-        let [r, g, b, _] = item.style.color.0;
-        let label = match (style, lang) {
-            (NoteStyle::Code, Some(lang)) => self.chip(
-                &Chip {
-                    id: item.id,
-                    live: false,
-                    part: PART_LABEL,
-                    text: lang,
-                    font_size: item.style.font_size * CODE_LABEL_SCALE,
-                    text_color: TITLE_TEXT,
-                    back: [r, g, b, 255],
-                    pad: TITLE_PAD,
-                },
-                |width, height| [rect.right() - width, rect.y - TITLE_GAP - height],
-                placement,
-            ),
-            _ => None,
-        };
-        self.buffer(&buffer, *at, placement);
-        match style {
-            NoteStyle::Plain => {}
-            NoteStyle::Sticky => self.card(item.id, rect, CARD_RADIUS, [r, g, b, 255], placement),
-            NoteStyle::Code => self.card(
-                item.id,
-                rect,
-                CODE_RADIUS,
-                highlight::background(),
-                placement,
-            ),
+        self.buffer(&buffer, [rect.x, rect.y], placement);
+        if *style == NoteStyle::Sticky {
+            let [r, g, b, _] = item.style.color.0;
+            self.card(item.id, rect, CARD_RADIUS, [r, g, b, 255], placement);
         }
-        label
+        Some(())
     }
 
     fn card(&mut self, id: Id, rect: Rect, radius: f64, color: [u8; 4], placement: &Placement) {
@@ -925,7 +890,8 @@ impl<R: DriftRenderer> Painter<'_, R> {
             (Shape::Connector { .. }, None) => None,
             (Shape::Note { .. }, _) => {
                 let editing = (self.editing == Some(item.id)).then_some(scene.ui);
-                self.note(item, shape, selected.or(editing), placement)
+                self.note(item, shape, selected.or(editing), placement);
+                None
             }
             _ => {
                 if let Some(ui) = selected {

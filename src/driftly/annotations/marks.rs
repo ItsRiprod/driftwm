@@ -1,7 +1,7 @@
 use cosmic_text::Buffer;
 
-use super::lists::Position;
 use super::markdown::Drawn;
+use super::rewrite::Position;
 
 const BULLET: usize = 1;
 const OPEN: usize = 2;
@@ -86,8 +86,8 @@ fn segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
 }
 
-fn rounded_box(x: f32, y: f32, half: f32, round: f32) -> f32 {
-    let (qx, qy) = (x.abs() - half + round, y.abs() - half + round);
+fn rounded_box(x: f32, y: f32, half: (f32, f32), round: f32) -> f32 {
+    let (qx, qy) = (x.abs() - half.0 + round, y.abs() - half.1 + round);
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - round
 }
 
@@ -102,14 +102,15 @@ impl Target<'_> {
     fn shade(
         &mut self,
         center: (f32, f32),
-        reach: f32,
+        reach: (f32, f32),
         color: [u8; 4],
         inside: impl Fn(f32, f32) -> f32,
     ) {
         let [r, g, b, a] = color;
-        let span = |c: f32| (c - reach - 1.0).floor() as i32..=(c + reach + 1.0).ceil() as i32;
-        for py in span(center.1) {
-            for px in span(center.0) {
+        let span =
+            |c: f32, reach: f32| (c - reach - 1.0).floor() as i32..=(c + reach + 1.0).ceil() as i32;
+        for py in span(center.1, reach.1) {
+            for px in span(center.0, reach.0) {
                 let cover = (inside(px as f32 + 0.5, py as f32 + 0.5) + 0.5).clamp(0.0, 1.0);
                 if cover > 0.0 {
                     let alpha = (f32::from(a) * cover) as u8;
@@ -123,6 +124,16 @@ impl Target<'_> {
                 }
             }
         }
+    }
+
+    pub fn rounded(&mut self, bounds: (f32, f32, f32, f32), round: f32, color: [u8; 4]) {
+        let (left, top, right, bottom) = bounds;
+        let center = ((left + right) / 2.0, (top + bottom) / 2.0);
+        let half = ((right - left) / 2.0, (bottom - top) / 2.0);
+        let round = round.min(half.0).min(half.1);
+        self.shade(center, half, color, |x, y| {
+            -rounded_box(x - center.0, y - center.1, half, round)
+        });
     }
 }
 
@@ -146,7 +157,7 @@ impl Mark {
         match self.drawn {
             Drawn::Bullet => {
                 let radius = 0.16 * self.size;
-                target.shade((cx, cy), radius, color, |x, y| {
+                target.shade((cx, cy), (radius, radius), color, |x, y| {
                     radius - (x - cx).hypot(y - cy)
                 });
             }
@@ -154,14 +165,15 @@ impl Mark {
                 let half = 0.37 * self.size;
                 let stroke = (0.08 * self.size).max(1.0);
                 let round = 0.25 * half;
-                target.shade((cx, cy), half + stroke, color, |x, y| {
-                    stroke / 2.0 - rounded_box(x - cx, y - cy, half, round).abs()
+                let reach = half + stroke;
+                target.shade((cx, cy), (reach, reach), color, |x, y| {
+                    stroke / 2.0 - rounded_box(x - cx, y - cy, (half, half), round).abs()
                 });
                 if checked {
                     let corner = (cx - 0.12 * half, cy + 0.42 * half);
                     let (start, end) =
                         ((cx - 0.5 * half, cy), (cx + 0.55 * half, cy - 0.45 * half));
-                    target.shade((cx, cy), half, color, |x, y| {
+                    target.shade((cx, cy), (half, half), color, |x, y| {
                         0.6 * stroke
                             - segment((x, y), start, corner).min(segment((x, y), corner, end))
                     });

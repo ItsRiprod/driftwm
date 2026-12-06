@@ -27,7 +27,6 @@ pub struct Defaults {
     pub arrow: String,
     pub note: String,
     pub sticky: String,
-    pub code: String,
     pub note_size: String,
     pub route: Route,
     pub width: String,
@@ -47,7 +46,6 @@ impl Default for Defaults {
             arrow: "blue".into(),
             note: "white".into(),
             sticky: "yellow".into(),
-            code: "gray".into(),
             note_size: "m".into(),
             route: Route::Straight,
             width: "m".into(),
@@ -151,9 +149,6 @@ impl Config {
         config
             .color(&config.defaults.sticky)
             .map_err(|e| format!("defaults.sticky: {e}"))?;
-        config
-            .color(&config.defaults.code)
-            .map_err(|e| format!("defaults.code: {e}"))?;
         config
             .size(&config.defaults.note_size)
             .map_err(|e| format!("defaults.note_size: {e}"))?;

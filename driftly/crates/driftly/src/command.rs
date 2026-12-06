@@ -142,7 +142,6 @@ pub struct NoteArgs {
     pub window: Option<u64>,
     pub text: Option<String>,
     pub style: NoteStyle,
-    pub lang: Option<String>,
     pub size: Option<String>,
     pub color: Option<String>,
     pub layer: Option<LayerArg>,
@@ -176,7 +175,6 @@ pub struct SetArgs {
     pub heads: Option<Heads>,
     pub dashed: Option<bool>,
     pub size: Option<String>,
-    pub lang: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -355,8 +355,7 @@ mod tests {
                     shape: Shape::Note {
                         at: [4.0, 8.0],
                         text: "hi".into(),
-                        style: NoteStyle::Code,
-                        lang: Some("rust".into()),
+                        style: NoteStyle::Sticky,
                     },
                 },
                 Change {

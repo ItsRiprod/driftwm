@@ -284,14 +284,6 @@ enum Sub {
         #[command(flatten)]
         place: NotePlace,
     },
-    /// Put a code block at the pointer and start typing; Escape finishes
-    Code {
-        /// The language to highlight; a first line like ```rust or a shebang also sets it
-        #[arg(long)]
-        lang: Option<String>,
-        #[command(flatten)]
-        place: NotePlace,
-    },
     /// Type into a note, a frame's title or an arrow's label (the selection unless an id is given)
     Edit {
         target: Option<String>,
@@ -364,9 +356,6 @@ enum Sub {
         /// A note's text size: s, m, l, xl or a number
         #[arg(long)]
         size: Option<String>,
-        /// A code block's language; without a name it is asked for in rofi
-        #[arg(long, num_args = 0..=1)]
-        lang: Option<Option<String>>,
     },
     /// Set a frame's title or an arrow's label (the selection unless --id is given)
     Label {
@@ -417,13 +406,12 @@ fn point(text: &str) -> Result<Point, String> {
     Ok(flip_point([parse(x)?, parse(y)?]))
 }
 
-fn note(place: NotePlace, style: NoteStyle, lang: Option<String>) -> Result<Command, String> {
+fn note(place: NotePlace, style: NoteStyle) -> Result<Command, String> {
     Ok(Command::Note(NoteArgs {
         at: place.at.as_deref().map(point).transpose()?,
         window: place.window,
         text: place.text,
         style,
-        lang,
         size: place.size,
         color: place.color,
         layer: place.layer.map(layer),
@@ -633,9 +621,7 @@ fn command(sub: Sub) -> Result<Command, String> {
             } else {
                 NoteStyle::Plain
             },
-            None,
         )?,
-        Sub::Code { lang, place } => note(place, NoteStyle::Code, lang)?,
         Sub::Edit { target: text } => Command::Edit {
             target: target(text.as_deref(), Target::Selected)?,
         },
@@ -727,7 +713,6 @@ fn command(sub: Sub) -> Result<Command, String> {
             dashed,
             solid,
             size,
-            lang,
         } => Command::Set(SetArgs {
             target: target(text.as_deref(), Target::Selected)?,
             color,
@@ -747,7 +732,6 @@ fn command(sub: Sub) -> Result<Command, String> {
                 _ => None,
             },
             size,
-            lang: lang.flatten(),
         }),
         Sub::Label { text, id } => Command::Label {
             target: target(id.as_deref(), Target::Selected)?,
@@ -832,51 +816,6 @@ fn menu() -> Result<Value, String> {
     Err(format!("could not start {}: {error}", script.display()))
 }
 
-fn ask(prompt: &str) -> Result<Option<String>, String> {
-    let output = std::process::Command::new("rofi")
-        .args(["-dmenu", "-p", prompt, "-l", "0"])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("could not start rofi: {e}"))?;
-    let answer = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok((output.status.success() && !answer.is_empty()).then_some(answer))
-}
-
-fn asked(sub: Sub) -> Result<Option<Sub>, String> {
-    match sub {
-        Sub::Set {
-            lang: Some(None),
-            target,
-            color,
-            width,
-            fill,
-            no_fill,
-            layer,
-            window,
-            route,
-            heads,
-            dashed,
-            solid,
-            size,
-        } => Ok(ask("language")?.map(|lang| Sub::Set {
-            lang: Some(Some(lang)),
-            target,
-            color,
-            width,
-            fill,
-            no_fill,
-            layer,
-            window,
-            route,
-            heads,
-            dashed,
-            solid,
-            size,
-        })),
-        sub => Ok(Some(sub)),
-    }
-}
-
 fn notification(error: &str) -> std::process::Command {
     let mut command = std::process::Command::new("notify-send");
     command
@@ -910,10 +849,7 @@ fn main() -> ExitCode {
         Sub::Window {
             action: WindowSub::Kill,
         } => window::kill().map(|()| Value::Null),
-        sub => asked(sub).and_then(|sub| match sub {
-            Some(sub) => command(sub).and_then(|command| send(&command)),
-            None => Ok(Value::Null),
-        }),
+        sub => command(sub).and_then(|command| send(&command)),
     };
     match result {
         Ok(Value::Null) => ExitCode::SUCCESS,
@@ -988,31 +924,6 @@ mod tests {
             Cli::try_parse_from(["driftly", "menu"]).unwrap().command,
             Sub::Menu
         ));
-    }
-
-    #[test]
-    fn code_takes_a_language_and_set_lang_may_leave_it_to_be_asked() {
-        let Sub::Code { lang, place } =
-            Cli::try_parse_from(["driftly", "code", "--lang", "rust", "--at", "-5,10"])
-                .unwrap()
-                .command
-        else {
-            panic!("not a code command");
-        };
-        assert_eq!(
-            (lang.as_deref(), place.at.as_deref()),
-            (Some("rust"), Some("-5,10"))
-        );
-        let lang_of = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
-            Sub::Set { lang, .. } => lang,
-            _ => panic!("not a set command"),
-        };
-        assert_eq!(lang_of(&["driftly", "set", "--lang"]), Some(None));
-        assert_eq!(
-            lang_of(&["driftly", "set", "4", "--lang", "go"]),
-            Some(Some("go".into()))
-        );
-        assert_eq!(lang_of(&["driftly", "set", "--fill"]), None);
     }
 
     #[test]

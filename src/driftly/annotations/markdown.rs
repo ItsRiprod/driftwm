@@ -1,6 +1,9 @@
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+use super::code::{self, Block};
+use super::rewrite::Lines;
 
 pub(super) const OPTIONS: Options = Options::ENABLE_STRIKETHROUGH
     .union(Options::ENABLE_TASKLISTS)
@@ -35,6 +38,18 @@ pub enum Drawn {
 }
 
 pub type Spans = Vec<(Range<usize>, Style)>;
+
+pub struct Panel {
+    pub lines: RangeInclusive<usize>,
+    pub column: usize,
+    pub floor: usize,
+    pub collapsed: Vec<usize>,
+}
+
+pub struct Formatted {
+    pub lines: Vec<Spans>,
+    pub panels: Vec<Panel>,
+}
 
 pub(super) struct Marker {
     pub sign: Range<usize>,
@@ -104,21 +119,16 @@ enum Mark {
     Hidden,
 }
 
-struct CodeBlock {
-    lang: Option<String>,
-    content: Vec<Range<usize>>,
-}
-
 struct Painter<'a> {
     text: &'a str,
     cells: Vec<Style>,
     pins: Vec<(Range<usize>, Option<Tone>)>,
     marks: Vec<(Range<usize>, Mark)>,
     frames: Vec<Frame>,
-    code: Option<CodeBlock>,
+    code: bool,
+    fences: Vec<(usize, usize)>,
     images: usize,
     bare_task: Range<usize>,
-    code_colors: bool,
 }
 
 fn blank(byte: &u8) -> bool {
@@ -126,17 +136,17 @@ fn blank(byte: &u8) -> bool {
 }
 
 impl<'a> Painter<'a> {
-    fn new(text: &'a str, code_colors: bool) -> Self {
+    fn new(text: &'a str) -> Self {
         Self {
             text,
             cells: vec![Style::default(); text.len()],
             pins: Vec::new(),
             marks: Vec::new(),
             frames: Vec::new(),
-            code: None,
+            code: false,
+            fences: Vec::new(),
             images: 0,
             bare_task: 0..0,
-            code_colors,
         }
     }
 
@@ -278,7 +288,7 @@ impl<'a> Painter<'a> {
                     self.task_marker(self.bare_task.clone(), checked);
                 }
             }
-            Tag::CodeBlock(kind) => {
+            Tag::CodeBlock(_) => {
                 self.paint(range, |style| {
                     *style = Style {
                         mono: true,
@@ -286,18 +296,7 @@ impl<'a> Painter<'a> {
                         ..Style::default()
                     };
                 });
-                let lang = match &kind {
-                    CodeBlockKind::Fenced(info) => info
-                        .split(|c: char| c.is_whitespace() || c == ',')
-                        .next()
-                        .filter(|lang| !lang.is_empty())
-                        .map(str::to_string),
-                    CodeBlockKind::Indented => None,
-                };
-                self.code = Some(CodeBlock {
-                    lang,
-                    content: Vec::new(),
-                });
+                self.code = true;
             }
             Tag::HtmlBlock => self.paint(range, |style| style.hidden = false),
             _ => {}
@@ -322,47 +321,47 @@ impl<'a> Painter<'a> {
                     });
                 }
             }
-            TagEnd::CodeBlock => self.finish_code(),
+            TagEnd::CodeBlock => self.code = false,
             _ => {}
         }
     }
 
-    fn finish_code(&mut self) {
-        let Some(block) = self.code.take() else {
-            return;
-        };
+    fn code_block(&mut self, block: &Block) {
         let text = self.text;
-        let mut lines: Vec<Range<usize>> = Vec::new();
-        for range in block.content {
-            let mut start = range.start;
-            let breaks = text[range.clone()]
-                .match_indices('\n')
-                .map(|(found, _)| range.start + found);
-            for end in breaks.chain([range.end]) {
-                match lines.last_mut() {
-                    Some(last) if last.end == start => last.end = end,
-                    _ if start < end || end < range.end => lines.push(start..end),
-                    _ => {}
-                }
-                start = end + 1;
-            }
-        }
-        for line in &lines {
-            self.paint(line.clone(), |style| style.tone = Tone::Ink);
-        }
-        if !self.code_colors {
-            return;
+        let lines = Lines::of(text);
+        let ink = Tone::Color(super::highlight::foreground());
+        for row in &block.rows {
+            self.paint(row.content.clone(), |style| style.tone = ink);
+            self.paint(lines.starts[row.line]..row.content.start, |style| {
+                style.mono = false;
+            });
         }
         let painted = super::highlight::spans(
             block.lang.as_deref(),
-            lines.iter().map(|line| &text[line.clone()]),
+            block.rows.iter().map(|row| &text[row.content.clone()]),
         );
-        for (line, spans) in lines.iter().zip(painted) {
+        for (row, spans) in block.rows.iter().zip(painted) {
+            let start = row.content.start;
             for (range, color) in spans {
-                self.paint(line.start + range.start..line.start + range.end, |style| {
+                self.paint(start + range.start..start + range.end, |style| {
                     style.tone = Tone::Color(color);
                 });
             }
+        }
+        for (line, range) in block
+            .fences()
+            .filter_map(|line| Some((line, lines.range(line)?)))
+        {
+            let start = match block.open {
+                Some(open) if open == line => block.start,
+                _ => {
+                    let bytes = &text.as_bytes()[range.clone()];
+                    range.start + bytes.iter().take_while(|b| blank(b) || **b == b'>').count()
+                }
+            };
+            self.paint(range.start..start, |style| style.mono = false);
+            self.marks.push((start..range.end, Mark::Hidden));
+            self.fences.push((line, start - range.start));
         }
     }
 
@@ -379,10 +378,8 @@ impl<'a> Painter<'a> {
             Event::Start(tag) => self.start(tag, range),
             Event::End(tag) => self.end(tag),
             Event::Text(_) if self.bare_task.contains(&range.start) => {}
-            Event::Text(_) => match &mut self.code {
-                Some(block) => block.content.push(range),
-                None => self.content(range),
-            },
+            Event::Text(_) if self.code => {}
+            Event::Text(_) => self.content(range),
             Event::Code(_) => self.code_span(range),
             Event::TaskListMarker(checked) => self.task_marker(range, checked),
             Event::Rule => self.paint(range, |style| {
@@ -394,6 +391,7 @@ impl<'a> Painter<'a> {
     }
 
     fn lines(mut self, revealed: Option<usize>) -> Vec<Spans> {
+        let fences = std::mem::take(&mut self.fences);
         for (range, tone) in std::mem::take(&mut self.pins) {
             self.paint(range, |style| {
                 style.hidden = false;
@@ -421,7 +419,22 @@ impl<'a> Painter<'a> {
         let mut lines = Vec::new();
         for (index, line) in self.text.split('\n').enumerate() {
             let cells = &mut self.cells[start..start + line.len()];
-            settle(cells, line.as_bytes(), revealed == Some(index));
+            let fence = fences.iter().find(|(fence, _)| *fence == index);
+            settle(
+                cells,
+                line.as_bytes(),
+                revealed == Some(index),
+                fence.is_some(),
+            );
+            if let Some((_, column)) = fence {
+                let [r, g, b, a] = super::highlight::foreground();
+                for cell in cells[*column..]
+                    .iter_mut()
+                    .filter(|cell| cell.tone == Tone::Faint)
+                {
+                    cell.tone = Tone::Color([r, g, b, a / 2]);
+                }
+            }
             lines.push(runs(cells));
             start += line.len() + 1;
         }
@@ -429,7 +442,7 @@ impl<'a> Painter<'a> {
     }
 }
 
-fn settle(cells: &mut [Style], bytes: &[u8], revealed: bool) {
+fn settle(cells: &mut [Style], bytes: &[u8], revealed: bool, fence: bool) {
     let indent = bytes.iter().take_while(|byte| blank(byte)).count();
     for cell in &mut cells[..indent] {
         cell.hidden = false;
@@ -441,7 +454,7 @@ fn settle(cells: &mut [Style], bytes: &[u8], revealed: bool) {
     for cell in cells.iter_mut().filter(|cell| cell.hidden) {
         cell.strike = false;
         cell.underline = false;
-        if revealed || empty {
+        if revealed || empty && !fence {
             cell.hidden = false;
             cell.tone = Tone::Faint;
         }
@@ -460,12 +473,43 @@ fn runs(cells: &[Style]) -> Spans {
     spans
 }
 
-pub fn spans(text: &str, revealed: Option<usize>, code_colors: bool) -> Vec<Spans> {
-    let mut painter = Painter::new(text, code_colors);
+pub fn spans(text: &str, revealed: Option<usize>) -> Formatted {
+    let blocks = code::blocks(text);
+    let mut painter = Painter::new(text);
     for (event, range) in Parser::new_ext(text, OPTIONS).into_offset_iter() {
         painter.event(event, range);
     }
-    painter.lines(revealed)
+    for block in &blocks {
+        painter.code_block(block);
+    }
+    let starts = Lines::of(text).starts;
+    let panels = blocks
+        .iter()
+        .map(|block| {
+            let first = starts[*block.lines.start()];
+            Panel {
+                lines: block.lines.clone(),
+                column: block.start - first,
+                floor: text[first..block.start].rfind('>').map_or(0, |at| at + 1),
+                collapsed: painter
+                    .fences
+                    .iter()
+                    .filter(|(line, column)| {
+                        revealed != Some(*line)
+                            && text[starts[*line]..starts[*line] + column]
+                                .bytes()
+                                .all(|byte| blank(&byte))
+                            && block.fences().any(|fence| fence == *line)
+                    })
+                    .map(|(line, _)| *line)
+                    .collect(),
+            }
+        })
+        .collect();
+    Formatted {
+        lines: painter.lines(revealed),
+        panels,
+    }
 }
 
 #[cfg(test)]
@@ -474,7 +518,8 @@ mod tests {
 
     fn line(text: &str, revealed: Option<usize>, index: usize) -> Vec<(String, Style)> {
         let source = text.split('\n').nth(index).unwrap();
-        spans(text, revealed, false)
+        spans(text, revealed)
+            .lines
             .swap_remove(index)
             .into_iter()
             .map(|(range, style)| (source[range].to_string(), style))
@@ -672,20 +717,44 @@ mod tests {
     }
 
     #[test]
-    fn a_fenced_block_is_monospace_and_its_fences_stay_faint() {
+    fn a_fenced_block_hides_its_fences_and_inks_its_body_for_the_panel() {
         let text = "```rust\nlet x = 1;\n\nx\n```\nafter";
         for fence in [0, 4] {
             let spans = line(text, None, fence);
-            assert_eq!(spans.len(), 1, "{spans:?}");
-            assert_eq!(
-                (spans[0].1.tone, spans[0].1.mono, spans[0].1.hidden),
-                (Tone::Faint, true, false)
-            );
+            assert!(spans.iter().all(|(_, style)| style.hidden), "{spans:?}");
         }
         let body = style_of(text, 1, "let x = 1;");
-        assert_eq!((body.tone, body.mono), (Tone::Ink, true));
+        assert_eq!(
+            (body.tone, body.mono),
+            (Tone::Color(super::super::highlight::foreground()), true)
+        );
         assert!(style_of(text, 3, "x").mono);
         assert!(line(text, None, 5).is_empty());
+        let shown = line(text, Some(0), 0);
+        assert_eq!(shown.len(), 1);
+        let [r, g, b, a] = super::super::highlight::foreground();
+        assert_eq!(
+            (shown[0].1.tone, shown[0].1.mono, shown[0].1.hidden),
+            (Tone::Color([r, g, b, a / 2]), true, false)
+        );
+        let formatted = spans(text, Some(0));
+        assert_eq!(formatted.panels.len(), 1);
+        let panel = &formatted.panels[0];
+        assert_eq!((panel.lines.clone(), panel.column), (0..=4, 0));
+        assert_eq!(panel.collapsed, [4], "the typed fence keeps its height");
+    }
+
+    #[test]
+    fn a_quoted_fence_keeps_its_prefix_and_its_height() {
+        let text = "> ```\n> a\n> ```";
+        assert_eq!(style_of(text, 0, "> ").tone, Tone::Muted);
+        assert_eq!(hidden(text, None, 0), ["```"]);
+        assert!(spans(text, None).panels[0].collapsed.is_empty());
+        let listed = spans("- a\n  ```\n  b\n  ```", None);
+        assert_eq!(
+            (listed.panels[0].column, listed.panels[0].collapsed.clone()),
+            (2, vec![1, 3])
+        );
     }
 
     #[test]
