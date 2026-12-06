@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
-const OPTIONS: Options = Options::ENABLE_STRIKETHROUGH
+pub(super) const OPTIONS: Options = Options::ENABLE_STRIKETHROUGH
     .union(Options::ENABLE_TASKLISTS)
     .union(Options::ENABLE_WIKILINKS);
 
@@ -25,14 +25,83 @@ pub struct Style {
     pub mono: bool,
     pub tone: Tone,
     pub hidden: bool,
+    pub drawn: Option<Drawn>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drawn {
+    Bullet,
+    Task { checked: bool },
 }
 
 pub type Spans = Vec<(Range<usize>, Style)>;
 
-#[derive(PartialEq)]
+pub(super) struct Marker {
+    pub sign: Range<usize>,
+    pub number: Option<u64>,
+    pub content: usize,
+    pub task: Option<bool>,
+    pub body: usize,
+}
+
+pub(super) fn marker(text: &str, start: usize) -> Marker {
+    let bytes = text.as_bytes();
+    let end = text[start..]
+        .find('\n')
+        .map_or(text.len(), |found| start + found);
+    let blanks_from = |at: usize| at + bytes[at..end].iter().take_while(|b| blank(b)).count();
+    let start = blanks_from(start);
+    let digits = bytes[start..end]
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let sign = start..(start + digits + 1).min(end);
+    let content = blanks_from(sign.end);
+    let task = match text.get(content..content + 3) {
+        Some("[ ]") => Some(false),
+        Some("[x]" | "[X]") => Some(true),
+        _ => None,
+    }
+    .filter(|_| content + 3 == end || blank(&bytes[content + 3]));
+    Marker {
+        number: text[start..start + digits].parse().ok(),
+        body: task.map_or(content, |_| blanks_from(content + 3)),
+        sign,
+        content,
+        task,
+    }
+}
+
+fn dash_underline(text: &str, heading: Range<usize>) -> Option<Range<usize>> {
+    let body = text[heading.clone()].trim_end();
+    let start = heading.start + body.rfind('\n')? + 1;
+    let end = text[start..heading.end]
+        .find('\n')
+        .map_or(heading.end, |found| start + found);
+    let prefix = text.as_bytes()[start..end]
+        .iter()
+        .take_while(|byte| blank(byte) || **byte == b'>')
+        .count();
+    let underline = start + prefix..end;
+    text[underline.clone()]
+        .trim_end()
+        .bytes()
+        .all(|byte| byte == b'-')
+        .then_some(underline)
+}
+
 enum Frame {
     List,
-    Item { checked: bool },
+    Item {
+        marker: Range<usize>,
+        bullet: bool,
+        task: Option<bool>,
+    },
+}
+
+enum Mark {
+    Drawn(Drawn),
+    Hidden,
 }
 
 struct CodeBlock {
@@ -44,9 +113,11 @@ struct Painter<'a> {
     text: &'a str,
     cells: Vec<Style>,
     pins: Vec<(Range<usize>, Option<Tone>)>,
+    marks: Vec<(Range<usize>, Mark)>,
     frames: Vec<Frame>,
     code: Option<CodeBlock>,
     images: usize,
+    bare_task: Range<usize>,
     code_colors: bool,
 }
 
@@ -60,9 +131,11 @@ impl<'a> Painter<'a> {
             text,
             cells: vec![Style::default(); text.len()],
             pins: Vec::new(),
+            marks: Vec::new(),
             frames: Vec::new(),
             code: None,
             images: 0,
+            bare_task: 0..0,
             code_colors,
         }
     }
@@ -87,19 +160,6 @@ impl<'a> Painter<'a> {
         at..at + rest.iter().take_while(|byte| blank(byte)).count()
     }
 
-    fn list_marker(&self, start: usize) -> Range<usize> {
-        let bytes = self.text.as_bytes();
-        let rest = bytes.get(start..).unwrap_or_default();
-        let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
-        let delimiter = rest
-            .get(digits)
-            .is_some_and(|byte| matches!(byte, b'-' | b'*' | b'+' | b'.' | b')'));
-        start
-            ..self
-                .blanks_after(start + digits + usize::from(delimiter))
-                .end
-    }
-
     fn pin_quote_prefixes(&mut self, range: Range<usize>) {
         let bytes = self.text.as_bytes();
         let end = range.end.min(bytes.len());
@@ -119,8 +179,28 @@ impl<'a> Painter<'a> {
         }
     }
 
+    fn task_marker(&mut self, range: Range<usize>, checked: bool) {
+        self.pins.push((self.blanks_after(range.end), None));
+        self.marks
+            .push((range.clone(), Mark::Drawn(Drawn::Task { checked })));
+        self.paint(range, |style| {
+            style.hidden = false;
+            style.mono = true;
+            style.tone = Tone::Muted;
+        });
+        if let Some(Frame::Item { task, .. }) = self.frames.last_mut() {
+            *task = Some(checked);
+        }
+    }
+
     fn content(&mut self, range: Range<usize>) {
-        let checked = self.frames.last() == Some(&Frame::Item { checked: true });
+        let checked = matches!(
+            self.frames.last(),
+            Some(Frame::Item {
+                task: Some(true),
+                ..
+            })
+        );
         self.paint(range, |style| {
             style.hidden = false;
             if checked {
@@ -148,10 +228,20 @@ impl<'a> Painter<'a> {
     fn start(&mut self, tag: Tag<'_>, range: Range<usize>) {
         match tag {
             Tag::Paragraph => self.syntax(range, |_| {}),
-            Tag::Heading { level, .. } => self.syntax(range, |style| {
-                style.heading = level as u8;
-                style.bold = true;
-            }),
+            Tag::Heading { level, .. } => match dash_underline(self.text, range.clone()) {
+                Some(underline) => {
+                    let tone = match self.text[underline.clone()].trim_end() {
+                        "-" => Tone::Muted,
+                        _ => Tone::Faint,
+                    };
+                    self.pins.push((underline, Some(tone)));
+                    self.syntax(range, |_| {});
+                }
+                None => self.syntax(range, |style| {
+                    style.heading = level as u8;
+                    style.bold = true;
+                }),
+            },
             Tag::Emphasis => self.syntax(range, |style| style.italic = true),
             Tag::Strong => {
                 let underscored = self.text.as_bytes().get(range.start) == Some(&b'_');
@@ -174,10 +264,19 @@ impl<'a> Painter<'a> {
             }
             Tag::List(_) => self.frames.push(Frame::List),
             Tag::Item => {
-                self.pins
-                    .push((self.list_marker(range.start), Some(Tone::Muted)));
-                self.syntax(range, |_| {});
-                self.frames.push(Frame::Item { checked: false });
+                let found = marker(self.text, range.start);
+                let marker = found.sign.start..found.content;
+                self.pins.push((marker.clone(), Some(Tone::Muted)));
+                self.syntax(range.clone(), |_| {});
+                self.frames.push(Frame::Item {
+                    marker,
+                    bullet: found.number.is_none(),
+                    task: None,
+                });
+                if let Some(checked) = found.task.filter(|_| found.content + 3 == range.end) {
+                    self.bare_task = found.content..range.end;
+                    self.task_marker(self.bare_task.clone(), checked);
+                }
             }
             Tag::CodeBlock(kind) => {
                 self.paint(range, |style| {
@@ -207,8 +306,21 @@ impl<'a> Painter<'a> {
 
     fn end(&mut self, tag: TagEnd) {
         match tag {
-            TagEnd::List(_) | TagEnd::Item => {
+            TagEnd::List(_) => {
                 self.frames.pop();
+            }
+            TagEnd::Item => {
+                if let Some(Frame::Item {
+                    marker,
+                    bullet: true,
+                    task,
+                }) = self.frames.pop()
+                {
+                    self.marks.push(match task {
+                        Some(_) => (marker, Mark::Hidden),
+                        None => (marker.start..marker.start + 1, Mark::Drawn(Drawn::Bullet)),
+                    });
+                }
             }
             TagEnd::CodeBlock => self.finish_code(),
             _ => {}
@@ -266,22 +378,13 @@ impl<'a> Painter<'a> {
             _ if self.images > 0 => {}
             Event::Start(tag) => self.start(tag, range),
             Event::End(tag) => self.end(tag),
+            Event::Text(_) if self.bare_task.contains(&range.start) => {}
             Event::Text(_) => match &mut self.code {
                 Some(block) => block.content.push(range),
                 None => self.content(range),
             },
             Event::Code(_) => self.code_span(range),
-            Event::TaskListMarker(checked) => {
-                self.pins.push((self.blanks_after(range.end), None));
-                self.paint(range, |style| {
-                    style.hidden = false;
-                    style.mono = true;
-                    style.tone = Tone::Muted;
-                });
-                if let Some(Frame::Item { checked: item }) = self.frames.last_mut() {
-                    *item = checked;
-                }
-            }
+            Event::TaskListMarker(checked) => self.task_marker(range, checked),
             Event::Rule => self.paint(range, |style| {
                 style.hidden = false;
                 style.tone = Tone::Faint;
@@ -295,6 +398,23 @@ impl<'a> Painter<'a> {
             self.paint(range, |style| {
                 style.hidden = false;
                 style.tone = tone.unwrap_or(style.tone);
+            });
+        }
+        let shown = revealed.and_then(|index| {
+            let start: usize = self.text.split('\n').take(index).map(|l| l.len() + 1).sum();
+            let line = self.text.get(start..)?.split('\n').next()?;
+            Some(start..start + line.len())
+        });
+        for (range, mark) in std::mem::take(&mut self.marks) {
+            if shown
+                .as_ref()
+                .is_some_and(|shown| shown.contains(&range.start))
+            {
+                continue;
+            }
+            self.paint(range, |style| match mark {
+                Mark::Drawn(drawn) => style.drawn = Some(drawn),
+                Mark::Hidden => style.hidden = true,
             });
         }
         let mut start = 0;
@@ -440,17 +560,103 @@ mod tests {
     }
 
     #[test]
-    fn list_markers_stay_and_a_checked_task_is_struck() {
+    fn a_task_draws_its_box_in_place_of_its_bullet_and_a_checked_one_is_struck() {
         let text = "- [x] done **now**\n- [ ] open\n  more\n1. one";
-        assert!(hidden(text, None, 0).iter().all(|piece| piece == "**"));
-        assert_eq!(style_of(text, 0, "- ").tone, Tone::Muted);
-        assert!(style_of(text, 0, "[x]").mono);
+        assert_eq!(hidden(text, None, 0), ["- ", "**", "**"]);
+        let checked = style_of(text, 0, "[x]");
+        assert_eq!(
+            (checked.drawn, checked.mono),
+            (Some(Drawn::Task { checked: true }), true)
+        );
+        assert_eq!(
+            style_of(text, 1, "[ ]").drawn,
+            Some(Drawn::Task { checked: false })
+        );
         let done = style_of(text, 0, "done ");
         assert_eq!((done.strike, done.tone), (true, Tone::Muted));
         assert!(style_of(text, 0, "now").strike);
         assert!(line(text, None, 1).iter().all(|(_, style)| !style.strike));
         assert!(hidden(text, None, 2).is_empty());
-        assert_eq!(style_of(text, 3, "1. ").tone, Tone::Muted);
+        let number = style_of(text, 3, "1. ");
+        assert_eq!((number.tone, number.drawn), (Tone::Muted, None));
+    }
+
+    #[test]
+    fn the_typed_line_shows_its_list_markers_as_source() {
+        let text = "- [x] done\n- plain";
+        let shown = line(text, Some(0), 0);
+        assert!(shown.iter().all(|(_, style)| style.drawn.is_none()));
+        assert_eq!(shown[0], ("- ".to_string(), style_of("1. a", 0, "1. ")));
+        assert_eq!(style_of(text, 1, "-").drawn, Some(Drawn::Bullet));
+        assert!(
+            line(text, Some(1), 1)
+                .iter()
+                .all(|(_, style)| style.drawn.is_none())
+        );
+    }
+
+    #[test]
+    fn an_indented_list_keeps_its_marker() {
+        for text in ["  + a", "   1. a", "> - a"] {
+            assert!(hidden(text, None, 0).is_empty(), "{text:?}");
+        }
+        assert_eq!(style_of("  + a", 0, "+").drawn, Some(Drawn::Bullet));
+        assert_eq!(style_of("   1. a", 0, "1. ").tone, Tone::Muted);
+    }
+
+    #[test]
+    fn a_dash_line_under_text_is_a_list_or_rule_in_progress_not_a_heading() {
+        for (text, dashes, tone) in [
+            ("hello\n-", "-", Tone::Muted),
+            ("hello\n- ", "- ", Tone::Muted),
+            ("- a\n  -", "-", Tone::Muted),
+            ("- [ ] a\n  - ", "- ", Tone::Muted),
+            ("1. a\n   -", "-", Tone::Muted),
+            ("hello\n---", "---", Tone::Faint),
+            ("  hello\n  ---  ", "---  ", Tone::Faint),
+            ("hello\n-\nmore", "-", Tone::Muted),
+        ] {
+            for index in 0..text.split('\n').count() {
+                assert!(
+                    line(text, None, index)
+                        .iter()
+                        .all(|(_, style)| style.heading == 0 && !style.bold),
+                    "{text:?} line {index}"
+                );
+            }
+            assert!(hidden(text, None, 1).is_empty(), "{text:?}");
+            assert_eq!(style_of(text, 1, dashes).tone, tone, "{text:?}");
+        }
+        let quoted = "> a\n> -";
+        assert!(
+            line(quoted, None, 0)
+                .iter()
+                .all(|(_, style)| style.heading == 0 && !style.bold)
+        );
+        assert_eq!(style_of(quoted, 1, "> -").tone, Tone::Muted);
+        let title = style_of("text\n===", 0, "text");
+        assert_eq!((title.heading, title.bold), (1, true));
+    }
+
+    #[test]
+    fn a_bare_task_marker_at_the_end_is_already_a_checkbox() {
+        for (bare, marker) in [
+            ("- [ ]", "[ ]"),
+            ("- [x]", "[x]"),
+            ("- a\n  - [X]", "[X]"),
+            ("> - [ ]", "[ ]"),
+        ] {
+            let last = bare.split('\n').count() - 1;
+            let spaced = format!("{bare} ");
+            assert_eq!(
+                style_of(bare, last, marker),
+                style_of(&spaced, last, marker),
+                "{bare:?}"
+            );
+            assert!(style_of(bare, last, marker).mono, "{bare:?}");
+            assert!(!style_of(bare, last, marker).strike, "{bare:?}");
+        }
+        assert!(line("- [y]", None, 0).iter().all(|(_, style)| !style.mono));
     }
 
     #[test]

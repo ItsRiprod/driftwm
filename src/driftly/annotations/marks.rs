@@ -1,0 +1,172 @@
+use cosmic_text::Buffer;
+
+use super::lists::Position;
+use super::markdown::Drawn;
+
+const BULLET: usize = 1;
+const OPEN: usize = 2;
+const CHECKED: usize = 3;
+const TASK_SCALE: f32 = 0.5;
+
+pub fn scale(drawn: Drawn) -> f32 {
+    match drawn {
+        Drawn::Bullet => 1.0,
+        Drawn::Task { .. } => TASK_SCALE,
+    }
+}
+
+pub fn tag(drawn: Drawn) -> usize {
+    match drawn {
+        Drawn::Bullet => BULLET,
+        Drawn::Task { checked: false } => OPEN,
+        Drawn::Task { checked: true } => CHECKED,
+    }
+}
+
+fn untag(tag: usize) -> Option<Drawn> {
+    match tag {
+        BULLET => Some(Drawn::Bullet),
+        OPEN => Some(Drawn::Task { checked: false }),
+        CHECKED => Some(Drawn::Task { checked: true }),
+        _ => None,
+    }
+}
+
+pub struct Mark {
+    drawn: Drawn,
+    line: usize,
+    start: usize,
+    end: usize,
+    left: f32,
+    right: f32,
+    top: f32,
+    height: f32,
+    baseline: f32,
+    size: f32,
+}
+
+pub fn collect(buffer: &Buffer) -> Vec<Mark> {
+    let mut marks: Vec<Mark> = Vec::new();
+    for run in buffer.layout_runs() {
+        for glyph in run.glyphs {
+            let Some(drawn) = untag(glyph.metadata) else {
+                continue;
+            };
+            match marks.last_mut() {
+                Some(mark)
+                    if mark.line == run.line_i
+                        && mark.end == glyph.start
+                        && mark.drawn == drawn =>
+                {
+                    mark.end = glyph.end;
+                    mark.left = mark.left.min(glyph.x);
+                    mark.right = mark.right.max(glyph.x + glyph.w);
+                }
+                _ => marks.push(Mark {
+                    drawn,
+                    line: run.line_i,
+                    start: glyph.start,
+                    end: glyph.end,
+                    left: glyph.x,
+                    right: glyph.x + glyph.w,
+                    top: run.line_top,
+                    height: run.line_height,
+                    baseline: run.line_y,
+                    size: glyph.font_size / scale(drawn),
+                }),
+            }
+        }
+    }
+    marks
+}
+
+fn segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+    (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
+}
+
+fn rounded_box(x: f32, y: f32, half: f32, round: f32) -> f32 {
+    let (qx, qy) = (x.abs() - half + round, y.abs() - half + round);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - round
+}
+
+pub struct Target<'a> {
+    pub pixels: &'a mut [u8],
+    pub width: i32,
+    pub height: i32,
+    pub pad: i32,
+}
+
+impl Target<'_> {
+    fn shade(
+        &mut self,
+        center: (f32, f32),
+        reach: f32,
+        color: [u8; 4],
+        inside: impl Fn(f32, f32) -> f32,
+    ) {
+        let [r, g, b, a] = color;
+        let span = |c: f32| (c - reach - 1.0).floor() as i32..=(c + reach + 1.0).ceil() as i32;
+        for py in span(center.1) {
+            for px in span(center.0) {
+                let cover = (inside(px as f32 + 0.5, py as f32 + 0.5) + 0.5).clamp(0.0, 1.0);
+                if cover > 0.0 {
+                    let alpha = (f32::from(a) * cover) as u8;
+                    super::editor::blend(
+                        self.pixels,
+                        self.width,
+                        self.height,
+                        (px, py, 1, 1),
+                        [r, g, b, alpha],
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Mark {
+    pub fn task(&self) -> Option<Position> {
+        matches!(self.drawn, Drawn::Task { .. }).then_some((self.line, self.start))
+    }
+
+    pub fn hit(&self, x: f32, y: f32) -> bool {
+        let slack = 0.25 * self.size;
+        (self.left - slack..=self.right + slack).contains(&x)
+            && (self.top..=self.top + self.height).contains(&y)
+    }
+
+    pub fn draw(&self, target: &mut Target<'_>, color: [u8; 4]) {
+        let pad = target.pad as f32;
+        let (cx, cy) = (
+            (self.left + self.right) / 2.0 + pad,
+            self.baseline - 0.33 * self.size + pad,
+        );
+        match self.drawn {
+            Drawn::Bullet => {
+                let radius = 0.16 * self.size;
+                target.shade((cx, cy), radius, color, |x, y| {
+                    radius - (x - cx).hypot(y - cy)
+                });
+            }
+            Drawn::Task { checked } => {
+                let half = 0.37 * self.size;
+                let stroke = (0.08 * self.size).max(1.0);
+                let round = 0.25 * half;
+                target.shade((cx, cy), half + stroke, color, |x, y| {
+                    stroke / 2.0 - rounded_box(x - cx, y - cy, half, round).abs()
+                });
+                if checked {
+                    let corner = (cx - 0.12 * half, cy + 0.42 * half);
+                    let (start, end) =
+                        ((cx - 0.5 * half, cy), (cx + 0.55 * half, cy - 0.45 * half));
+                    target.shade((cx, cy), half, color, |x, y| {
+                        0.6 * stroke
+                            - segment((x, y), start, corner).min(segment((x, y), corner, end))
+                    });
+                }
+            }
+        }
+    }
+}

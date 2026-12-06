@@ -312,6 +312,10 @@ impl DriftWm {
         let canvas = pointer.current_location();
         if let Some(rect) = self.annotation_edit_rect() {
             if button == BTN_LEFT && rect.contains(canvas_point(canvas)) {
+                if self.toggle_edited_task(rect, canvas) {
+                    self.swallowed_buttons.insert(button);
+                    return true;
+                }
                 let grab = self.edit_grab(rect, canvas, button);
                 self.annotations.grab_active = true;
                 let serial = SERIAL_COUNTER.next_serial();
@@ -351,6 +355,10 @@ impl DriftWm {
                 None => return false,
             },
         };
+        if handle.is_none() && self.toggle_note_task(id, canvas) {
+            self.swallowed_buttons.insert(button);
+            return true;
+        }
         let Some(clicked) = self
             .annotations
             .item(id)

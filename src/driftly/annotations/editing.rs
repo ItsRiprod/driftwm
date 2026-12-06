@@ -134,9 +134,12 @@ impl DriftWm {
     }
 
     pub(crate) fn finish_annotation_edit(&mut self) {
-        let Some((id, text)) = self.drop_annotation_edit() else {
-            return;
-        };
+        if let Some((id, text)) = self.drop_annotation_edit() {
+            self.commit_annotation_text(id, text);
+        }
+    }
+
+    pub(crate) fn commit_annotation_text(&mut self, id: Id, text: String) {
         let Some(item) = self.annotations.items.iter_mut().find(|item| item.id == id) else {
             return;
         };
@@ -176,10 +179,11 @@ impl DriftWm {
     }
 
     fn apply_edit_key(&mut self, key: Key) {
-        if matches!(key, Key::Insert(_) | Key::Enter) && self.room_left() == 0 {
+        let room = self.room_left();
+        if matches!(key, Key::Insert(_) | Key::Enter | Key::ShiftEnter) && room == 0 {
             return;
         }
-        self.with_edited(|view| view.apply(key));
+        self.with_edited(|view| view.apply(key, room));
         self.mark_all_dirty();
     }
 
@@ -372,6 +376,50 @@ impl DriftWm {
                 Some(rect.translate(origin[0], origin[1]))
             }
         }
+    }
+
+    pub(crate) fn toggle_edited_task(
+        &mut self,
+        rect: Rect,
+        at: SmithayPoint<f64, Logical>,
+    ) -> bool {
+        let toggled = self
+            .with_edited(|view| view.toggle_task_at(at.x - rect.x, at.y - rect.y))
+            .unwrap_or(false);
+        if toggled {
+            self.mark_all_dirty();
+        }
+        toggled
+    }
+
+    pub(crate) fn toggle_note_task(&mut self, id: Id, at: SmithayPoint<f64, Logical>) -> bool {
+        if self.annotations.subscribers.is_empty() {
+            return false;
+        }
+        let Some(item) = self.annotations.item(id) else {
+            return false;
+        };
+        let Some(shape) = self.annotation_shape(item) else {
+            return false;
+        };
+        if TextKind::of(&shape) != TextKind::Markdown {
+            return false;
+        }
+        let Some(rect) = self.annotation_rect(item) else {
+            return false;
+        };
+        let spot = self
+            .annotations
+            .texts
+            .borrow_mut()
+            .get_mut(id)
+            .and_then(|view| view.task_at(at.x - rect.x, at.y - rect.y));
+        let Some(text) = spot.and_then(|spot| super::lists::toggled(shape.text()?, spot)) else {
+            return false;
+        };
+        self.commit_annotation_text(id, text);
+        self.mark_all_dirty();
+        true
     }
 
     pub(crate) fn edit_grab(

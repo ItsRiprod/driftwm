@@ -254,8 +254,24 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
   always holds the source and cursor offsets never need mapping. The line the cursor is on is
   styled with its syntax shown instead, restyled when the cursor changes line; a view that is not
   typed into reveals nothing
-- never hidden: leading whitespace, list markers, task boxes, quote prefixes, fence lines, rules,
-  images, and a line that would otherwise show nothing
+- never hidden: leading whitespace, list numbers, quote prefixes, fence lines, rules, images, and a
+  line that would otherwise show nothing
+- drawn marks: off the typed line a bullet and a task's `[ ]` are tagged with cosmic-text's
+  `Attrs::metadata` and drawn transparent, the box at half size in monospace so open and checked
+  boxes take the same width; a task item's own bullet is hidden. `marks.rs` finds the tagged
+  glyphs in the layout and draws a dot or a box over them after the text, anti-aliased by distance
+  to the shape. The same glyph geometry is the click target, so what is drawn is what toggles
+- a line of only `-` under text parses as a setext heading; it is painted as the text plus a list
+  marker (one dash) or a rule (more) instead, since that is what is being typed
+- list editing (`src/driftly/annotations/lists.rs`) is pure text in, text and cursor out: Enter,
+  Shift+Enter, Tab and Shift+Tab on a note rebuild the buffer from the rewritten text and put the
+  cursor and selection back. The outline comes from pulldown-cmark plus every line shaped like a
+  list item that the parser folded into a paragraph (an empty item or a list not starting at 1
+  cannot interrupt a paragraph, which is exactly what Tab on a fresh item produces). Renumbering
+  touches only the lists on the edited lines
+- a click on a drawn box outside typing commits through the same path as finishing an edit
+  (`commit_annotation_text`), so the daemon records one undo step; the press is swallowed so the
+  client under it never sees the release
 - colors come from the look at raster time (`Ground`), so a change of ink restyles without a new
   layout: dimmed tones are the ink at lower alpha, and a fenced block takes syntect colors only
   over the dark backing of a plain note

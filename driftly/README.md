@@ -117,9 +117,17 @@ until typing ends. A note made over a window attaches to it.
 A note and a sticky note are Markdown. Headings (`#` to `######`), `**bold**`, `*italic*`,
 `__underline__`, `~~struck~~`, `` `code` ``, `[links](url)` and `[[wikilinks]]`, lists, task items
 (`- [x]` strikes its text), `>` quotes and fenced code blocks are formatted and their markers
-hidden. While you type, the line the cursor is on shows its source; every other line stays
-formatted. Doubled underscores underline as they do in Discord, where standard Markdown makes
-them bold; `_one_` is still italic.
+hidden. A bullet is drawn as a dot and a task item as a checkbox; click a checkbox to tick or
+untick it, whether or not you are typing in the note. While you type, the line the cursor is on
+shows its source; every other line stays formatted. Doubled underscores underline as they do in
+Discord, where standard Markdown makes them bold; `_one_` is still italic.
+
+Lists continue as you type. Enter on a list item starts the next one (`- `, `2.`, or an unticked
+`- [ ] `) and carries the text after the cursor onto it; Enter on an empty item moves it out one
+level, or ends the list when it is already at the top. Numbered items after it are renumbered.
+Shift+Enter adds a line inside the item, lined up under its text. Tab nests the item (and the
+selected items) under the one before, Shift+Tab moves it back out. Enter on a `>` line continues
+the quote, and on an empty one ends it.
 
 In a code block Tab indents by four spaces (the selected lines, if any) and Shift+Tab takes one
 level back; Enter keeps the indent of the line above. Its language is, in order: a first line like
@@ -417,8 +425,8 @@ renamed to `NAME.json.unreadable-TIMESTAMP`, never overwritten.
   window.
 - Typing covers what the US layout produces; there is no compose key or input method.
 - A note is as wide as its longest line; there is no wrapping and no manual resize.
-- A note's Markdown is styled text only: no panel behind a fenced block, no drawn checkboxes or
-  bullets, no tables or images, and links and task boxes do not react to clicks.
+- A note's Markdown draws only checkboxes and bullets: no panel behind a fenced block, no tables
+  or images, and links do not react to clicks.
 - Code is colored with syntect's bundled syntaxes and one dark theme (base16-ocean.dark); TypeScript,
   TOML, Kotlin and Swift are not among them.
 - Only tested on one output at scale 1.

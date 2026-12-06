@@ -1336,3 +1336,124 @@ fn a_workspace_activation_goes_to_the_subscriber_and_to_the_bookmark_without_one
     f.state().workspace_activate("3".into());
     assert_ne!(f.state().landing_view().0, before);
 }
+
+fn box_on(f: &mut Fixture, line: usize) -> Option<(f64, f64)> {
+    let bounds = f.state().annotation_query()[0].bounds.unwrap();
+    let state = f.state();
+    let mut texts = state.annotations.texts.borrow_mut();
+    let view = texts.get_mut(1)?;
+    (0..bounds.h as i32)
+        .flat_map(|y| (0..bounds.w as i32).map(move |x| (x, y)))
+        .find(|(x, y)| {
+            view.task_at(f64::from(*x), f64::from(*y))
+                .is_some_and(|spot| spot.0 == line)
+        })
+        .map(|(x, y)| (bounds.x + f64::from(x), bounds.y + f64::from(y)))
+}
+
+fn click(f: &mut Fixture, at: (f64, f64)) -> bool {
+    motion(f, Point::from(at));
+    let taken = f
+        .state()
+        .annotation_button(BTN_LEFT, ButtonState::Pressed, 0);
+    f.state()
+        .annotation_button(BTN_LEFT, ButtonState::Released, 0);
+    taken
+}
+
+#[test]
+fn clicking_a_drawn_box_toggles_its_task_without_selecting_or_editing_the_note() {
+    fonts();
+    let (mut f, _server, mut events) = board(vec![note(1, "- [ ] milk\n- [x] eggs")]);
+    let open = box_on(&mut f, 0).expect("an open box is drawn");
+    assert!(click(&mut f, open));
+    assert!(
+        f.state().swallowed_buttons.contains(&BTN_LEFT),
+        "the release never reaches a client"
+    );
+    let toggled = "- [x] milk\n- [x] eggs";
+    assert_eq!(text_of(&mut f), toggled);
+    assert_eq!(
+        received(&mut events),
+        [Event::Edited {
+            id: 1,
+            text: toggled.into()
+        }]
+    );
+    let checked = box_on(&mut f, 1).expect("a checked box is drawn");
+    assert!(click(&mut f, checked));
+    assert_eq!(text_of(&mut f), "- [x] milk\n- [ ] eggs");
+    assert!(
+        f.state().annotations.editing.is_none(),
+        "two quick clicks on boxes are not a double click"
+    );
+    let bounds = f.state().annotation_query()[0].bounds.unwrap();
+    drag(&mut f, &[], (bounds.right() - 3.0, bounds.y + 8.0), None);
+    let seen = received(&mut events);
+    assert!(seen.contains(&Event::Clicked { id: 1 }), "{seen:?}");
+    assert_eq!(text_of(&mut f), "- [x] milk\n- [ ] eggs");
+}
+
+#[test]
+fn a_box_does_not_toggle_while_annotations_are_locked() {
+    fonts();
+    let (mut f, _server, _events) = board(vec![note(1, "- [ ] milk")]);
+    let open = box_on(&mut f, 0).unwrap();
+    f.state().annotations.locked = true;
+    assert!(!click(&mut f, open));
+    assert_eq!(text_of(&mut f), "- [ ] milk");
+}
+
+#[test]
+fn a_box_clicked_while_editing_toggles_in_the_text_being_typed() {
+    let (mut f, _server, _events) = editing("- [ ] a\nb");
+    let at = box_on(&mut f, 0).expect("a box off the typed line is drawn");
+    assert!(click(&mut f, at));
+    assert!(f.state().annotations.editing.is_some());
+    assert_eq!(
+        text_of(&mut f),
+        "- [ ] a\nb",
+        "the item keeps its text until editing ends"
+    );
+    let plain = ModifiersState::default();
+    press(&mut f, plain, Keysym::Up);
+    assert_eq!(box_on(&mut f, 0), None, "the typed line shows its source");
+    press(&mut f, plain, Keysym::Escape);
+    assert_eq!(text_of(&mut f), "- [x] a\nb");
+}
+
+#[test]
+fn enter_continues_a_list_and_tab_nests_it() {
+    let (mut f, _server, _events) = editing("- [x] a");
+    let plain = ModifiersState::default();
+    for sym in [
+        Keysym::Return,
+        Keysym::b,
+        Keysym::Return,
+        Keysym::Tab,
+        Keysym::c,
+        Keysym::Return,
+        Keysym::Return,
+        Keysym::Return,
+        Keysym::d,
+    ] {
+        assert!(press(&mut f, plain, sym));
+    }
+    press(&mut f, plain, Keysym::Escape);
+    assert_eq!(text_of(&mut f), "- [x] a\n- [ ] b\n  - [ ] c\nd");
+}
+
+#[test]
+fn shift_enter_and_shift_tab_stay_inside_the_list() {
+    let (mut f, _server, _events) = editing("1. a\n   1. b");
+    let plain = ModifiersState::default();
+    let shift = ModifiersState {
+        shift: true,
+        ..plain
+    };
+    assert!(press(&mut f, shift, Keysym::ISO_Left_Tab));
+    assert!(press(&mut f, shift, Keysym::Return));
+    assert!(press(&mut f, plain, Keysym::x));
+    press(&mut f, plain, Keysym::Escape);
+    assert_eq!(text_of(&mut f), "1. a\n2. b\n   x");
+}

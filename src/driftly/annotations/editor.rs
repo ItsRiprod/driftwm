@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use cosmic_text::{
-    Action, Attrs, AttrsList, Buffer, Color, Edit, Editor, Family, FontSystem, Metrics, Motion,
-    PhysicalGlyph, Renderer, Selection, Shaping, Style as Slant, SwashCache, UnderlineStyle,
-    Weight,
+    Action, Attrs, AttrsList, Buffer, Color, Cursor, Edit, Editor, Family, FontSystem, Metrics,
+    Motion, PhysicalGlyph, Renderer, Selection, Shaping, Style as Slant, SwashCache,
+    UnderlineStyle, Weight,
 };
 use driftly_core::code;
 use driftly_core::model::{Id, NoteStyle, Shape};
@@ -13,7 +13,9 @@ use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::input::keyboard::{Keysym, ModifiersState, keysyms};
 use smithay::utils::Transform;
 
+use super::lists::{self, Position, Rewrite};
 use super::markdown::{self, Tone};
+use super::marks::{self, Target};
 
 const PAD: f64 = 5.0;
 const CODE_PAD: f64 = 12.0;
@@ -29,6 +31,7 @@ const FAINT: f32 = 0.45;
 pub enum Key {
     Insert(char),
     Enter,
+    ShiftEnter,
     Backspace,
     Delete,
     Motion { motion: Motion, select: bool },
@@ -143,11 +146,21 @@ fn markdown_attrs(
         // keeps the data of every span distinct
         attrs = attrs.overline_color(Color(span as u32));
     }
-    match style.tone {
+    let attrs = match style.tone {
         Tone::Ink => attrs,
         Tone::Muted => attrs.color(ground.tint(MUTED)),
         Tone::Faint => attrs.color(ground.tint(FAINT)),
         Tone::Color([r, g, b, a]) => attrs.color(Color::rgba(r, g, b, a)),
+    };
+    match style.drawn {
+        Some(drawn) => attrs
+            .metrics(Metrics::new(
+                body.font_size * marks::scale(drawn),
+                body.line_height,
+            ))
+            .color(HIDDEN)
+            .metadata(marks::tag(drawn)),
+        None => attrs,
     }
 }
 
@@ -200,6 +213,7 @@ pub fn key_for(modifiers: &ModifiersState, sym: Keysym) -> Option<Key> {
         })
     };
     match sym.raw() {
+        keysyms::KEY_Return | keysyms::KEY_KP_Enter if modifiers.shift => Some(Key::ShiftEnter),
         keysyms::KEY_Return | keysyms::KEY_KP_Enter => Some(Key::Enter),
         keysyms::KEY_BackSpace => Some(Key::Backspace),
         keysyms::KEY_Delete => Some(Key::Delete),
@@ -231,7 +245,13 @@ pub struct TextView {
     buffer: Option<MemoryRenderBuffer>,
 }
 
-fn blend(pixels: &mut [u8], width: i32, height: i32, rect: (i32, i32, i32, i32), color: [u8; 4]) {
+pub(super) fn blend(
+    pixels: &mut [u8],
+    width: i32,
+    height: i32,
+    rect: (i32, i32, i32, i32),
+    color: [u8; 4],
+) {
     let alpha = f32::from(color[3]) / 255.0;
     if alpha <= 0.0 {
         return;
@@ -394,12 +414,107 @@ impl TextView {
         })
     }
 
-    pub fn apply(&mut self, key: Key) {
+    fn restructure(&mut self, key: Key, room: usize) -> Option<Rewrite> {
+        if self.kind != TextKind::Markdown {
+            return None;
+        }
+        let at = |cursor: Cursor| (cursor.line, cursor.index);
+        let (before, rewrite) = match key {
+            Key::Enter | Key::ShiftEnter => {
+                self.editor.delete_selection();
+                let text = self.text();
+                let rewrite = lists::enter(
+                    &text,
+                    at(self.editor.cursor()),
+                    matches!(key, Key::ShiftEnter),
+                );
+                (text, rewrite)
+            }
+            Key::Indent | Key::Unindent => {
+                let anchor = match self.editor.selection() {
+                    Selection::Normal(anchor)
+                    | Selection::Line(anchor)
+                    | Selection::Word(anchor) => Some(at(anchor)),
+                    Selection::None => None,
+                };
+                let text = self.text();
+                let rewrite = lists::nest(
+                    &text,
+                    at(self.editor.cursor()),
+                    anchor,
+                    matches!(key, Key::Unindent),
+                );
+                (text, rewrite)
+            }
+            _ => return None,
+        };
+        let grown = |rewrite: &Rewrite| {
+            rewrite
+                .text
+                .chars()
+                .count()
+                .saturating_sub(before.chars().count())
+        };
+        rewrite.filter(|rewrite| grown(rewrite) <= room)
+    }
+
+    fn replace(&mut self, text: &str, cursor: Cursor, selection: Selection) {
+        let family = self.kind.family();
+        self.editor.with_buffer_mut(|buffer| {
+            buffer.set_text(text, &Attrs::new().family(family), Shaping::Advanced, None);
+        });
+        self.editor.set_cursor(cursor);
+        self.editor.set_selection(selection);
+        self.edited();
+    }
+
+    fn rewrite(&mut self, rewrite: Rewrite) {
+        let cursor = |(line, index): Position| Cursor::new(line, index);
+        let selection = rewrite
+            .anchor
+            .map_or(Selection::None, |anchor| Selection::Normal(cursor(anchor)));
+        self.replace(&rewrite.text, cursor(rewrite.cursor), selection);
+    }
+
+    pub fn task_at(&mut self, x: f64, y: f64) -> Option<Position> {
+        let scale = f64::from(self.scale);
+        let pad = self.kind.pad();
+        let (x, y) = (((x - pad) * scale) as f32, ((y - pad) * scale) as f32);
+        let editor = &mut self.editor;
+        driftwm::text::with_text_engine(|fs, _| {
+            editor.shape_as_needed(fs, true);
+            editor.with_buffer(|buffer| {
+                marks::collect(buffer)
+                    .iter()
+                    .find(|mark| mark.hit(x, y))
+                    .and_then(|mark| mark.task())
+            })
+        })
+        .flatten()
+    }
+
+    pub fn toggle_task_at(&mut self, x: f64, y: f64) -> bool {
+        let Some(text) = self
+            .task_at(x, y)
+            .and_then(|spot| lists::toggled(&self.text(), spot))
+        else {
+            return false;
+        };
+        let (cursor, selection) = (self.editor.cursor(), self.editor.selection());
+        self.replace(&text, cursor, selection);
+        true
+    }
+
+    pub fn apply(&mut self, key: Key, room: usize) {
+        if let Some(rewrite) = self.restructure(key, room) {
+            self.rewrite(rewrite);
+            return;
+        }
         let code = matches!(self.kind, TextKind::Code { .. });
         let editor = &mut self.editor;
         driftwm::text::with_text_engine(|fs, _| match key {
             Key::Insert(c) => editor.action(fs, Action::Insert(c)),
-            Key::Enter => editor.action(fs, Action::Enter),
+            Key::Enter | Key::ShiftEnter => editor.action(fs, Action::Enter),
             Key::Backspace => editor.action(fs, Action::Backspace),
             Key::Delete => editor.action(fs, Action::Delete),
             Key::Motion { motion, select } => {
@@ -505,6 +620,7 @@ impl TextView {
         let (scale, pad) = (self.scale, self.pad());
         let width = (width * f64::from(scale)).ceil() as i32;
         let height = (height * f64::from(scale)).ceil() as i32;
+        let marker = self.ground.tint(MUTED).as_rgba();
         let editor = &mut self.editor;
         let buffer = driftwm::text::with_text_engine(|fs, cache| {
             editor.shape_as_needed(fs, true);
@@ -541,6 +657,17 @@ impl TextView {
                 pad,
             };
             editor.render(&mut canvas, text, cursor, Color::rgba(sr, sg, sb, sa), text);
+            let mut target = Target {
+                pixels: &mut pixels,
+                width,
+                height,
+                pad,
+            };
+            editor.with_buffer(|buffer| {
+                for mark in marks::collect(buffer) {
+                    mark.draw(&mut target, marker);
+                }
+            });
             MemoryRenderBuffer::from_slice(
                 &pixels,
                 Fourcc::Abgr8888,
