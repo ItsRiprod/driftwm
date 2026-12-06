@@ -122,7 +122,7 @@ out-of-range input with a message and changes nothing.
 |---|---|
 | `set { items }` | replace the whole list; caches of unchanged items are kept |
 | `select { ids }` | the selected items; one shows its outline and handles, several share one dashed outline and show no handles |
-| `ui { scale }` | size of handles and the pick hint |
+| `ui { scale, code_theme }` | size of handles and the pick hint; the theme of fenced code blocks |
 | `pick { pick: { token, mode, hint } }` | start a pick session; the result arrives as an event |
 | `cancel_pick` | end the pick session |
 | `edit { id }` | start typing into a note, a frame's title or an arrow's label; `null` ends it |
@@ -157,7 +157,9 @@ other; the result is `connected { from, to }` with anchors), `target { items, wi
 the pointer; a click or Enter answers `placed { at }`, the outline's top-left corner).
 
 Events, each a line `{"Annotation": ...}`: `picked { token, picked }`, `pick_cancelled { token }`,
-`clicked { id }` on a plain press on an item, `selected { ids, mode }` from the selection gestures,
+`clicked { id }` on a plain press on an item, `selected { ids, mode }` from the selection gestures
+(a plain click off every annotation sends `replace` with no ids), `deleted { ids }` when
+`close-window` runs with the pointer over an annotation,
 `changed { changes: [{ id, shape }] }` at the end of a drag or reshape (one event for every item
 the drag moved), `edited { id, text }` when typing ends, `workspace { name }` when a bar
 activates a workspace.
@@ -244,10 +246,14 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
   block's fence lines, the byte range of every body line without its quote or list prefix, and its
   language. Painting, the panel and code editing all read this one list
 - code is colored on every text change (not on cursor moves) by syntect
-  (`src/driftly/annotations/highlight.rs`, pure-Rust regex, bundled grammars and the
-  base16-ocean.dark theme), each body line's colors set as cosmic-text attribute spans; the
-  grammars load once on a worker thread at startup and code draws in the theme's foreground until
-  they land, then the view rebuilds because readiness is part of its cache key
+  (`src/driftly/annotations/highlight.rs`, pure-Rust regex, bundled grammars and themes), each
+  body line's colors set as cosmic-text attribute spans; the grammars load once on a worker thread
+  at startup and code draws in the theme's foreground until they land, then the view rebuilds
+  because readiness is part of its cache key. The bundled themes are small and load on first use,
+  so the panel is in its theme from the first frame
+- the theme is `CodeTheme` (`driftly-core` protocol), read from `whiteboard.code_theme` and sent in
+  `ui`; `Texts` holds it and puts it in each view's cache key, so a new theme rebuilds every note
+  that is not being typed in
 - a plain or sticky note is Markdown (`src/driftly/annotations/markdown.rs`): pulldown-cmark
   parses the raw text on every change, each element paints its style over the bytes it covers,
   and what no text event covers is syntax. Strong emphasis written with underscores underlines

@@ -316,7 +316,10 @@ impl Session {
             mirrored,
             quit: false,
         };
-        session.compositor.request(&Request::Ui { scale })?;
+        session.compositor.request(&Request::Ui {
+            scale,
+            code_theme: session.config.code_theme,
+        })?;
         let defaults = &session.config.defaults;
         let tiling = Request::Tiling {
             auto: defaults.auto_tile,
@@ -1570,7 +1573,10 @@ impl Session {
                 if !(scale.is_finite() && (0.25..=8.0).contains(&scale)) {
                     return Err("the scale must be 0.25 to 8".into());
                 }
-                self.compositor.request(&Request::Ui { scale })?;
+                self.compositor.request(&Request::Ui {
+                    scale,
+                    code_theme: self.config.code_theme,
+                })?;
                 self.scale = scale;
                 self.remember();
                 self.sync()?;
@@ -2423,6 +2429,7 @@ impl Session {
                 self.selection = reselect(&self.selection, &ids, mode);
                 self.sync()
             }
+            Event::Deleted { ids } => self.remove(ids).map(drop),
             Event::Edited { id, text } => self.edited(id, text),
             Event::Workspace { name } => self.workspace(&name),
             Event::Changed { changes } => self.changed(changes),

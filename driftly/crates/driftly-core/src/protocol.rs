@@ -6,6 +6,19 @@ use crate::tools::Tool;
 
 pub const MAX_HINT: usize = 200;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodeTheme {
+    #[default]
+    OceanDark,
+    EightiesDark,
+    MochaDark,
+    OceanLight,
+    InspiredGithub,
+    SolarizedDark,
+    SolarizedLight,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Request {
@@ -17,6 +30,7 @@ pub enum Request {
     },
     Ui {
         scale: f64,
+        code_theme: CodeTheme,
     },
     Pick {
         pick: Pick,
@@ -205,6 +219,7 @@ pub enum Event {
     PickCancelled { token: u64 },
     Clicked { id: Id },
     Selected { ids: Vec<Id>, mode: SelectMode },
+    Deleted { ids: Vec<Id> },
     Changed { changes: Vec<Change> },
     Edited { id: Id, text: String },
     Workspace { name: String },
@@ -342,6 +357,11 @@ mod tests {
         let text = serde_json::to_string(&selected).unwrap();
         assert_eq!(text, "{\"selected\":{\"ids\":[3],\"mode\":\"toggle\"}}");
         assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), selected);
+
+        let deleted = Event::Deleted { ids: vec![4] };
+        let text = serde_json::to_string(&deleted).unwrap();
+        assert_eq!(text, "{\"deleted\":{\"ids\":[4]}}");
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), deleted);
 
         let workspace = Event::Workspace { name: "3".into() };
         let text = serde_json::to_string(&workspace).unwrap();

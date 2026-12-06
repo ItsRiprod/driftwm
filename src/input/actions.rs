@@ -207,6 +207,7 @@ impl DriftWm {
                 tracing::info!("Spawning (no cursor): {cmd}");
                 crate::state::spawn_command(cmd, &self.config.child_env);
             }
+            Action::CloseWindow if self.delete_annotation_under_pointer() => {}
             Action::CloseWindow => match self.focused_element() {
                 // A focused stand-in has no client to close — the close binding
                 // dismisses it instead.

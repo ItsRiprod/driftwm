@@ -42,6 +42,7 @@ One presenter, keyboard first, recording at 1080p from a 3840x2160 monitor at ou
 | Markdown shows its source only on the line being typed, and is formatted everywhere else | user |
 | Markdown formatting styles and hides the characters that are typed; checkboxes and bullets are drawn over their characters off the typed line, and a fenced block sits on a dark panel with its fence lines hidden | user |
 | A fenced block in a plain or sticky note is the only code block; there is no code note and no language label, the coloring shows the language and the fence line shows it while typed | user |
+| The code panel and its colors come from one named theme, `whiteboard.code_theme`, chosen from syntect's bundled themes (base16-ocean.dark by default); the panel color is not set on its own, so the colors always suit the panel | user |
 | In a fenced block Enter keeps the line's indent and Enter on a line of only indent clears it; Tab indents to the next stop (the selected lines, if several), Shift+Tab takes one level back, Backspace in the indent steps back to the last stop; Enter at the end of an unclosed fence closes it | user |
 | A click on a drawn checkbox toggles it without selecting the note; while typing it toggles in the text being typed | user |
 | A `-` line under text is a list or rule being typed, never a heading | user |
@@ -109,8 +110,12 @@ model.
 
 - One selection of one or more annotations, independent of keyboard focus, owned by the daemon.
   Set by clicking, by `select ID...`, and on every create or duplicate (a duplicate selects the
-  copies); cleared by `select none`, deleting it, locking, or selecting another. Escape is only
-  taken while a pick is running.
+  copies); cleared by `select none`, a plain click (no shift) on anything that is not an
+  annotation, deleting it, locking, or selecting another. The click still reaches the window or
+  canvas under it. Escape is only taken while a pick is running.
+- `mod+q` over an annotation deletes that annotation instead of closing the focused window, with
+  the arrows attached to it, as one undo step. Away from annotations, or while they are locked
+  or hidden, it closes the window as before.
 - Several at once: `mod+alt`+drag selects what lies fully inside the rectangle (`mod+alt+shift`
   adds to the selection), `mod+alt`+click adds or removes one annotation. Windows are never
   selected. Dragging a member of the selection moves all of it as one undo step; a click on an

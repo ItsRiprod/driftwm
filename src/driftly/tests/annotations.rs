@@ -6,7 +6,9 @@ use driftly_core::edit::Handle;
 use driftly_core::model::{
     Anchor, Color, Heads, Item, Layer, NoteStyle, Rect, Route, Shape, Style,
 };
-use driftly_core::protocol::{Change, Event, Pick, PickMode, Request, Response, SelectMode};
+use driftly_core::protocol::{
+    Change, CodeTheme, Event, Pick, PickMode, Request, Response, SelectMode,
+};
 use smithay::backend::input::ButtonState;
 use smithay::desktop::Window;
 use smithay::input::keyboard::{Keysym, ModifiersState};
@@ -15,6 +17,7 @@ use smithay::utils::{Logical, Point};
 use crate::driftly::annotations::ipc::serve;
 use crate::state::StageWindow;
 use driftwm::canvas::{CanvasPos, canvas_to_screen};
+use driftwm::config::Action;
 
 use super::input_backend::{key_press, key_release};
 use super::{Fixture, map_window, motion, tick_until_settled, window_by_app_id};
@@ -753,6 +756,71 @@ fn other_modifiers_and_a_lock_leave_the_press_alone() {
 }
 
 #[test]
+fn a_plain_click_off_the_board_clears_the_selection_and_still_reaches_what_is_under_it() {
+    let (mut f, _server, mut events) = board(three_in_a_row());
+    f.state().annotations.select(vec![2]).unwrap();
+    motion(&mut f, Point::from((50.0, 900.0)));
+    key_press(&mut f, KEY_LEFTSHIFT);
+    assert!(
+        !f.state()
+            .annotation_button(BTN_LEFT, ButtonState::Pressed, 0)
+    );
+    key_release(&mut f, KEY_LEFTSHIFT);
+    assert_eq!(received(&mut events), vec![], "shift keeps the selection");
+    assert!(
+        !f.state()
+            .annotation_button(BTN_LEFT, ButtonState::Pressed, 0)
+    );
+    assert_eq!(
+        received(&mut events),
+        vec![Event::Selected {
+            ids: vec![],
+            mode: SelectMode::Replace
+        }]
+    );
+    f.state().annotations.select(vec![]).unwrap();
+    assert!(
+        !f.state()
+            .annotation_button(BTN_LEFT, ButtonState::Pressed, 0)
+    );
+    assert_eq!(received(&mut events), vec![], "nothing to clear");
+}
+
+#[test]
+fn close_window_deletes_the_item_under_the_pointer_instead() {
+    let (mut f, _server, mut events) = board(three_in_a_row());
+    motion(&mut f, Point::from((450.0, 250.0)));
+    f.state().execute_action(&Action::CloseWindow);
+    assert_eq!(received(&mut events), vec![Event::Deleted { ids: vec![2] }]);
+    f.state().annotations.locked = true;
+    f.state().execute_action(&Action::CloseWindow);
+    f.state().annotations.locked = false;
+    motion(&mut f, Point::from((50.0, 900.0)));
+    f.state().execute_action(&Action::CloseWindow);
+    assert_eq!(received(&mut events), vec![]);
+}
+
+#[test]
+fn deleting_the_note_being_typed_reports_its_text_first() {
+    let (mut f, _server, mut events) = editing("ab");
+    events.get_ref().set_nonblocking(true).unwrap();
+    assert!(press(&mut f, ModifiersState::default(), Keysym::c));
+    motion(&mut f, Point::from((105.0, 105.0)));
+    assert!(f.state().delete_annotation_under_pointer());
+    assert!(f.state().annotations.editing.is_none());
+    assert_eq!(
+        received(&mut events),
+        vec![
+            Event::Edited {
+                id: 1,
+                text: "abc".into()
+            },
+            Event::Deleted { ids: vec![1] }
+        ]
+    );
+}
+
+#[test]
 fn dragging_a_member_moves_the_whole_selection_in_one_change_and_arrows_follow() {
     let mut items = three_in_a_row();
     items.push(arrow(4, Anchor::Item(1), Anchor::Item(3)));
@@ -970,6 +1038,75 @@ fn a_numbered_frame_wears_its_number_on_a_badge() {
     f.state().annotations.set(vec![frame(None)]).unwrap();
     let plain = render(&mut f);
     assert_eq!(badge_pixels(&plain), 0, "an unnumbered frame has no badge");
+    let output_name = output.name();
+    f.state().render.remove_output(&output_name);
+    super::gl::uninstall(&mut f);
+}
+
+#[test]
+#[ignore = "needs Mesa surfaceless EGL; run with --include-ignored"]
+fn a_code_block_repaints_its_panel_in_the_theme_the_daemon_sends() {
+    use crate::driftly::annotations::highlight;
+    use smithay::utils::{Physical, Scale, Size};
+
+    fonts();
+    let _gl = super::gl::lock();
+    let Some(renderer) = super::gl::surfaceless_renderer("code theme") else {
+        return;
+    };
+    let mut f = Fixture::new();
+    let output = f.add_output(1, (1920, 1080));
+    super::gl::install(&mut f, renderer);
+    f.state().set_camera(Point::from((0.0, 0.0)));
+    f.state()
+        .annotations
+        .set(vec![note(1, "```\nsame\n```")])
+        .unwrap();
+    let bounds = f.state().annotation_query()[0].bounds.unwrap();
+    let probe = |image: &[u8]| {
+        let (x, y) = (
+            (bounds.x + 3.0) as usize,
+            (bounds.y + bounds.h / 2.0) as usize,
+        );
+        let at = (y * 1920 + x) * 4;
+        [image[at], image[at + 1], image[at + 2]]
+    };
+    let close = |seen: [u8; 3], theme: CodeTheme| {
+        let wanted = highlight::background(theme);
+        seen.iter()
+            .zip(wanted)
+            .all(|(seen, wanted)| seen.abs_diff(wanted) <= 2)
+    };
+    let render = |f: &mut Fixture| {
+        let mut backend = f
+            .state()
+            .backend
+            .take()
+            .expect("the fixture has a renderer");
+        let image = {
+            let renderer = backend.renderer();
+            let elements = crate::render::compose_frame(f.state(), renderer, &output, Vec::new());
+            let refs: Vec<&crate::render::OutputRenderElements> = elements.iter().collect();
+            crate::render::render_elements_to_rgba(
+                renderer,
+                Size::<i32, Physical>::from((1920, 1080)),
+                Scale::from(1.0),
+                &refs,
+            )
+            .expect("render the frame")
+        };
+        f.state().backend = Some(backend);
+        image
+    };
+    let first = probe(&render(&mut f));
+    assert!(close(first, CodeTheme::OceanDark), "{first:?}");
+    let light = Request::Ui {
+        scale: 1.0,
+        code_theme: CodeTheme::SolarizedLight,
+    };
+    assert_eq!(reply(&mut f, light), Ok(Response::Done));
+    let second = probe(&render(&mut f));
+    assert!(close(second, CodeTheme::SolarizedLight), "{second:?}");
     let output_name = output.name();
     f.state().render.remove_output(&output_name);
     super::gl::uninstall(&mut f);

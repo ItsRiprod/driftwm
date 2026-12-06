@@ -1,38 +1,24 @@
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
+use driftly_core::protocol::CodeTheme;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Color, Theme, ThemeSet};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 
-const THEME: &str = "base16-ocean.dark";
-const BACKGROUND: [u8; 4] = [43, 48, 59, 255];
-const FOREGROUND: [u8; 4] = [192, 197, 206, 255];
-
 pub type Spans = Vec<(Range<usize>, [u8; 4])>;
 
-struct Syntaxes {
-    set: SyntaxSet,
-    theme: Theme,
-}
+static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 
 // deserializing the bundled grammars takes long enough to stall a frame, so
 // it runs once on a worker thread and code renders uncolored until it lands
-static SYNTAXES: OnceLock<Option<Syntaxes>> = OnceLock::new();
-
-fn load() -> Option<Syntaxes> {
-    let theme = ThemeSet::load_defaults().themes.remove(THEME)?;
-    Some(Syntaxes {
-        set: SyntaxSet::load_defaults_newlines(),
-        theme,
-    })
-}
+static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
 
 pub fn warm(on_loaded: impl FnOnce() + Send + 'static) {
     let spawned = std::thread::Builder::new()
         .name("driftwm-syntax-warm".into())
         .spawn(move || {
-            SYNTAXES.get_or_init(load);
+            SYNTAXES.get_or_init(SyntaxSet::load_defaults_newlines);
             on_loaded();
         });
     if let Err(e) = spawned {
@@ -44,24 +30,29 @@ pub fn ready() -> bool {
     SYNTAXES.get().is_some()
 }
 
+fn theme(code: CodeTheme) -> &'static Theme {
+    let name = match code {
+        CodeTheme::OceanDark => "base16-ocean.dark",
+        CodeTheme::EightiesDark => "base16-eighties.dark",
+        CodeTheme::MochaDark => "base16-mocha.dark",
+        CodeTheme::OceanLight => "base16-ocean.light",
+        CodeTheme::InspiredGithub => "InspiredGitHub",
+        CodeTheme::SolarizedDark => "Solarized (dark)",
+        CodeTheme::SolarizedLight => "Solarized (light)",
+    };
+    &THEMES.themes[name]
+}
+
 fn rgba(color: Color) -> [u8; 4] {
     [color.r, color.g, color.b, color.a]
 }
 
-pub fn background() -> [u8; 4] {
-    loaded()
-        .and_then(|syntaxes| syntaxes.theme.settings.background)
-        .map_or(BACKGROUND, rgba)
+pub fn background(code: CodeTheme) -> [u8; 4] {
+    rgba(theme(code).settings.background.unwrap_or(Color::BLACK))
 }
 
-pub fn foreground() -> [u8; 4] {
-    loaded()
-        .and_then(|syntaxes| syntaxes.theme.settings.foreground)
-        .map_or(FOREGROUND, rgba)
-}
-
-fn loaded() -> Option<&'static Syntaxes> {
-    SYNTAXES.get()?.as_ref()
+pub fn foreground(code: CodeTheme) -> [u8; 4] {
+    rgba(theme(code).settings.foreground.unwrap_or(Color::WHITE))
 }
 
 fn syntax<'a>(set: &'a SyntaxSet, lang: Option<&str>, first: &str) -> Option<&'a SyntaxReference> {
@@ -69,19 +60,23 @@ fn syntax<'a>(set: &'a SyntaxSet, lang: Option<&str>, first: &str) -> Option<&'a
         .or_else(|| set.find_syntax_by_first_line(first))
 }
 
-pub fn spans<'a>(lang: Option<&str>, lines: impl Iterator<Item = &'a str> + Clone) -> Vec<Spans> {
-    let Some(syntaxes) = loaded() else {
+pub fn spans<'a>(
+    code: CodeTheme,
+    lang: Option<&str>,
+    lines: impl Iterator<Item = &'a str> + Clone,
+) -> Vec<Spans> {
+    let Some(set) = SYNTAXES.get() else {
         return Vec::new();
     };
     let first = lines.clone().next().unwrap_or_default();
-    let Some(syntax) = syntax(&syntaxes.set, lang, first) else {
+    let Some(syntax) = syntax(set, lang, first) else {
         return Vec::new();
     };
-    let mut highlighter = HighlightLines::new(syntax, &syntaxes.theme);
+    let mut highlighter = HighlightLines::new(syntax, theme(code));
     let mut painted = Vec::new();
     for line in lines {
         let terminated = format!("{line}\n");
-        let Ok(regions) = highlighter.highlight_line(&terminated, &syntaxes.set) else {
+        let Ok(regions) = highlighter.highlight_line(&terminated, set) else {
             break;
         };
         let mut start = 0;
@@ -102,8 +97,18 @@ pub fn spans<'a>(lang: Option<&str>, lines: impl Iterator<Item = &'a str> + Clon
 mod tests {
     use super::*;
 
+    const EVERY: [CodeTheme; 7] = [
+        CodeTheme::OceanDark,
+        CodeTheme::EightiesDark,
+        CodeTheme::MochaDark,
+        CodeTheme::OceanLight,
+        CodeTheme::InspiredGithub,
+        CodeTheme::SolarizedDark,
+        CodeTheme::SolarizedLight,
+    ];
+
     fn loaded_now() {
-        SYNTAXES.get_or_init(load);
+        SYNTAXES.get_or_init(SyntaxSet::load_defaults_newlines);
     }
 
     fn colors(spans: &[Spans]) -> std::collections::HashSet<[u8; 4]> {
@@ -114,7 +119,7 @@ mod tests {
     fn a_named_language_colors_its_tokens_and_spans_cover_each_line() {
         loaded_now();
         let lines = ["fn main() {", "    let x = \"hi\"; // note", "}"];
-        let painted = spans(Some("rust"), lines.iter().copied());
+        let painted = spans(CodeTheme::default(), Some("rust"), lines.iter().copied());
         assert_eq!(painted.len(), 3);
         assert!(colors(&painted).len() >= 3, "{painted:?}");
         for (line, spans) in lines.iter().zip(&painted) {
@@ -126,8 +131,28 @@ mod tests {
     fn without_a_known_language_the_first_line_decides_or_nothing_is_colored() {
         loaded_now();
         let script = ["#!/usr/bin/env node", "const x = 1;"];
-        assert!(colors(&spans(None, script.iter().copied())).len() >= 2);
-        assert!(spans(Some("no-such-language"), ["x = 1"].into_iter()).is_empty());
-        assert!(spans(None, ["just words"].into_iter()).is_empty());
+        assert!(colors(&spans(CodeTheme::default(), None, script.iter().copied())).len() >= 2);
+        assert!(
+            spans(
+                CodeTheme::default(),
+                Some("no-such-language"),
+                ["x = 1"].into_iter()
+            )
+            .is_empty()
+        );
+        assert!(spans(CodeTheme::default(), None, ["just words"].into_iter()).is_empty());
+    }
+
+    #[test]
+    fn every_theme_is_bundled_and_sets_its_own_panel_and_ink() {
+        for code in EVERY {
+            let settings = &theme(code).settings;
+            assert!(
+                settings.background.is_some() && settings.foreground.is_some(),
+                "{code:?}"
+            );
+            assert_ne!(background(code), foreground(code), "{code:?}");
+        }
+        assert_eq!(background(CodeTheme::OceanDark), [43, 48, 59, 255]);
     }
 }

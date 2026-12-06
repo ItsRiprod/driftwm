@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use driftly_core::model::{Color, Route};
+use driftly_core::protocol::CodeTheme;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -20,6 +21,7 @@ const WIDTHS: [(&str, f64); 4] = [("s", 2.0), ("m", 4.0), ("l", 6.0), ("xl", 10.
 const SIZES: [(&str, f64); 4] = [("s", 14.0), ("m", 18.0), ("l", 24.0), ("xl", 32.0)];
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(default, deny_unknown_fields)]
 pub struct Defaults {
     pub mark: String,
@@ -60,9 +62,11 @@ impl Default for Defaults {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(default, deny_unknown_fields)]
 struct File {
     scale: f64,
+    code_theme: CodeTheme,
     palette: BTreeMap<String, String>,
     widths: BTreeMap<String, f64>,
     sizes: BTreeMap<String, f64>,
@@ -73,6 +77,7 @@ impl Default for File {
     fn default() -> Self {
         Self {
             scale: 1.0,
+            code_theme: CodeTheme::default(),
             palette: BTreeMap::new(),
             widths: BTreeMap::new(),
             sizes: BTreeMap::new(),
@@ -84,6 +89,7 @@ impl Default for File {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub scale: f64,
+    pub code_theme: CodeTheme,
     pub palette: BTreeMap<String, Color>,
     pub widths: BTreeMap<String, f64>,
     pub sizes: BTreeMap<String, f64>,
@@ -129,6 +135,7 @@ impl Config {
         }
         let config = Self {
             scale: file.scale,
+            code_theme: file.code_theme,
             palette,
             widths,
             sizes,
@@ -231,7 +238,80 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Serialize;
+    use serde::de::DeserializeOwned;
     use serde_json::json;
+
+    const TYPES: &str = include_str!("../../../types/dl.lua");
+
+    fn annotated(tag: &str, prefix: &str) -> Vec<&'static str> {
+        TYPES
+            .lines()
+            .skip_while(|line| *line != tag)
+            .skip(1)
+            .map_while(|line| line.strip_prefix(prefix))
+            .collect()
+    }
+
+    fn fields(class: &str) -> Vec<String> {
+        let mut names: Vec<String> = annotated(&format!("---@class {class}"), "---@field ")
+            .into_iter()
+            .filter_map(|field| field.split_whitespace().next())
+            .map(|name| name.trim_end_matches('?').to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn literals(alias: &str) -> Vec<String> {
+        let mut names: Vec<String> = annotated(&format!("---@alias {alias}"), "---| '\"")
+            .into_iter()
+            .filter_map(|literal| literal.split('"').next())
+            .map(str::to_string)
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn keys(value: impl Serialize) -> Vec<String> {
+        let mut names: Vec<String> = serde_json::to_value(value)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn variants<T: DeserializeOwned>() -> Vec<String> {
+        let error = serde_json::from_value::<T>(json!(""))
+            .err()
+            .unwrap()
+            .to_string();
+        let (_, expected) = error.split_once("expected").unwrap();
+        let mut names: Vec<String> = expected
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_string)
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_lua_types_name_every_whiteboard_option_and_choice() {
+        assert_eq!(fields("driftly.Whiteboard"), keys(File::default()));
+        assert_eq!(
+            fields("driftly.WhiteboardDefaults"),
+            keys(Defaults::default())
+        );
+        assert_eq!(literals("driftly.CodeTheme"), variants::<CodeTheme>());
+        assert_eq!(literals("driftly.Route"), variants::<Route>());
+        assert!(variants::<CodeTheme>().len() > 1);
+    }
 
     #[test]
     fn the_built_in_config_has_nine_keyed_colors_and_gray() {
@@ -249,11 +329,13 @@ mod tests {
     fn a_config_can_add_colors_and_change_defaults() {
         let config = Config::parse(json!({
             "scale": 1.5,
+            "code_theme": "solarized_light",
             "palette": { "mauve": "#40c8e0", "yellow": "#ffee00" },
             "defaults": { "mark": "mauve" },
         }))
         .unwrap();
         assert_eq!(config.scale, 1.5);
+        assert_eq!(config.code_theme, CodeTheme::SolarizedLight);
         assert_eq!(config.color("mauve").unwrap(), Color([64, 200, 224, 255]));
         assert_eq!(config.color("yellow").unwrap(), Color([255, 238, 0, 255]));
         assert_eq!(config.defaults.mark, "mauve");
@@ -275,6 +357,11 @@ mod tests {
             Config::parse(json!({ "defaults": { "mark": "mauve" } }))
                 .unwrap_err()
                 .contains("defaults.mark")
+        );
+        let theme = Config::parse(json!({ "code_theme": "dracula" })).unwrap_err();
+        assert!(
+            theme.contains("code_theme") && theme.contains("ocean_dark"),
+            "{theme}"
         );
         assert!(
             Config::parse(json!({ "scale": 40 }))

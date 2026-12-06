@@ -7,6 +7,7 @@ use cosmic_text::{
     UnderlineStyle, Weight,
 };
 use driftly_core::model::{Id, Rect, Shape};
+use driftly_core::protocol::CodeTheme;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::input::keyboard::{Keysym, ModifiersState, keysyms};
@@ -234,12 +235,13 @@ pub fn key_for(modifiers: &ModifiersState, sym: Keysym) -> Option<Key> {
     }
 }
 
-type Source = (String, u32, i32, TextKind, bool);
+type Source = (String, u32, i32, TextKind, CodeTheme, bool);
 
 pub struct TextView {
     editor: Editor<'static>,
     source: Source,
     kind: TextKind,
+    theme: CodeTheme,
     scale: i32,
     revealed: Option<usize>,
     ground: Ground,
@@ -277,7 +279,7 @@ pub(super) fn blend(
 
 impl TextView {
     fn new(source: Source) -> Option<Self> {
-        let (text, font_bits, scale, kind, _) = &source;
+        let (text, font_bits, scale, kind, theme, _) = &source;
         let mut view = driftwm::text::with_text_engine(|fs, _| {
             let size = f32::from_bits(*font_bits) * *scale as f32;
             let mut buffer = Buffer::new(fs, line_metrics(size));
@@ -294,6 +296,7 @@ impl TextView {
             Self {
                 editor,
                 kind: *kind,
+                theme: *theme,
                 scale: *scale,
                 source: source.clone(),
                 revealed: None,
@@ -366,7 +369,7 @@ impl TextView {
     }
 
     fn format(&mut self) {
-        let formatted = markdown::spans(&self.text(), self.revealed);
+        let formatted = markdown::spans(&self.text(), self.revealed, self.theme);
         let mut lines = formatted.lines.into_iter();
         let panels = formatted.panels;
         let ground = self.ground;
@@ -617,6 +620,7 @@ impl TextView {
         let marker = self.ground.tint(MUTED).as_rgba();
         let inset = (PANEL_INSET * f64::from(scale)) as f32;
         let round = (PANEL_RADIUS * f64::from(scale)) as f32;
+        let theme = self.theme;
         let panels = &self.panels;
         let editor = &mut self.editor;
         let buffer = driftwm::text::with_text_engine(|fs, cache| {
@@ -667,7 +671,7 @@ impl TextView {
                             bottom + shift,
                         ),
                         round,
-                        highlight::background(),
+                        highlight::background(theme),
                     );
                 }
             });
@@ -677,7 +681,7 @@ impl TextView {
             let cursor = match look.cursor {
                 false => HIDDEN,
                 true if panels.iter().any(|panel| panel.lines.contains(&typing)) => {
-                    let [r, g, b, a] = highlight::foreground();
+                    let [r, g, b, a] = highlight::foreground(theme);
                     Color::rgba(r, g, b, a)
                 }
                 true => text,
@@ -720,6 +724,7 @@ impl TextView {
 
 #[derive(Default)]
 pub struct Texts {
+    pub theme: CodeTheme,
     views: HashMap<Id, TextView>,
 }
 
@@ -738,6 +743,7 @@ impl Texts {
             (font_size as f32).to_bits(),
             scale,
             *kind,
+            self.theme,
             highlight::ready(),
         );
         let stale = self

@@ -1,5 +1,6 @@
 use std::ops::{Range, RangeInclusive};
 
+use driftly_core::protocol::CodeTheme;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use super::code::{self, Block};
@@ -121,6 +122,7 @@ enum Mark {
 
 struct Painter<'a> {
     text: &'a str,
+    theme: CodeTheme,
     cells: Vec<Style>,
     pins: Vec<(Range<usize>, Option<Tone>)>,
     marks: Vec<(Range<usize>, Mark)>,
@@ -136,9 +138,10 @@ fn blank(byte: &u8) -> bool {
 }
 
 impl<'a> Painter<'a> {
-    fn new(text: &'a str) -> Self {
+    fn new(text: &'a str, theme: CodeTheme) -> Self {
         Self {
             text,
+            theme,
             cells: vec![Style::default(); text.len()],
             pins: Vec::new(),
             marks: Vec::new(),
@@ -329,7 +332,7 @@ impl<'a> Painter<'a> {
     fn code_block(&mut self, block: &Block) {
         let text = self.text;
         let lines = Lines::of(text);
-        let ink = Tone::Color(super::highlight::foreground());
+        let ink = Tone::Color(super::highlight::foreground(self.theme));
         for row in &block.rows {
             self.paint(row.content.clone(), |style| style.tone = ink);
             self.paint(lines.starts[row.line]..row.content.start, |style| {
@@ -337,6 +340,7 @@ impl<'a> Painter<'a> {
             });
         }
         let painted = super::highlight::spans(
+            self.theme,
             block.lang.as_deref(),
             block.rows.iter().map(|row| &text[row.content.clone()]),
         );
@@ -427,7 +431,7 @@ impl<'a> Painter<'a> {
                 fence.is_some(),
             );
             if let Some((_, column)) = fence {
-                let [r, g, b, a] = super::highlight::foreground();
+                let [r, g, b, a] = super::highlight::foreground(self.theme);
                 for cell in cells[*column..]
                     .iter_mut()
                     .filter(|cell| cell.tone == Tone::Faint)
@@ -473,9 +477,9 @@ fn runs(cells: &[Style]) -> Spans {
     spans
 }
 
-pub fn spans(text: &str, revealed: Option<usize>) -> Formatted {
+pub fn spans(text: &str, revealed: Option<usize>, theme: CodeTheme) -> Formatted {
     let blocks = code::blocks(text);
-    let mut painter = Painter::new(text);
+    let mut painter = Painter::new(text, theme);
     for (event, range) in Parser::new_ext(text, OPTIONS).into_offset_iter() {
         painter.event(event, range);
     }
@@ -518,7 +522,7 @@ mod tests {
 
     fn line(text: &str, revealed: Option<usize>, index: usize) -> Vec<(String, Style)> {
         let source = text.split('\n').nth(index).unwrap();
-        spans(text, revealed)
+        spans(text, revealed, CodeTheme::default())
             .lines
             .swap_remove(index)
             .into_iter()
@@ -726,18 +730,21 @@ mod tests {
         let body = style_of(text, 1, "let x = 1;");
         assert_eq!(
             (body.tone, body.mono),
-            (Tone::Color(super::super::highlight::foreground()), true)
+            (
+                Tone::Color(super::super::highlight::foreground(CodeTheme::default())),
+                true
+            )
         );
         assert!(style_of(text, 3, "x").mono);
         assert!(line(text, None, 5).is_empty());
         let shown = line(text, Some(0), 0);
         assert_eq!(shown.len(), 1);
-        let [r, g, b, a] = super::super::highlight::foreground();
+        let [r, g, b, a] = super::super::highlight::foreground(CodeTheme::default());
         assert_eq!(
             (shown[0].1.tone, shown[0].1.mono, shown[0].1.hidden),
             (Tone::Color([r, g, b, a / 2]), true, false)
         );
-        let formatted = spans(text, Some(0));
+        let formatted = spans(text, Some(0), CodeTheme::default());
         assert_eq!(formatted.panels.len(), 1);
         let panel = &formatted.panels[0];
         assert_eq!((panel.lines.clone(), panel.column), (0..=4, 0));
@@ -749,8 +756,12 @@ mod tests {
         let text = "> ```\n> a\n> ```";
         assert_eq!(style_of(text, 0, "> ").tone, Tone::Muted);
         assert_eq!(hidden(text, None, 0), ["```"]);
-        assert!(spans(text, None).panels[0].collapsed.is_empty());
-        let listed = spans("- a\n  ```\n  b\n  ```", None);
+        assert!(
+            spans(text, None, CodeTheme::default()).panels[0]
+                .collapsed
+                .is_empty()
+        );
+        let listed = spans("- a\n  ```\n  b\n  ```", None, CodeTheme::default());
         assert_eq!(
             (listed.panels[0].column, listed.panels[0].collapsed.clone()),
             (2, vec![1, 3])

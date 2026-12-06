@@ -352,7 +352,15 @@ impl DriftWm {
             Some((id, handle, at)) => (id, Some((handle, at))),
             None => match self.annotation_under(screen, canvas) {
                 Some(id) => (id, None),
-                None => return false,
+                None => {
+                    if !modifiers.shift && !self.annotations.selected.is_empty() {
+                        self.emit_annotation(&Event::Selected {
+                            ids: Vec::new(),
+                            mode: SelectMode::Replace,
+                        });
+                    }
+                    return false;
+                }
             },
         };
         if handle.is_none() && self.toggle_note_task(id, canvas) {
@@ -401,6 +409,24 @@ impl DriftWm {
         };
         let grab = GrabMode::Move { originals, handle };
         self.start_item_grab(grab, icon, canvas, button, state, time);
+        true
+    }
+
+    pub(crate) fn delete_annotation_under_pointer(&mut self) -> bool {
+        if self.annotations.locked
+            || self.annotations.grab_active
+            || self.annotations.subscribers.is_empty()
+        {
+            return false;
+        }
+        let canvas = self.seat.get_pointer().unwrap().current_location();
+        let Some(id) = self.annotation_under(self.screen_of(canvas), canvas) else {
+            return false;
+        };
+        if self.annotations.is_editing(id) {
+            self.finish_annotation_edit();
+        }
+        self.emit_annotation(&Event::Deleted { ids: vec![id] });
         true
     }
 

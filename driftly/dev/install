@@ -5,7 +5,7 @@ built=$("$root/dev/target-dir")/release
 for name in driftwm driftly; do
     [[ -x $built/$name ]] || { echo "install: $built/$name is not built" >&2; exit 1; }
 done
-files=("$built/driftwm" "$built/driftly" "$root/../config.reference.toml" "$root"/rofi/rofi-*)
+files=("$built/driftwm" "$built/driftly" "$root/../config.reference.toml" "$root/types/dl.lua" "$root"/rofi/rofi-*)
 installed() {
     local file
     [[ $(find "$root/dist/current/" -type f 2>/dev/null | wc -l) -eq ${#files[@]} ]] || return 1
@@ -42,4 +42,9 @@ systemctl --user daemon-reload
 if [[ ! -e $config_home/driftly/driftly.lua ]]; then
     install -Dm644 "$root/dev/driftly.lua" "$config_home/driftly/driftly.lua"
     echo "wrote a starter config to $config_home/driftly/driftly.lua"
+fi
+if [[ ! -e $config_home/driftly/.luarc.json ]]; then
+    printf '{\n  "workspace.library": ["%s"]\n}\n' "$root/dist/current/dl.lua" |
+        install -Dm644 /dev/stdin "$config_home/driftly/.luarc.json"
+    echo "wrote $config_home/driftly/.luarc.json so a Lua language server completes driftly.lua"
 fi

@@ -20,6 +20,7 @@ are relative to this folder.
 | `crates/driftly-config` | evaluates `driftly.lua` for the compositor and the daemon; holds the built-in `driftly.whiteboard` and `driftly.spaces` modules |
 | `../src/driftly/` | the fork's code inside the compositor: the annotation layer (`annotations/`, `render.rs`, `shaders/`), the Lua config glue (`config.rs`), hot reload (`config_watch.rs`) and their in-process tests (`tests/`) |
 | `dev/` | `setup` (the first install), `update` (pull, build and install; run it as often as you like), the fork session, the installer, the session entry and the starter config |
+| `types/` | `dl.lua`, Lua language server type definitions for `driftly.lua`; a test keeps it in step with the whiteboard options |
 | `rofi/` | `rofi-driftly` (the whiteboard menu) and `rofi-keybinds` (the key cheatsheet, a rofi script mode) |
 | `docs/` | spec, architecture, spike notes |
 
@@ -115,8 +116,8 @@ until typing ends. A note made over a window attaches to it.
 A note and a sticky note are Markdown. Headings (`#` to `######`), `**bold**`, `*italic*`,
 `__underline__`, `~~struck~~`, `` `code` ``, `[links](url)` and `[[wikilinks]]`, lists, task items
 (`- [x]` strikes its text), `>` quotes and fenced code blocks are formatted and their markers
-hidden. A fenced code block sits on a dark rounded panel, in monospace, colored for the language
-named after its opening fence. A bullet is drawn as a dot and a task item as a checkbox; click a checkbox to tick or
+hidden. A fenced code block sits on a rounded panel, in monospace, colored for the language
+named after its opening fence; the panel and the colors come from `whiteboard.code_theme`. A bullet is drawn as a dot and a task item as a checkbox; click a checkbox to tick or
 untick it, whether or not you are typing in the note. While you type, the line the cursor is on
 shows its source; every other line stays formatted. Doubled underscores underline as they do in
 Discord, where standard Markdown makes them bold; `_one_` is still italic.
@@ -164,6 +165,8 @@ To move one key, `dl.unbind` it after the `require` and bind your own.
 | `mod+alt+c` | color picker (copies the hex color) |
 | `mod+alt+d` | duplicate the selection |
 | `mod+alt+Delete` / `BackSpace` | delete the selection / delete by clicking |
+| `mod+q` over an annotation | delete that annotation instead of closing the window |
+| click anything but an annotation | clear the selection (pointer gesture) |
 | `mod+alt+shift+Delete` | delete everything on the board |
 | `mod+alt`+drag / `mod+alt+shift`+drag | select what the rectangle encloses / add it to the selection (pointer gesture) |
 | `mod+alt`+click | add an annotation to the selection or take it out (pointer gesture) |
@@ -308,7 +311,9 @@ would otherwise provide: `~/.config/xdg-desktop-portal/driftly-portals.conf`, a 
 `../resources/driftwm-portals.conf` under the name the portal looks for in a session that reports
 itself as `driftly`, and `~/.config/systemd/user/driftly-shutdown.target`, which the session starts
 at logout to stop everything bound to `graphical-session.target`. When there is no
-`~/.config/driftly/driftly.lua`, it writes the starter config from `dev/driftly.lua`.
+`~/.config/driftly/driftly.lua`, it writes the starter config from `dev/driftly.lua`, and when
+there is no `~/.config/driftly/.luarc.json`, one that points a Lua language server at the installed
+`dl.lua` (see "Configuration").
 
 Install the session entry once, from this folder, and again whenever the repository moves (the
 entry holds the full path of `dev/session`):
@@ -376,6 +381,19 @@ loaded reloads the compositor's config. A mistake keeps the previous config and 
 with its file and line, in driftwm's error bar. A broken config at login does not stop the
 session: driftwm starts on its defaults and shows the error.
 
+`types/dl.lua` describes `dl.config`'s `whiteboard` table for a Lua language server (LuaLS, which
+the VS Code "Lua" extension bundles): it completes option names and the choices of `code_theme`
+and `route`, and underlines a choice that does not exist. `dev/install` copies it to
+`dist/current/dl.lua` and writes this `~/.config/driftly/.luarc.json` when there is none:
+
+```json
+{
+  "workspace.library": ["/path/to/driftwm/driftly/dist/current/dl.lua"]
+}
+```
+
+The rest of `dl` and driftwm's own options are not described yet.
+
 `driftly binds` prints every binding of `driftly.lua` as JSON: `mod_key`, `disable_defaults` and
 `binds`, each with `section`, `context`, `trigger`, `action`, `description` and `site` (file and
 line). The `mod+slash` cheatsheet and the menu's Tools tab read it.
@@ -388,6 +406,7 @@ are used.
 dl.config({
   whiteboard = {
     scale = 1.5,
+    code_theme = "ocean_dark",
     palette = { teal = "#40c8e0" },
     widths = { xl = 12 },
     sizes = { xl = 40 },
@@ -397,7 +416,6 @@ dl.config({
       arrow = "blue",
       note = "white",
       sticky = "yellow",
-      code = "gray",
       note_size = "m",
       route = "straight",
       width = "m",
@@ -412,6 +430,10 @@ dl.config({
 })
 ```
 
+`code_theme` colors fenced code blocks, panel included: `ocean_dark` (the default),
+`eighties_dark`, `mocha_dark`, `ocean_light`, `inspired_github`, `solarized_dark` or
+`solarized_light`.
+
 Boards are JSON files in `$XDG_DATA_HOME/driftly/boards`. A file this version cannot read is
 renamed to `NAME.json.unreadable-TIMESTAMP`, never overwritten.
 
@@ -425,6 +447,6 @@ renamed to `NAME.json.unreadable-TIMESTAMP`, never overwritten.
 - Typing covers what the US layout produces; there is no compose key or input method.
 - A note is as wide as its longest line; there is no wrapping and no manual resize.
 - A note's Markdown shows tables and images as source, and links do not react to clicks.
-- Code is colored with syntect's bundled syntaxes and one dark theme (base16-ocean.dark); TypeScript,
-  TOML, Kotlin and Swift are not among them.
+- Code is colored with syntect's bundled syntaxes and themes; TypeScript, TOML, Kotlin and Swift are
+  not among the syntaxes, and the seven bundled themes are the only choices.
 - Only tested on one output at scale 1.

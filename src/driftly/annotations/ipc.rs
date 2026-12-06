@@ -119,11 +119,12 @@ impl DriftWm {
         match request {
             Request::Set { items } => self.annotations.set(items)?,
             Request::Select { ids } => self.annotations.select(ids)?,
-            Request::Ui { scale } => {
+            Request::Ui { scale, code_theme } => {
                 if !(scale.is_finite() && (0.25..=8.0).contains(&scale)) {
                     return Err("the scale must be 0.25 to 8".into());
                 }
                 self.annotations.ui_scale = scale;
+                self.annotations.texts.get_mut().theme = code_theme;
                 self.annotations.drop_chrome();
             }
             Request::Pick { pick } => self.start_pick(pick)?,
