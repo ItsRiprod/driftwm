@@ -17,6 +17,17 @@ pub enum CodeTheme {
     InspiredGithub,
     SolarizedDark,
     SolarizedLight,
+    Carbonfox,
+    ColdarkDark,
+    TokyoNight,
+    RosePine,
+    GruvboxDarkHard,
+    CatppuccinMocha,
+    Kanagawa,
+    Monokai,
+    Dracula,
+    OneHalfDark,
+    Nord,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -223,6 +234,7 @@ pub enum Event {
     Changed { changes: Vec<Change> },
     Edited { id: Id, text: String },
     Workspace { name: String },
+    ConfigReloaded,
 }
 
 #[cfg(test)]

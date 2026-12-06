@@ -85,6 +85,7 @@ struct Jump {
 
 pub struct Session {
     config: Config,
+    config_error: Option<String>,
     warnings: Vec<String>,
     compositor: Compositor,
     store: Store<Board>,
@@ -98,7 +99,7 @@ pub struct Session {
     next_token: u64,
     windows: Vec<WindowInfo>,
     dirty: bool,
-    scale: f64,
+    chosen_scale: Option<f64>,
     fresh: Option<Id>,
     locked: bool,
     hide: bool,
@@ -277,7 +278,7 @@ fn hint(action: &Action) -> &'static str {
 }
 
 impl Session {
-    pub fn start(config: Config, warnings: Vec<String>) -> Result<Self, String> {
+    pub fn start(config: Config, config_error: Option<String>) -> Result<Self, String> {
         let mut compositor = Compositor::connect()?;
         let saved: Saved = std::fs::read_to_string(crate::paths::state_file())
             .ok()
@@ -287,14 +288,12 @@ impl Session {
             .board
             .filter(|name| valid_name(name, "board").is_ok())
             .unwrap_or_else(|| DEFAULT_BOARD.to_string());
-        let scale = saved
-            .scale
-            .filter(|scale| (0.25..=8.0).contains(scale))
-            .unwrap_or(config.scale);
+        let chosen_scale = saved.scale.filter(|scale| (0.25..=8.0).contains(scale));
         let mirrored = bookmarks(&mut compositor)?;
         let mut session = Self {
             config,
-            warnings,
+            config_error,
+            warnings: Vec::new(),
             compositor,
             store: Store::new(crate::paths::boards_dir()),
             sessions: Store::new(crate::paths::sessions_dir()),
@@ -307,7 +306,7 @@ impl Session {
             next_token: 1,
             windows: Vec::new(),
             dirty: false,
-            scale,
+            chosen_scale,
             fresh: None,
             locked: false,
             hide: false,
@@ -316,20 +315,43 @@ impl Session {
             mirrored,
             quit: false,
         };
-        session.compositor.request(&Request::Ui {
-            scale,
-            code_theme: session.config.code_theme,
-        })?;
-        let defaults = &session.config.defaults;
-        let tiling = Request::Tiling {
-            auto: defaults.auto_tile,
-            gap: defaults.space_gap,
-            padding: defaults.frame_padding,
-        };
-        session.compositor.request(&tiling)?;
+        session.present(session.scale())?;
         session.open(&name);
         session.sync()?;
         Ok(session)
+    }
+
+    fn scale(&self) -> f64 {
+        self.chosen_scale.unwrap_or(self.config.scale)
+    }
+
+    fn present(&mut self, scale: f64) -> Result<(), String> {
+        self.compositor.request(&Request::Ui {
+            scale,
+            code_theme: self.config.code_theme,
+        })?;
+        let defaults = &self.config.defaults;
+        self.compositor.request(&Request::Tiling {
+            auto: defaults.auto_tile,
+            gap: defaults.space_gap,
+            padding: defaults.frame_padding,
+        })?;
+        Ok(())
+    }
+
+    fn reload_config(&mut self) -> Result<(), String> {
+        match Config::read() {
+            Ok(config) => {
+                self.config = config;
+                self.config_error = None;
+            }
+            Err(error) => {
+                self.config_error = Some(error);
+                return Ok(());
+            }
+        }
+        self.present(self.scale())?;
+        self.sync()
     }
 
     fn open(&mut self, name: &str) {
@@ -348,7 +370,7 @@ impl Session {
         let path = crate::paths::state_file();
         let saved = Saved {
             board: Some(self.name.clone()),
-            scale: Some(self.scale),
+            scale: self.chosen_scale,
         };
         let written = path
             .parent()
@@ -432,8 +454,8 @@ impl Session {
             shape,
             style: Style {
                 color: object.color,
-                width: (object.width * self.scale).clamp(0.5, 64.0),
-                font_size: (object.font.unwrap_or(self.config.defaults.title_size) * self.scale)
+                width: (object.width * self.scale()).clamp(0.5, 64.0),
+                font_size: (object.font.unwrap_or(self.config.defaults.title_size) * self.scale())
                     .clamp(6.0, 200.0),
             },
         })
@@ -667,7 +689,7 @@ impl Session {
             (None, tool) => {
                 let style = Style {
                     color: new.color,
-                    width: (new.width * self.scale).clamp(0.5, 64.0),
+                    width: (new.width * self.scale()).clamp(0.5, 64.0),
                     font_size: 16.0,
                 };
                 let fill = new.fill;
@@ -1132,7 +1154,7 @@ impl Session {
                 let mode = PickMode::Connect {
                     style: Style {
                         color: new.color,
-                        width: (new.width * self.scale).clamp(0.5, 64.0),
+                        width: (new.width * self.scale()).clamp(0.5, 64.0),
                         font_size: 16.0,
                     },
                     route: new.route,
@@ -1451,7 +1473,7 @@ impl Session {
             "hidden": self.board.objects.iter().filter(|object| self.item(object).is_none()).map(|object| object.id).collect::<Vec<_>>(),
             "selection": self.selection,
             "pen": self.pen_json(),
-            "scale": self.scale,
+            "scale": self.scale(),
             "picking": self.pending.is_some(),
             "locked": self.locked,
             "hide": self.hide,
@@ -1459,7 +1481,7 @@ impl Session {
             "undo": self.history.depth().0,
             "redo": self.history.depth().1,
             "unsaved": self.dirty,
-            "warnings": self.warnings,
+            "warnings": self.config_error.iter().chain(&self.warnings).collect::<Vec<_>>(),
         })
     }
 
@@ -1568,16 +1590,13 @@ impl Session {
                 route,
                 reset,
             } => self.pen(color, width, route, reset).map(Some),
-            Command::Scale { value: None } => Ok(Some(json!({ "scale": self.scale }))),
+            Command::Scale { value: None } => Ok(Some(json!({ "scale": self.scale() }))),
             Command::Scale { value: Some(scale) } => {
                 if !(scale.is_finite() && (0.25..=8.0).contains(&scale)) {
                     return Err("the scale must be 0.25 to 8".into());
                 }
-                self.compositor.request(&Request::Ui {
-                    scale,
-                    code_theme: self.config.code_theme,
-                })?;
-                self.scale = scale;
+                self.present(scale)?;
+                self.chosen_scale = Some(scale);
                 self.remember();
                 self.sync()?;
                 Ok(Some(json!({ "scale": scale })))
@@ -2384,7 +2403,7 @@ impl Session {
         let half = self
             .board
             .object(id)
-            .map_or(0.0, |object| object.width * self.scale / 2.0);
+            .map_or(0.0, |object| object.width * self.scale() / 2.0);
         items
             .iter()
             .find(|item| item.id == id)
@@ -2432,6 +2451,7 @@ impl Session {
             Event::Deleted { ids } => self.remove(ids).map(drop),
             Event::Edited { id, text } => self.edited(id, text),
             Event::Workspace { name } => self.workspace(&name),
+            Event::ConfigReloaded => self.reload_config(),
             Event::Changed { changes } => self.changed(changes),
             Event::Picked { token, picked } => {
                 if let Some(pending) = self.pending.take_if(|pending| pending.token == token) {

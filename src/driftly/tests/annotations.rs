@@ -1442,6 +1442,17 @@ fn the_place_pick_returns_the_corner_under_the_pointer_and_escape_cancels() {
 }
 
 #[test]
+fn a_config_reload_tells_the_subscriber_and_a_broken_one_does_not() {
+    let mut f = Fixture::new();
+    let (_server, mut events) = subscribed(&mut f);
+    f.state()
+        .reload_config_from_contents("[navigation]\ndrift = 0.75\n");
+    assert_eq!(received(&mut events), vec![Event::ConfigReloaded]);
+    f.state().reload_config_from_contents("not [valid toml");
+    assert_eq!(received(&mut events), Vec::new());
+}
+
+#[test]
 fn a_workspace_activation_goes_to_the_subscriber_and_to_the_bookmark_without_one() {
     use driftwm::protocols::ext_workspace::ExtWorkspaceHandler;
 

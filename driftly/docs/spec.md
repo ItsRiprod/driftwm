@@ -42,7 +42,7 @@ One presenter, keyboard first, recording at 1080p from a 3840x2160 monitor at ou
 | Markdown shows its source only on the line being typed, and is formatted everywhere else | user |
 | Markdown formatting styles and hides the characters that are typed; checkboxes and bullets are drawn over their characters off the typed line, and a fenced block sits on a dark panel with its fence lines hidden | user |
 | A fenced block in a plain or sticky note is the only code block; there is no code note and no language label, the coloring shows the language and the fence line shows it while typed | user |
-| The code panel and its colors come from one named theme, `whiteboard.code_theme`, chosen from syntect's bundled themes (base16-ocean.dark by default); the panel color is not set on its own, so the colors always suit the panel | user |
+| The code panel and its colors come from one named theme, `whiteboard.code_theme`, chosen from the bundled themes: syntect's seven and eleven TextMate themes with near-black to mid-dark panels, copied with their licenses (base16-ocean.dark by default); the panel color is not set on its own, so the colors always suit the panel | user |
 | In a fenced block Enter keeps the line's indent and Enter on a line of only indent clears it; Tab indents to the next stop (the selected lines, if several), Shift+Tab takes one level back, Backspace in the indent steps back to the last stop; Enter at the end of an unclosed fence closes it | user |
 | A click on a drawn checkbox toggles it without selecting the note; while typing it toggles in the text being typed | user |
 | A `-` line under text is a list or rule being typed, never a heading | user |
@@ -95,7 +95,8 @@ model.
 - Every binding of the `driftly.whiteboard` module is on `mod+alt`. driftwm's own `mod+alt` defaults are the four arrow
   keys (send the window to another output); the set avoids them.
 - A global `scale` (`whiteboard.scale` in `driftly.lua` and `driftly scale VALUE`) multiplies every font, stroke and
-  handle. Recommended 1.5 on the 4K monitor.
+  handle. A scale set with `driftly scale` is kept and wins over `whiteboard.scale`; switching boards does not
+  store one. Recommended 1.5 on the 4K monitor.
 
 ### Creating
 

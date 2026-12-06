@@ -73,8 +73,11 @@ pub fn run() -> Result<(), String> {
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
     let _ = std::fs::remove_file(&socket);
-    let (config, warning) = Config::load();
-    let mut session = Session::start(config, warning.into_iter().collect())?;
+    let (config, config_error) = match Config::read() {
+        Ok(config) => (config, None),
+        Err(error) => (Config::builtin(), Some(error)),
+    };
+    let mut session = Session::start(config, config_error)?;
     let (tx, rx) = channel();
     compositor::subscribe_events(tx.clone())?;
     compositor::subscribe_windows(tx.clone())?;

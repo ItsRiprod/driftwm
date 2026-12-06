@@ -174,18 +174,18 @@ impl Config {
         Ok(config)
     }
 
-    pub fn load() -> (Self, Option<String>) {
-        let builtin = || Self::parse(Value::Object(Default::default())).expect("built-in config");
+    pub fn builtin() -> Self {
+        Self::parse(Value::Object(Default::default())).expect("built-in config")
+    }
+
+    pub fn read() -> Result<Self, String> {
         match driftly_config::load(&driftly_config::default_path()) {
-            Err(driftly_config::Error::Missing) => (builtin(), None),
-            Err(driftly_config::Error::Invalid { message, .. }) => (builtin(), Some(message)),
-            Ok(loaded) => match Self::parse(loaded.whiteboard()) {
-                Ok(config) => (config, None),
-                Err(e) => {
-                    let site = loaded.site_of("whiteboard").unwrap_or("config");
-                    (builtin(), Some(format!("{site}: whiteboard.{e}")))
-                }
-            },
+            Err(driftly_config::Error::Missing) => Ok(Self::builtin()),
+            Err(driftly_config::Error::Invalid { message, .. }) => Err(message),
+            Ok(loaded) => Self::parse(loaded.whiteboard()).map_err(|e| {
+                let site = loaded.site_of("whiteboard").unwrap_or("config");
+                format!("{site}: whiteboard.{e}")
+            }),
         }
     }
 
@@ -358,7 +358,7 @@ mod tests {
                 .unwrap_err()
                 .contains("defaults.mark")
         );
-        let theme = Config::parse(json!({ "code_theme": "dracula" })).unwrap_err();
+        let theme = Config::parse(json!({ "code_theme": "no_such_theme" })).unwrap_err();
         assert!(
             theme.contains("code_theme") && theme.contains("ocean_dark"),
             "{theme}"

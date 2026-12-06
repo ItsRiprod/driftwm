@@ -35,6 +35,12 @@ impl DriftWm {
         }
     }
 
+    pub(crate) fn annotation_config_reloaded(&mut self) {
+        if !self.annotations.subscribers.is_empty() {
+            self.emit_annotation(&Event::ConfigReloaded);
+        }
+    }
+
     pub(crate) fn annotation_workspace(&mut self, name: &str) -> bool {
         if self.annotations.subscribers.is_empty() {
             return false;

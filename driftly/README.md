@@ -398,9 +398,12 @@ The rest of `dl` and driftwm's own options are not described yet.
 `binds`, each with `section`, `context`, `trigger`, `action`, `description` and `site` (file and
 line). The `mod+slash` cheatsheet and the menu's Tools tab read it.
 
-The whiteboard's own settings go in a `whiteboard` table. The daemon reads them once at startup.
-Every key is optional; a mistake is reported in `status` under `warnings` and the built-in values
-are used.
+The whiteboard's own settings go in a `whiteboard` table. They apply when `driftly.lua` is saved,
+like the rest of the file: the code block colors, the tiling settings and the scale change at
+once, and new marks take the new defaults. Every key is optional. A mistake is reported in
+`status` under `warnings`; on a save the previous settings stay, and at startup the built-in
+values are used. `whiteboard.scale` applies until `driftly scale VALUE` sets one, which is kept
+across restarts.
 
 ```lua
 dl.config({
@@ -430,9 +433,22 @@ dl.config({
 })
 ```
 
-`code_theme` colors fenced code blocks, panel included: `ocean_dark` (the default),
-`eighties_dark`, `mocha_dark`, `ocean_light`, `inspired_github`, `solarized_dark` or
-`solarized_light`.
+`code_theme` colors fenced code blocks, panel included. Darkest panel first:
+
+| Dark | Panel | | Dark | Panel | | Light | Panel |
+|---|---|---|---|---|---|---|---|
+| `coldark_dark` | `#111b27` | | `dracula` | `#282a36` | | `solarized_light` | `#fdf6e3` |
+| `carbonfox` | `#161616` | | `one_half_dark` | `#282c34` | | `ocean_light` | `#eff1f5` |
+| `rose_pine` | `#191724` | | `ocean_dark` (default) | `#2b303b` | | `inspired_github` | `#ffffff` |
+| `tokyo_night` | `#1a1b26` | | `eighties_dark` | `#2d2d2d` | | | |
+| `gruvbox_dark_hard` | `#1d2021` | | `nord` | `#2e3440` | | | |
+| `catppuccin_mocha` | `#1e1e2e` | | `mocha_dark` | `#3b3228` | | | |
+| `kanagawa` | `#1f1f28` | | `solarized_dark` | `#002b36` | | | |
+| `monokai` | `#222222` | | | | | | |
+
+The seven base16, InspiredGitHub and Solarized themes come with syntect; the others are TextMate
+themes copied unchanged from their projects, listed with their licenses in
+`../src/driftly/annotations/themes/LICENSES.md`.
 
 Boards are JSON files in `$XDG_DATA_HOME/driftly/boards`. A file this version cannot read is
 renamed to `NAME.json.unreadable-TIMESTAMP`, never overwritten.
@@ -447,6 +463,6 @@ renamed to `NAME.json.unreadable-TIMESTAMP`, never overwritten.
 - Typing covers what the US layout produces; there is no compose key or input method.
 - A note is as wide as its longest line; there is no wrapping and no manual resize.
 - A note's Markdown shows tables and images as source, and links do not react to clicks.
-- Code is colored with syntect's bundled syntaxes and themes; TypeScript, TOML, Kotlin and Swift are
-  not among the syntaxes, and the seven bundled themes are the only choices.
+- Code is colored with syntect's bundled syntaxes; TypeScript, TOML, Kotlin and Swift are not among
+  them. The eighteen bundled themes are the only choices; there is no theme file of your own.
 - Only tested on one output at scale 1.

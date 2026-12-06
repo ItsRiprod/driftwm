@@ -260,6 +260,7 @@ impl DriftWm {
         } else {
             self.clear_error(ErrorSource::Config);
         }
+        self.annotation_config_reloaded();
         self.mark_all_dirty();
         tracing::info!("Config reloaded");
     }

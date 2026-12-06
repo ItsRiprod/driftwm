@@ -8,19 +8,30 @@ dl = {}
 function dl.config(options) end
 
 ---@class driftly.Config
----@field whiteboard? driftly.Whiteboard The whiteboard's settings, read once when the daemon starts
+---@field whiteboard? driftly.Whiteboard The whiteboard's settings, applied on save
 ---@field [string] any
 
 ---@alias driftly.Color string A palette name or "#rrggbb" / "#rrggbbaa"
 
 ---@alias driftly.CodeTheme
----| '"ocean_dark"' # base16 Ocean, dark (the default)
----| '"eighties_dark"' # base16 Eighties, dark
----| '"mocha_dark"' # base16 Mocha, dark
----| '"ocean_light"' # base16 Ocean, light
----| '"inspired_github"' # InspiredGitHub, light
----| '"solarized_dark"' # Solarized, dark
----| '"solarized_light"' # Solarized, light
+---| '"coldark_dark"' # Coldark Dark, panel #111b27 (navy black)
+---| '"carbonfox"' # Carbonfox, panel #161616 (near black)
+---| '"rose_pine"' # Rosé Pine, panel #191724
+---| '"tokyo_night"' # Tokyo Night, panel #1a1b26
+---| '"gruvbox_dark_hard"' # Gruvbox Dark Hard, panel #1d2021
+---| '"catppuccin_mocha"' # Catppuccin Mocha, panel #1e1e2e
+---| '"kanagawa"' # Kanagawa, panel #1f1f28
+---| '"monokai"' # Monokai Extended, panel #222222
+---| '"dracula"' # Dracula, panel #282a36
+---| '"one_half_dark"' # One Half Dark, panel #282c34
+---| '"ocean_dark"' # base16 Ocean, panel #2b303b (the default)
+---| '"eighties_dark"' # base16 Eighties, panel #2d2d2d
+---| '"nord"' # Nord, panel #2e3440
+---| '"mocha_dark"' # base16 Mocha, panel #3b3228
+---| '"solarized_dark"' # Solarized Dark, panel #002b36
+---| '"solarized_light"' # Solarized Light, panel #fdf6e3
+---| '"ocean_light"' # base16 Ocean Light, panel #eff1f5
+---| '"inspired_github"' # InspiredGitHub, panel #ffffff
 
 ---@alias driftly.Route
 ---| '"straight"' # A straight line (the default)

@@ -47,7 +47,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 driftly-core = { path = "driftly/crates/driftly-core" }
 driftly-config = { path = "driftly/crates/driftly-config" }
 serde_path_to_error = "0.1"
-syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "plist-load", "regex-fancy"] }
 sd-notify = "0.4"
 tracy-client = { version = "0.18.4", default-features = false, optional = true }
 

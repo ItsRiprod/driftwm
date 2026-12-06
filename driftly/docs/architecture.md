@@ -56,10 +56,13 @@ compositor). Nothing reads TOML at runtime.
 - the compositor gets the table without `whiteboard` and deserializes it into driftwm's existing
   `ConfigFile` (`src/config/toml.rs`), so every driftwm option keeps its meaning and its
   `deny_unknown_fields` checks. Bindings are checked with driftwm's own parsers first
-- the daemon reads only the `whiteboard` table, once at startup; annotation settings reach the
-  compositor over IPC as before
+- the daemon reads only the `whiteboard` table, at startup and again on every `config_reloaded`
+  event; annotation settings reach the compositor over IPC as before. A reload whose `whiteboard`
+  table is wrong keeps the running settings and shows the error first in `status` warnings until a
+  reload succeeds; a wrong table at startup runs on the built-in settings the same way
 - `config_watch` watches every loaded file with inotify and calls driftwm's `reload_config` when
-  one changes. A failed reload keeps the running config and shows the error in the error bar; a
+  one changes. A reload that applies sends `config_reloaded` to the subscribed daemon, so the
+  whiteboard follows the same save without a watcher of its own. A failed reload keeps the running config and shows the error in the error bar; a
   failed load at startup runs on driftwm's defaults and shows the error, so a bad file never stops
   the session
 - `driftly binds` prints the bindings as JSON for the `mod+slash` cheatsheet and the menu
@@ -162,7 +165,7 @@ Events, each a line `{"Annotation": ...}`: `picked { token, picked }`, `pick_can
 `close-window` runs with the pointer over an annotation,
 `changed { changes: [{ id, shape }] }` at the end of a drag or reshape (one event for every item
 the drag moved), `edited { id, text }` when typing ends, `workspace { name }` when a bar
-activates a workspace.
+activates a workspace, `config_reloaded` when a changed `driftly.lua` has been applied.
 The token lets the daemon ignore the cancellation of a pick it has already replaced.
 
 Stand-ins (`src/driftly/annotations/standins.rs`, served from `ipc.rs`):
@@ -249,8 +252,10 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
   (`src/driftly/annotations/highlight.rs`, pure-Rust regex, bundled grammars and themes), each
   body line's colors set as cosmic-text attribute spans; the grammars load once on a worker thread
   at startup and code draws in the theme's foreground until they land, then the view rebuilds
-  because readiness is part of its cache key. The bundled themes are small and load on first use,
-  so the panel is in its theme from the first frame
+  because readiness is part of its cache key. A theme is either one of syntect's (from its theme
+  dump) or a `.tmTheme` under `src/driftly/annotations/themes/` (built in with `include_bytes!`,
+  parsed with syntect's `plist-load`); each is parsed the first time it is drawn and kept, so the
+  panel is in its theme from the first frame and unused themes cost nothing
 - the theme is `CodeTheme` (`driftly-core` protocol), read from `whiteboard.code_theme` and sent in
   `ui`; `Texts` holds it and puts it in each view's cache key, so a new theme rebuilds every note
   that is not being typed in
@@ -393,7 +398,7 @@ windows sit inside a frame (see Tiling above), draws the badge and answers `view
 - `space send`, `space move` and `space tile` resolve the frame and the focused window here and
   forward as `send`, `shove` and `grid`; the daemon places no window itself and keeps no layout
   state. It sends the `whiteboard` table's `auto_tile`, `space_gap` and `frame_padding` as
-  `tiling` once at startup
+  `tiling` at startup and after each config reload, together with `ui`
 - with `focus_warps_pointer` the compositor moves the pointer to the focused window after an IPC
   `Move` or `Resize` of it and after a tiling placement, so the pointer stays with a window the
   layout moves; a warp only leaves

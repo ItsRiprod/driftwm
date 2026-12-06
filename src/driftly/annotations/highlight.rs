@@ -1,5 +1,7 @@
+use std::collections::HashMap;
+use std::io::Cursor;
 use std::ops::Range;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use driftly_core::protocol::CodeTheme;
 use syntect::easy::HighlightLines;
@@ -8,7 +10,7 @@ use syntect::parsing::{SyntaxReference, SyntaxSet};
 
 pub type Spans = Vec<(Range<usize>, [u8; 4])>;
 
-static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
+static THEMES: LazyLock<Mutex<HashMap<CodeTheme, Arc<Theme>>>> = LazyLock::new(Default::default);
 
 // deserializing the bundled grammars takes long enough to stall a frame, so
 // it runs once on a worker thread and code renders uncolored until it lands
@@ -30,17 +32,63 @@ pub fn ready() -> bool {
     SYNTAXES.get().is_some()
 }
 
-fn theme(code: CodeTheme) -> &'static Theme {
-    let name = match code {
-        CodeTheme::OceanDark => "base16-ocean.dark",
-        CodeTheme::EightiesDark => "base16-eighties.dark",
-        CodeTheme::MochaDark => "base16-mocha.dark",
-        CodeTheme::OceanLight => "base16-ocean.light",
-        CodeTheme::InspiredGithub => "InspiredGitHub",
-        CodeTheme::SolarizedDark => "Solarized (dark)",
-        CodeTheme::SolarizedLight => "Solarized (light)",
+enum Source {
+    Bundled(&'static str),
+    File(&'static [u8]),
+}
+
+fn source(code: CodeTheme) -> Source {
+    match code {
+        CodeTheme::OceanDark => Source::Bundled("base16-ocean.dark"),
+        CodeTheme::EightiesDark => Source::Bundled("base16-eighties.dark"),
+        CodeTheme::MochaDark => Source::Bundled("base16-mocha.dark"),
+        CodeTheme::OceanLight => Source::Bundled("base16-ocean.light"),
+        CodeTheme::InspiredGithub => Source::Bundled("InspiredGitHub"),
+        CodeTheme::SolarizedDark => Source::Bundled("Solarized (dark)"),
+        CodeTheme::SolarizedLight => Source::Bundled("Solarized (light)"),
+        CodeTheme::Carbonfox => Source::File(include_bytes!("themes/carbonfox.tmTheme")),
+        CodeTheme::ColdarkDark => Source::File(include_bytes!("themes/coldark_dark.tmTheme")),
+        CodeTheme::TokyoNight => Source::File(include_bytes!("themes/tokyo_night.tmTheme")),
+        CodeTheme::RosePine => Source::File(include_bytes!("themes/rose_pine.tmTheme")),
+        CodeTheme::GruvboxDarkHard => {
+            Source::File(include_bytes!("themes/gruvbox_dark_hard.tmTheme"))
+        }
+        CodeTheme::CatppuccinMocha => {
+            Source::File(include_bytes!("themes/catppuccin_mocha.tmTheme"))
+        }
+        CodeTheme::Kanagawa => Source::File(include_bytes!("themes/kanagawa.tmTheme")),
+        CodeTheme::Monokai => Source::File(include_bytes!("themes/monokai.tmTheme")),
+        CodeTheme::Dracula => Source::File(include_bytes!("themes/dracula.tmTheme")),
+        CodeTheme::OneHalfDark => Source::File(include_bytes!("themes/one_half_dark.tmTheme")),
+        CodeTheme::Nord => Source::File(include_bytes!("themes/nord.tmTheme")),
+    }
+}
+
+fn load(code: CodeTheme) -> Theme {
+    let loaded = match source(code) {
+        Source::Bundled(name) => ThemeSet::load_defaults()
+            .themes
+            .remove(name)
+            .ok_or_else(|| format!("syntect does not bundle {name}")),
+        Source::File(bytes) => {
+            ThemeSet::load_from_reader(&mut Cursor::new(bytes)).map_err(|e| e.to_string())
+        }
     };
-    &THEMES.themes[name]
+    loaded.unwrap_or_else(|e| {
+        tracing::warn!("annotations: cannot load the {code:?} code theme: {e}");
+        Theme::default()
+    })
+}
+
+// a theme is parsed the first time it is drawn, so only the chosen one costs
+// startup time
+fn theme(code: CodeTheme) -> Arc<Theme> {
+    THEMES
+        .lock()
+        .unwrap()
+        .entry(code)
+        .or_insert_with(|| Arc::new(load(code)))
+        .clone()
 }
 
 fn rgba(color: Color) -> [u8; 4] {
@@ -72,7 +120,8 @@ pub fn spans<'a>(
     let Some(syntax) = syntax(set, lang, first) else {
         return Vec::new();
     };
-    let mut highlighter = HighlightLines::new(syntax, theme(code));
+    let theme = theme(code);
+    let mut highlighter = HighlightLines::new(syntax, &theme);
     let mut painted = Vec::new();
     for line in lines {
         let terminated = format!("{line}\n");
@@ -97,15 +146,18 @@ pub fn spans<'a>(
 mod tests {
     use super::*;
 
-    const EVERY: [CodeTheme; 7] = [
-        CodeTheme::OceanDark,
-        CodeTheme::EightiesDark,
-        CodeTheme::MochaDark,
-        CodeTheme::OceanLight,
-        CodeTheme::InspiredGithub,
-        CodeTheme::SolarizedDark,
-        CodeTheme::SolarizedLight,
-    ];
+    fn every() -> Vec<CodeTheme> {
+        let error = serde_json::from_value::<CodeTheme>(serde_json::json!(""))
+            .unwrap_err()
+            .to_string();
+        let (_, expected) = error.split_once("expected").unwrap();
+        expected
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(|name| serde_json::from_value(serde_json::json!(name)).unwrap())
+            .collect()
+    }
 
     fn loaded_now() {
         SYNTAXES.get_or_init(SyntaxSet::load_defaults_newlines);
@@ -145,8 +197,15 @@ mod tests {
 
     #[test]
     fn every_theme_is_bundled_and_sets_its_own_panel_and_ink() {
-        for code in EVERY {
-            let settings = &theme(code).settings;
+        loaded_now();
+        let themes = every();
+        assert!(themes.contains(&CodeTheme::Nord), "{themes:?}");
+        let lines = ["fn main() {", "    let x = \"hi\"; // note", "}"];
+        for code in themes {
+            let painted = spans(code, Some("rust"), lines.iter().copied());
+            assert!(colors(&painted).len() >= 3, "{code:?}: {painted:?}");
+            let theme = theme(code);
+            let settings = &theme.settings;
             assert!(
                 settings.background.is_some() && settings.foreground.is_some(),
                 "{code:?}"
@@ -154,5 +213,6 @@ mod tests {
             assert_ne!(background(code), foreground(code), "{code:?}");
         }
         assert_eq!(background(CodeTheme::OceanDark), [43, 48, 59, 255]);
+        assert_eq!(background(CodeTheme::Carbonfox), [22, 22, 22, 255]);
     }
 }
