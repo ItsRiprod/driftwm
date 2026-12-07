@@ -19,6 +19,8 @@ mod input_backend;
 mod real;
 mod server;
 
+#[path = "../driftly/tests/activation.rs"]
+mod activation;
 #[path = "../driftly/tests/annotations.rs"]
 mod annotations;
 mod auto_navigate_click;
@@ -64,6 +66,8 @@ mod layer_destroy_focus;
 mod layer_frame_gating;
 mod layer_popup_focus;
 mod layer_resize;
+#[path = "../driftly/tests/lua_types.rs"]
+mod lua_types;
 mod opacity;
 mod outer_gap;
 mod pass_mouse;
@@ -99,6 +103,8 @@ mod tiling;
 mod trackpad_send_events;
 mod translucent_fullscreen;
 mod virtual_keyboard;
+#[path = "../driftly/tests/virtual_pointer.rs"]
+mod virtual_pointer;
 mod window_animation;
 mod window_mode;
 mod window_opening;

@@ -394,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_stores_geometry_from_the_frame_corner_and_pastes_back_where_it_was() {
+    fn a_saved_frame_stores_geometry_from_its_corner_and_pastes_back_where_it_was() {
         let original = board(vec![
             rect(40, 1100.0, 1000.0),
             frame(7),
@@ -417,7 +417,7 @@ mod tests {
         assert_eq!(
             snapshot.board.objects[0].shape.slot(),
             None,
-            "a saved frame is no space"
+            "a saved frame keeps no number"
         );
         assert_eq!(
             snapshot.board.objects[1].shape.bounds(),

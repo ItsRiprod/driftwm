@@ -6,7 +6,6 @@ dl.on("driftly.start", function()
   dl.exec_cmd("driftly daemon")
 end)
 
-dl.bind("MOD + ALT + space", driftly("menu"), { description = "Whiteboard: menu (tools, boards, spaces, sessions)" })
 dl.bind("MOD + ALT + n", driftly("note"), { description = "Whiteboard: note at the pointer, start typing" })
 dl.bind("MOD + ALT + SHIFT + n", driftly("note --sticky"), { description = "Whiteboard: sticky note at the pointer" })
 dl.bind("MOD + ALT + t", driftly("edit"), { description = "Whiteboard: type into the selected note, title or label" })
@@ -54,5 +53,3 @@ dl.bind("MOD + ALT + l", driftly("toggle lock"), { description = "Recording: ann
 dl.bind("MOD + ALT + h", driftly("toggle hide"), { description = "Recording: hide or show every annotation" })
 dl.bind("MOD + ALT + Home", driftly("fit"), { description = "Recording: move the view to the whole board" })
 dl.bind("MOD + ALT + SHIFT + Home", driftly("fit selected"), { description = "Recording: move the view to the selection" })
-dl.bind("MOD + ALT + SHIFT + s", driftly("session save"), { description = "Session: save the selected frame" })
-dl.bind("MOD + ALT + Return", driftly("session launch"), { description = "Session: launch every placeholder in this space" })

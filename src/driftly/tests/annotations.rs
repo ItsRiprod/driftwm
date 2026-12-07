@@ -979,7 +979,7 @@ fn a_numbered_frame_wears_its_number_on_a_badge() {
 
     fonts();
     let _gl = super::gl::lock();
-    let Some(renderer) = super::gl::surfaceless_renderer("space badge") else {
+    let Some(renderer) = super::gl::surfaceless_renderer("number badge") else {
         return;
     };
     let mut f = Fixture::new();

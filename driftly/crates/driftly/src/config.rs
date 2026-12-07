@@ -238,79 +238,230 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde::Serialize;
-    use serde::de::DeserializeOwned;
-    use serde_json::json;
+    use serde_json::{Map, json};
 
-    const TYPES: &str = include_str!("../../../types/dl.lua");
-
-    fn annotated(tag: &str, prefix: &str) -> Vec<&'static str> {
-        TYPES
-            .lines()
-            .skip_while(|line| *line != tag)
-            .skip(1)
-            .map_while(|line| line.strip_prefix(prefix))
-            .collect()
-    }
-
-    fn fields(class: &str) -> Vec<String> {
-        let mut names: Vec<String> = annotated(&format!("---@class {class}"), "---@field ")
-            .into_iter()
-            .filter_map(|field| field.split_whitespace().next())
-            .map(|name| name.trim_end_matches('?').to_string())
-            .collect();
-        names.sort();
-        names
-    }
-
-    fn literals(alias: &str) -> Vec<String> {
-        let mut names: Vec<String> = annotated(&format!("---@alias {alias}"), "---| '\"")
-            .into_iter()
-            .filter_map(|literal| literal.split('"').next())
-            .map(str::to_string)
-            .collect();
-        names.sort();
-        names
-    }
-
-    fn keys(value: impl Serialize) -> Vec<String> {
-        let mut names: Vec<String> = serde_json::to_value(value)
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
-        names.sort();
-        names
-    }
-
-    fn variants<T: DeserializeOwned>() -> Vec<String> {
-        let error = serde_json::from_value::<T>(json!(""))
-            .err()
-            .unwrap()
-            .to_string();
-        let (_, expected) = error.split_once("expected").unwrap();
-        let mut names: Vec<String> = expected
-            .split('`')
-            .skip(1)
-            .step_by(2)
-            .map(str::to_string)
-            .collect();
-        names.sort();
-        names
-    }
+    const TYPES_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../types/whiteboard.lua");
+    const REGENERATE: &str = "UPDATE_LUA_TYPES=1 cargo test lua_types_are_up_to_date";
+    const BOGUS: &str = "zz_probe";
+    const DOCS: [(&str, &str); 20] = [
+        ("code_theme", "Colors fenced code blocks, panel included"),
+        (
+            "defaults",
+            "What new marks, notes, arrows and frames start with",
+        ),
+        ("defaults.arrow", "An arrow's color"),
+        (
+            "defaults.auto_tile",
+            "Tile windows into a frame they are sent to",
+        ),
+        ("defaults.frame", "A frame's color"),
+        (
+            "defaults.frame_padding",
+            "Space inside a frame when tiling: 0 to 1000",
+        ),
+        ("defaults.highlighter_opacity", "0.05 to 1"),
+        ("defaults.highlighter_width", "0.5 to 64"),
+        ("defaults.mark", "A box, ellipse or underline's color"),
+        ("defaults.note", "A note's color"),
+        ("defaults.note_size", "A note's text size"),
+        ("defaults.route", "An arrow's path"),
+        ("defaults.space_gap", "Gap between tiled windows: 0 to 1000"),
+        ("defaults.sticky", "A sticky note's color"),
+        ("defaults.title_size", "A frame title's text size: 6 to 100"),
+        ("defaults.width", "A stroke's width"),
+        (
+            "palette",
+            "Color names to \"#rrggbb\" or \"#rrggbbaa\"; renames, overrides or adds entries",
+        ),
+        (
+            "scale",
+            "Multiplies every font, stroke and handle: 0.25 to 8",
+        ),
+        ("sizes", "Text size names to 6 to 100"),
+        ("widths", "Stroke width names to 0.5 to 64"),
+    ];
 
     #[test]
-    fn the_lua_types_name_every_whiteboard_option_and_choice() {
-        assert_eq!(fields("driftly.Whiteboard"), keys(File::default()));
-        assert_eq!(
-            fields("driftly.WhiteboardDefaults"),
-            keys(Defaults::default())
+    fn lua_types_are_up_to_date() {
+        let rendered = lua_types();
+        if std::env::var_os("UPDATE_LUA_TYPES").is_some() {
+            std::fs::write(TYPES_PATH, &rendered).expect("write driftly/types/whiteboard.lua");
+            return;
+        }
+        let current = std::fs::read_to_string(TYPES_PATH).unwrap_or_default();
+        assert!(
+            rendered == current,
+            "driftly/types/whiteboard.lua is out of date with the whiteboard config.\n\
+             Regenerate with:\n    {REGENERATE}"
         );
-        assert_eq!(literals("driftly.CodeTheme"), variants::<CodeTheme>());
-        assert_eq!(literals("driftly.Route"), variants::<Route>());
-        assert!(variants::<CodeTheme>().len() > 1);
+    }
+
+    fn lua_types() -> String {
+        let mut aliases = vec![
+            alias(
+                "driftly.Color",
+                "A palette name or \"#rrggbb\" / \"#rrggbbaa\"",
+                PALETTE
+                    .iter()
+                    .map(|(name, hex)| (name.to_string(), hex.to_string())),
+            ),
+            alias(
+                "driftly.Width",
+                "A width name or a number from 0.5 to 64, as text",
+                WIDTHS
+                    .iter()
+                    .map(|(name, px)| (name.to_string(), px.to_string())),
+            ),
+            alias(
+                "driftly.TextSize",
+                "A size name or a number from 6 to 100, as text",
+                SIZES
+                    .iter()
+                    .map(|(name, px)| (name.to_string(), px.to_string())),
+            ),
+        ];
+        let mut classes = Vec::new();
+        let root = serde_json::to_value(File::default()).unwrap();
+        class(
+            "driftly.Whiteboard",
+            &[],
+            root.as_object().unwrap(),
+            &mut classes,
+            &mut aliases,
+        );
+        let mut documented: Vec<&str> = DOCS.iter().map(|(key, _)| *key).collect();
+        documented.retain(|key| at_path(&root, key).is_none());
+        assert!(
+            documented.is_empty(),
+            "DOCS names fields that do not exist: {documented:?}"
+        );
+        let mut out = String::from("---@meta\n\n");
+        for block in aliases.iter().chain(classes.iter().rev()) {
+            out.push_str(block);
+            out.push('\n');
+        }
+        format!("{}\n", out.trim_end())
+    }
+
+    fn class(
+        name: &str,
+        path: &[&str],
+        fields: &Map<String, Value>,
+        classes: &mut Vec<String>,
+        aliases: &mut Vec<String>,
+    ) {
+        let mut lines = format!("---@class {name}\n");
+        for (key, default) in fields {
+            let here: Vec<&str> = path.iter().copied().chain([key.as_str()]).collect();
+            let dotted = here.join(".");
+            let doc = DOCS
+                .iter()
+                .find(|(k, _)| *k == dotted)
+                .unwrap_or_else(|| panic!("whiteboard.{dotted} has no entry in DOCS"))
+                .1;
+            let (ty, shown) = match default {
+                Value::Object(map) if !map.is_empty() => {
+                    let nested = format!("{name}{}", pascal(key));
+                    class(&nested, &here, map, classes, aliases);
+                    (nested, None)
+                }
+                Value::Object(_) => (map_type(&here), None),
+                Value::Bool(_) => ("boolean".into(), Some(default.to_string())),
+                Value::Number(n) if n.is_f64() => ("number".into(), Some(default.to_string())),
+                Value::Number(_) => ("integer".into(), Some(default.to_string())),
+                Value::String(text) => (
+                    string_type(&here, key, text, aliases),
+                    Some(default.to_string()),
+                ),
+                other => panic!("whiteboard.{dotted} has no Lua type for {other}"),
+            };
+            let doc = match shown {
+                Some(shown) => format!("{doc} (default {shown})"),
+                None => doc.to_string(),
+            };
+            lines.push_str(&format!("---@field {key}? {ty} {doc}\n"));
+        }
+        classes.push(lines);
+    }
+
+    fn at_path<'a>(value: &'a Value, dotted: &str) -> Option<&'a Value> {
+        dotted
+            .split('.')
+            .try_fold(value, |value, key| value.get(key))
+    }
+
+    fn string_type(path: &[&str], key: &str, default: &str, aliases: &mut Vec<String>) -> String {
+        let error = Config::parse(at(path, json!(BOGUS)))
+            .err()
+            .unwrap_or_default();
+        if let Some((_, expected)) = error
+            .split_once(&format!("unknown variant `{BOGUS}`"))
+            .and_then(|(_, tail)| tail.split_once("expected"))
+        {
+            let name = format!("driftly.{}", pascal(key));
+            let variants = expected.split('`').skip(1).step_by(2).map(|variant| {
+                let note = if variant == default {
+                    "the default"
+                } else {
+                    ""
+                };
+                (variant.to_string(), note.to_string())
+            });
+            aliases.push(alias(&name, "", variants));
+            return name;
+        }
+        let accepts = |text: &str| Config::parse(at(path, json!(text))).is_ok();
+        if accepts("#000000") {
+            "driftly.Color".into()
+        } else if accepts("100") {
+            "driftly.TextSize".into()
+        } else if accepts("0.5") {
+            "driftly.Width".into()
+        } else {
+            "string".into()
+        }
+    }
+
+    fn map_type(path: &[&str]) -> String {
+        let value = [(json!(8.0), "number"), (json!("#000000"), "string")]
+            .into_iter()
+            .find(|(sample, _)| Config::parse(at(path, json!({ BOGUS: sample }))).is_ok())
+            .map(|(_, ty)| ty)
+            .unwrap_or_else(|| panic!("whiteboard.{} takes no known value", path.join(".")));
+        format!("table<string, {value}>")
+    }
+
+    fn at(path: &[&str], value: Value) -> Value {
+        path.iter()
+            .rev()
+            .fold(value, |inner, key| json!({ *key: inner }))
+    }
+
+    fn alias(name: &str, open: &str, choices: impl Iterator<Item = (String, String)>) -> String {
+        let mut out = format!("---@alias {name}\n");
+        for (choice, note) in choices {
+            out.push_str(&format!("---| '\"{choice}\"'"));
+            if !note.is_empty() {
+                out.push_str(&format!(" # {note}"));
+            }
+            out.push('\n');
+        }
+        if !open.is_empty() {
+            out.push_str(&format!("---| string # {open}\n"));
+        }
+        out
+    }
+
+    fn pascal(name: &str) -> String {
+        name.split('_')
+            .map(|part| {
+                let mut chars = part.chars();
+                chars
+                    .next()
+                    .map(|c| c.to_ascii_uppercase().to_string() + chars.as_str())
+                    .unwrap_or_default()
+            })
+            .collect()
     }
 
     #[test]

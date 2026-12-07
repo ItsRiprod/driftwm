@@ -788,7 +788,7 @@ impl ForeignToplevelHandler for DriftWm {
         let window = self.window_for_surface(&wl_surface);
         if let Some(window) = window {
             self.focus_warp_crosses = true;
-            self.activate_window_output_local(&window);
+            self.activate_window_on_active_output(&window);
         }
     }
 

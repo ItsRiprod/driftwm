@@ -13,20 +13,20 @@ use serde_json::{Value, json};
 
 use crate::board::{Binding, Board, Object, Placement, SavedWindow, Snapshot, Store, valid_name};
 use crate::command::{
-    ArrowArgs, BoardAction, Command, FitTarget, Flag, Geometry, LayerArg, MarkArgs, NoteArgs,
-    Reply, SessionAction, SetArgs, SpaceAction, SpaceTarget, Switch, Target, flip,
+    ArrowArgs, BoardAction, Command, FitTarget, Flag, FrameAction, FrameTarget, Geometry, LayerArg,
+    MarkArgs, NoteArgs, Reply, SetArgs, Switch, Target, flip,
 };
 use crate::compositor::{Compositor, StateInfo, WindowInfo};
 use crate::config::Config;
 use crate::daemon::Responder;
+use crate::frame::{self, Frame, View};
 use crate::history::{History, Placeholder};
 use crate::snapshot::{self, Resolution};
-use crate::space::{self, Space, View};
 
 const DUPLICATE_OFFSET: f64 = 24.0;
 const FIT_MARGIN: f64 = 80.0;
 const DEFAULT_BOARD: &str = "default";
-const SPACE_SPACING: f64 = 200.0;
+const FRAME_SPACING: f64 = 200.0;
 
 #[derive(Default)]
 struct Pen {
@@ -78,7 +78,7 @@ struct Pending {
 
 #[derive(Clone, Copy)]
 struct Jump {
-    space: Id,
+    frame: Id,
     before: (Point, f64),
     landed: (Point, f64),
 }
@@ -89,13 +89,14 @@ pub struct Session {
     warnings: Vec<String>,
     compositor: Compositor,
     store: Store<Board>,
-    sessions: Store<Snapshot>,
+    saved: Store<Snapshot>,
     board: Board,
     name: String,
     selection: Vec<Id>,
     pen: Pen,
     history: History,
     pending: Option<Pending>,
+    naming: Option<(Id, Responder)>,
     next_token: u64,
     windows: Vec<WindowInfo>,
     dirty: bool,
@@ -273,7 +274,7 @@ fn hint(action: &Action) -> &'static str {
         Action::Select => "Click an annotation to select it  ·  Esc cancels",
         Action::Remove => "Click an annotation to delete it  ·  Esc cancels",
         Action::Attach(_) => "Click the window to attach to  ·  Esc cancels",
-        Action::Paste(_) => "Click where the session goes, or press Enter  ·  Esc cancels",
+        Action::Paste(_) => "Click where the frame goes, or press Enter  ·  Esc cancels",
     }
 }
 
@@ -296,13 +297,14 @@ impl Session {
             warnings: Vec::new(),
             compositor,
             store: Store::new(crate::paths::boards_dir()),
-            sessions: Store::new(crate::paths::sessions_dir()),
+            saved: Store::new(crate::paths::saved_frames_dir()),
             board: Board::default(),
             name: String::new(),
             selection: Vec::new(),
             pen: Pen::default(),
             history: History::default(),
             pending: None,
+            naming: None,
             next_token: 1,
             windows: Vec::new(),
             dirty: false,
@@ -485,7 +487,7 @@ impl Session {
 
     fn mirror(&mut self) {
         for slot in 1..=SLOTS {
-            let wanted = match self.board.space(slot).map(|object| object.id) {
+            let wanted = match self.board.numbered(slot).map(|object| object.id) {
                 Some(id) => match self.frame_rect(id) {
                     Ok(rect) => Some(tiling::center(&rect).map(|v| v.round() as i64)),
                     Err(_) => continue,
@@ -504,7 +506,7 @@ impl Session {
             match self.compositor.driftwm(&request) {
                 Ok(_) => *known = wanted,
                 Err(error) => {
-                    let warning = format!("cannot sync bookmark {slot} with its space: {error}");
+                    let warning = format!("cannot sync bookmark {slot} with its frame: {error}");
                     if !self.warnings.contains(&warning) {
                         self.warnings.push(warning);
                     }
@@ -975,6 +977,18 @@ impl Session {
     }
 
     fn edited(&mut self, id: Id, text: String) -> Result<(), String> {
+        let applied = self.apply_edit(id, text);
+        if let Some((_, reply)) = self.naming.take_if(|(naming, _)| *naming == id) {
+            let saved = applied
+                .clone()
+                .and_then(|()| self.refresh())
+                .and_then(|()| self.store_frame(id));
+            respond(&reply, saved);
+        }
+        applied
+    }
+
+    fn apply_edit(&mut self, id: Id, text: String) -> Result<(), String> {
         let fresh = self.fresh.take_if(|fresh| *fresh == id).is_some();
         let Some(object) = self.board.object(id) else {
             return Ok(());
@@ -1507,7 +1521,7 @@ impl Session {
             }
             Command::Flag { flag, switch } => self.flag(flag, switch).map(Some),
             Command::Fit { what } => self.fit(what).map(Some),
-            Command::Space { action } => self.space(action).map(Some),
+            Command::Frame { action } => self.frame(action, reply),
             Command::Select { target: None } => {
                 self.unlocked()?;
                 let mode = PickMode::Target {
@@ -1602,7 +1616,6 @@ impl Session {
                 Ok(Some(json!({ "scale": scale })))
             }
             Command::Board { action } => self.board_command(action).map(Some),
-            Command::Session { action } => self.session_command(action, reply),
         }
     }
 
@@ -1665,115 +1678,120 @@ impl Session {
         Ok(())
     }
 
-    fn session_command(
-        &mut self,
-        action: SessionAction,
-        reply: &Responder,
-    ) -> Result<Option<Value>, String> {
-        match action {
-            SessionAction::Save { id, name, force } => self.session_save(id, name, force).map(Some),
-            SessionAction::List => Ok(Some(self.session_list())),
-            SessionAction::Delete { name } => {
-                self.snapshot(&name)?;
-                self.sessions.delete(&name)?;
-                Ok(Some(json!({ "deleted": name })))
-            }
-            SessionAction::Rename { from, to } => {
-                valid_name(&from, "session")?;
-                valid_name(&to, "session")?;
-                if !self.sessions.exists(&from) {
-                    return Err(format!("there is no session '{from}'"));
-                }
-                if self.sessions.exists(&to) {
-                    return Err(format!("the session '{to}' already exists"));
-                }
-                self.sessions.rename(&from, &to)?;
-                Ok(Some(json!({ "renamed": from, "to": to })))
-            }
-            SessionAction::Paste { name, at } => {
-                let snapshot = self.snapshot(&name)?;
-                match at {
-                    Some(at) => self.paste(&snapshot, at).map(Some),
-                    None => {
-                        let size = snapshot.size;
-                        let mode = PickMode::Place { size };
-                        self.pick(Action::Paste(Box::new(snapshot)), mode, reply.clone());
-                        Ok(None)
-                    }
-                }
-            }
-            SessionAction::Launch { target } => self.launch(target).map(Some),
+    fn saved_name(&self, name: &str) -> Result<(), String> {
+        valid_name(name, "saved frame")?;
+        if !self.saved.exists(name) {
+            return Err(format!("there is no saved frame '{name}'"));
         }
+        Ok(())
     }
 
-    fn snapshot(&self, name: &str) -> Result<Snapshot, String> {
-        valid_name(name, "session")?;
-        if !self.sessions.exists(name) {
-            return Err(format!("there is no session '{name}'"));
-        }
-        match self.sessions.load(name) {
+    fn saved_frame(&self, name: &str) -> Result<Snapshot, String> {
+        self.saved_name(name)?;
+        match self.saved.load(name) {
             (snapshot, None) => Ok(snapshot),
             (_, Some(warning)) => Err(warning),
         }
     }
 
-    fn session_save(
-        &mut self,
-        id: Option<Id>,
-        name: Option<String>,
-        force: bool,
-    ) -> Result<Value, String> {
+    fn chosen_frame(&mut self, id: Option<Id>) -> Result<Id, String> {
         let id = match (id, &self.selection[..]) {
-            (Some(id), _) => id,
-            (None, [id]) => *id,
+            (Some(id), _) | (None, &[id]) => id,
             (None, []) => {
-                self.unlocked()?;
-                return Err("select the frame to save, or name its id".into());
+                let view = self.view()?;
+                self.home(&view, None)
+                    .filter(|frame| frame.rect.contains(view.center()))
+                    .map(|frame| frame.id)
+                    .ok_or("select a frame or go into one first")?
             }
             (None, many) => {
                 return Err(format!(
-                    "session save takes one frame; {} are selected",
+                    "{} annotations are selected; select one frame",
                     many.len()
                 ));
             }
         };
-        let title = match self.board.object(id).map(|object| &object.shape) {
-            None => return Err(format!("there is no annotation {id}")),
-            Some(Shape::Frame { title, .. }) => title.clone(),
-            Some(_) => return Err("only a frame can be saved as a session".into()),
-        };
-        let name = match name {
-            Some(name) => {
-                valid_name(&name, "session")?;
-                name
-            }
-            None if valid_name(&title, "session").is_ok() => title,
-            None if title.is_empty() => {
-                return Err("the frame has no title to name the session; pass --name NAME".into());
-            }
-            None => {
-                return Err(format!(
-                    "the frame's title '{title}' cannot name a session file (use letters, digits, '.', '_' or '-'); pass --name NAME"
-                ));
-            }
-        };
-        if self.sessions.exists(&name) && !force {
-            return Err(format!(
-                "the session '{name}' already exists; add --force to overwrite it"
-            ));
+        match self.board.object(id).map(|object| &object.shape) {
+            None => Err(format!("there is no annotation {id}")),
+            Some(Shape::Frame { .. }) => Ok(id),
+            Some(shape) => Err(format!("{} is not a frame", article_of(shape))),
         }
-        self.refresh()?;
+    }
+
+    fn save_frame(&mut self, id: Option<Id>, reply: &Responder) -> Result<Option<Value>, String> {
+        let id = self.chosen_frame(id)?;
+        if self.frame_title(id).trim().is_empty() {
+            self.compositor.request(&Request::Edit { id: Some(id) })?;
+            if let Some((_, waiting)) = self.naming.replace((id, reply.clone())) {
+                respond(&waiting, Err("cancelled".into()));
+            }
+            return Ok(None);
+        }
+        self.store_frame(id).map(Some)
+    }
+
+    fn frame_title(&self, id: Id) -> String {
+        self.board
+            .object(id)
+            .and_then(|object| object.shape.text())
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn store_frame(&mut self, id: Id) -> Result<Value, String> {
+        let name = self.frame_title(id);
+        if name.trim().is_empty() {
+            return Err("the frame was not saved: it has no title".into());
+        }
+        valid_name(&name, "saved frame")?;
         let area = self.frame_rect(id)?;
         let windows = self.members(id, &area)?;
         let resolution = self.resolution()?;
         let snapshot = snapshot::capture(&self.board, id, area, &resolution, &windows);
-        self.sessions.save(&name, &snapshot)?;
+        self.saved.save(&name, &snapshot)?;
         Ok(json!({
             "saved": name,
             "size": snapshot.size,
             "marks": snapshot.board.objects.len().saturating_sub(1),
             "windows": snapshot.windows.iter().map(|window| &window.app_id).collect::<Vec<_>>(),
         }))
+    }
+
+    fn paste_saved(
+        &mut self,
+        name: &str,
+        at: Option<Point>,
+        reply: &Responder,
+    ) -> Result<Option<Value>, String> {
+        let snapshot = self.saved_frame(name)?;
+        if let Some(at) = at {
+            return self.paste(&snapshot, at).map(Some);
+        }
+        let mode = PickMode::Place {
+            size: snapshot.size,
+        };
+        self.pick(Action::Paste(Box::new(snapshot)), mode, reply.clone());
+        Ok(None)
+    }
+
+    fn rename_saved(&mut self, from: &str, to: &str) -> Result<Value, String> {
+        let mut snapshot = self.saved_frame(from)?;
+        valid_name(to, "saved frame")?;
+        if self.saved.exists(to) {
+            return Err(format!("a saved frame is already titled '{to}'"));
+        }
+        if let Some(Shape::Frame { title, .. }) = snapshot
+            .board
+            .objects
+            .iter_mut()
+            .map(|object| &mut object.shape)
+            .find(|shape| matches!(shape, Shape::Frame { .. }))
+        {
+            *title = to.to_string();
+        }
+        self.saved.save(to, &snapshot)?;
+        self.saved.delete(from)?;
+        Ok(json!({ "renamed": from, "to": to }))
     }
 
     fn members(&mut self, id: Id, area: &Rect) -> Result<Vec<SavedWindow>, String> {
@@ -1857,22 +1875,6 @@ impl Session {
         Ok(resolution)
     }
 
-    fn session_list(&mut self) -> Value {
-        let mut listed = Vec::new();
-        for name in self.sessions.list() {
-            match self.sessions.load(&name) {
-                (snapshot, None) => listed.push(json!({
-                    "name": name,
-                    "size": snapshot.size,
-                    "marks": snapshot.board.objects.len().saturating_sub(1),
-                    "apps": snapshot.windows.iter().map(|window| &window.app_id).collect::<Vec<_>>(),
-                })),
-                (_, Some(warning)) => self.warnings.push(warning),
-            }
-        }
-        json!(listed)
-    }
-
     fn dismiss(&mut self, placeholders: &[Placeholder]) -> Result<(), String> {
         if placeholders.is_empty() {
             return Ok(());
@@ -1923,7 +1925,7 @@ impl Session {
             .find_map(|item| item.validate().err());
         if let Some(error) = invalid {
             self.dismiss(&placeholders)?;
-            return Err(format!("the session does not fit there: {error}"));
+            return Err(format!("the frame does not fit there: {error}"));
         }
         self.checkpoint();
         self.history.created(placeholders.clone());
@@ -1946,14 +1948,14 @@ impl Session {
         }))
     }
 
-    fn launch(&mut self, target: Option<SpaceTarget>) -> Result<Value, String> {
+    fn launch(&mut self, target: Option<FrameTarget>) -> Result<Value, String> {
         self.refresh()?;
-        let space = self.target_space(target)?;
+        let frame = self.target_frame(target)?;
         let dormant: Vec<u64> = self
             .windows
             .iter()
             .filter(|window| window.suspended)
-            .filter(|window| space.rect.contains(tiling::center(&window.rect())))
+            .filter(|window| frame.rect.contains(tiling::center(&window.rect())))
             .map(|window| window.id)
             .collect();
         let mut launched = Vec::new();
@@ -1965,8 +1967,8 @@ impl Session {
             }
         }
         Ok(json!({
-            "space": space.id,
-            "title": space.title,
+            "frame": frame.id,
+            "title": frame.title,
             "launched": launched,
             "failed": failed,
         }))
@@ -1978,7 +1980,7 @@ impl Session {
             .object(id)
             .ok_or_else(|| format!("there is no annotation {id}"))?;
         let Shape::Frame { rect, pad, .. } = &object.shape else {
-            return Err("only a frame is a space".into());
+            return Err(format!("annotation {id} is not a frame"));
         };
         let (rect, pad) = (*rect, *pad);
         if !object.around.is_empty() {
@@ -1990,21 +1992,21 @@ impl Session {
                 .map(WindowInfo::rect)
                 .reduce(|a, b| a.union(&b))
                 .map(|union| union.inflate(pad, pad))
-                .ok_or_else(|| format!("space {id} is not shown: its windows are closed"));
+                .ok_or_else(|| format!("frame {id} is not shown: its windows are closed"));
         }
         match &object.placement {
             Placement::Below | Placement::Above => Ok(rect),
             Placement::Attached(binding) => {
                 let window = binding
                     .window
-                    .ok_or_else(|| format!("space {id} is not shown: its window is closed"))?;
+                    .ok_or_else(|| format!("frame {id} is not shown: its window is closed"))?;
                 let window = self.window(window)?;
                 Ok(rect.translate(window.rect.x, window.rect.y))
             }
         }
     }
 
-    fn spaces(&mut self) -> Vec<Space> {
+    fn frames(&mut self) -> Vec<Frame> {
         let frames: Vec<(Id, Option<u8>, String)> = self
             .board
             .objects
@@ -2014,100 +2016,102 @@ impl Session {
                 _ => None,
             })
             .collect();
-        let spaces = frames
+        let frames = frames
             .into_iter()
-            .filter_map(|(id, slot, title)| {
-                Some(Space {
+            .filter_map(|(id, number, title)| {
+                Some(Frame {
                     id,
-                    slot,
+                    number,
                     title,
                     rect: self.frame_rect(id).ok()?,
                 })
             })
             .collect();
-        space::ordered(spaces)
+        frame::ordered(frames)
     }
 
-    fn space_of(&mut self, id: Id) -> Result<Space, String> {
+    fn frame_by_id(&mut self, id: Id) -> Result<Frame, String> {
         let rect = self.frame_rect(id)?;
-        let shape = &self.board.object(id).ok_or("the space is gone")?.shape;
-        Ok(Space {
+        let shape = &self.board.object(id).ok_or("the frame is gone")?.shape;
+        Ok(Frame {
             id,
-            slot: shape.slot(),
+            number: shape.slot(),
             title: shape.text().unwrap_or_default().to_string(),
             rect,
         })
     }
 
-    fn home(&mut self, view: &View, window: Option<&Rect>) -> Option<Space> {
-        if let Some(space) = window.and_then(|rect| self.frame_of(rect)) {
-            return Some(space);
+    fn home(&mut self, view: &View, window: Option<&Rect>) -> Option<Frame> {
+        if let Some(frame) = window.and_then(|rect| self.frame_of(rect)) {
+            return Some(frame);
         }
-        let mut spaces = self.spaces();
-        let last = self.jumps.get(&view.output).map(|jump| jump.space);
-        let index = space::current(&spaces, last, view.center())?;
-        Some(spaces.swap_remove(index))
+        let mut frames = self.frames();
+        let last = self.jumps.get(&view.output).map(|jump| jump.frame);
+        let index = frame::current(&frames, last, view.center())?;
+        Some(frames.swap_remove(index))
     }
 
-    fn frame_of(&mut self, rect: &Rect) -> Option<Space> {
-        self.spaces()
+    fn frame_of(&mut self, rect: &Rect) -> Option<Frame> {
+        self.frames()
             .into_iter()
-            .filter(|space| tiling::majority(&space.rect, rect))
+            .filter(|frame| tiling::majority(&frame.rect, rect))
             .min_by(|a, b| (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h)))
     }
 
     fn find(
         &mut self,
-        target: &SpaceTarget,
+        target: &FrameTarget,
         view: &View,
         window: Option<&Rect>,
         create: bool,
-    ) -> Result<Space, String> {
+    ) -> Result<Frame, String> {
         match target {
-            SpaceTarget::Here => self.home(view, window).ok_or_else(|| {
-                "there are no spaces; draw a frame or run: space assign N --view".into()
+            FrameTarget::Here => self.home(view, window).ok_or_else(|| {
+                "there are no frames; draw one or run: frame number N --view".into()
             }),
-            SpaceTarget::Toward(direction) => {
+            FrameTarget::Toward(direction) => {
                 let home = self.home(view, window);
                 let from = home
                     .as_ref()
-                    .map_or(view.center(), |space| tiling::center(&space.rect));
-                let mut others = self.spaces();
-                others.retain(|space| Some(space.id) != home.as_ref().map(|home| home.id));
-                let rects: Vec<Rect> = others.iter().map(|space| space.rect).collect();
-                let index = space::toward(from, *direction, &rects)
+                    .map_or(view.center(), |frame| tiling::center(&frame.rect));
+                let mut others = self.frames();
+                others.retain(|frame| Some(frame.id) != home.as_ref().map(|home| home.id));
+                let rects: Vec<Rect> = others.iter().map(|frame| frame.rect).collect();
+                let index = frame::toward(from, *direction, &rects)
                     .ok_or_else(|| format!("there is no frame {} this one", beside(*direction)))?;
                 Ok(others.swap_remove(index))
             }
-            SpaceTarget::Slot(slot) => match self.board.space(*slot).map(|object| object.id) {
-                Some(id) => self.space_of(id),
-                None => Err(format!(
-                    "no frame is space {slot}; make one with: space assign {slot}"
-                )),
-            },
-            SpaceTarget::Item(id) => self.space_of(*id),
-            SpaceTarget::Name(name) => {
-                let wanted = name.to_lowercase();
-                let known = self
-                    .spaces()
-                    .into_iter()
-                    .find(|space| space.title.to_lowercase() == wanted);
-                match known {
-                    Some(space) => Ok(space),
-                    None if create => self.create_space(name, view),
+            FrameTarget::Number(number) => {
+                match self.board.numbered(*number).map(|object| object.id) {
+                    Some(id) => self.frame_by_id(id),
                     None => Err(format!(
-                        "there is no space named '{name}'; add --create to make one"
+                        "no frame is number {number}; make one with: frame number {number}"
                     )),
                 }
             }
-            SpaceTarget::Next | SpaceTarget::Prev => {
-                let mut spaces = self.spaces();
-                let last = self.jumps.get(&view.output).map(|jump| jump.space);
-                let here = space::current(&spaces, last, view.center());
-                let forward = *target == SpaceTarget::Next;
-                let index = space::step(spaces.len(), here, forward)
-                    .ok_or("there are no spaces; draw a frame or run: space assign N --view")?;
-                Ok(spaces.swap_remove(index))
+            FrameTarget::Item(id) => self.frame_by_id(*id),
+            FrameTarget::Name(name) => {
+                let wanted = name.to_lowercase();
+                let known = self
+                    .frames()
+                    .into_iter()
+                    .find(|frame| frame.title.to_lowercase() == wanted);
+                match known {
+                    Some(frame) => Ok(frame),
+                    None if create => self.create_frame(name, view),
+                    None => Err(format!(
+                        "there is no frame titled '{name}'; add --create to make one"
+                    )),
+                }
+            }
+            FrameTarget::Next | FrameTarget::Prev => {
+                let mut frames = self.frames();
+                let last = self.jumps.get(&view.output).map(|jump| jump.frame);
+                let here = frame::current(&frames, last, view.center());
+                let forward = *target == FrameTarget::Next;
+                let index = frame::step(frames.len(), here, forward)
+                    .ok_or("there are no frames; draw one or run: frame number N --view")?;
+                Ok(frames.swap_remove(index))
             }
         }
     }
@@ -2145,30 +2149,30 @@ impl Session {
         })
     }
 
-    fn create_space(&mut self, name: &str, view: &View) -> Result<Space, String> {
+    fn create_frame(&mut self, name: &str, view: &View) -> Result<Frame, String> {
         let right = self
             .occupied()
             .iter()
             .map(Rect::right)
             .fold(f64::NEG_INFINITY, f64::max);
         let x = if right.is_finite() {
-            right + SPACE_SPACING
+            right + FRAME_SPACING
         } else {
             view.area.x
         };
         let rect = Rect::new(x.round(), view.area.y.round(), view.usable.w, view.usable.h);
         let id = self.insert(self.frame_object(rect, name.to_string(), None)?)?;
         self.sync()?;
-        self.space_of(id)
+        self.frame_by_id(id)
     }
 
-    fn visit(&mut self, view: &View, space: &Space, toggle: bool) -> Result<Value, String> {
-        let mut answer = json!({ "space": space.id, "slot": space.slot, "title": space.title });
+    fn visit(&mut self, view: &View, frame: &Frame, toggle: bool) -> Result<Value, String> {
+        let mut answer = json!({ "frame": frame.id, "number": frame.number, "title": frame.title });
         let here = self
             .jumps
             .get(&view.output)
             .copied()
-            .filter(|jump| jump.space == space.id && view.shows(jump.landed.0, jump.landed.1));
+            .filter(|jump| jump.frame == frame.id && view.shows(jump.landed.0, jump.landed.1));
         if let Some(jump) = here {
             answer["returned"] = json!(toggle);
             if toggle {
@@ -2179,15 +2183,15 @@ impl Session {
             }
             return Ok(answer);
         }
-        let fitted = self.fit_to(view, &space.rect, 0.0)?;
+        let fitted = self.fit_to(view, &frame.rect, 0.0)?;
         let landed = (
-            tiling::center(&space.rect),
+            tiling::center(&frame.rect),
             fitted["zoom"].as_f64().unwrap_or(view.zoom),
         );
         self.jumps.insert(
             view.output.clone(),
             Jump {
-                space: space.id,
+                frame: frame.id,
                 before: (view.center(), view.zoom),
                 landed,
             },
@@ -2199,19 +2203,19 @@ impl Session {
     }
 
     fn workspace(&mut self, name: &str) -> Result<(), String> {
-        let space = name
+        let frame = name
             .parse()
             .ok()
-            .and_then(|slot| self.board.space(slot))
+            .and_then(|slot| self.board.numbered(slot))
             .map(|object| object.id);
-        let Some(id) = space else {
+        let Some(id) = frame else {
             let action = json!({ "Action": format!("go-to-bookmark {name}") });
             return self.compositor.driftwm(&action).map(|_| ());
         };
         self.refresh()?;
         let view = self.view()?;
-        let space = self.space_of(id)?;
-        self.visit(&view, &space, false).map(|_| ())
+        let frame = self.frame_by_id(id)?;
+        self.visit(&view, &frame, false).map(|_| ())
     }
 
     fn inside_of(&self, rect: &Rect) -> Vec<WindowInfo> {
@@ -2223,36 +2227,36 @@ impl Session {
             .collect()
     }
 
-    fn send(&mut self, target: SpaceTarget, follow: bool, create: bool) -> Result<Value, String> {
+    fn send(&mut self, target: FrameTarget, follow: bool, create: bool) -> Result<Value, String> {
         let view = self.view()?;
         let window = self
             .windows
             .iter()
             .find(|window| window.is_focused && !window.is_widget)
             .cloned()
-            .ok_or("no window that can move is focused; a fullscreen, pinned or widget window cannot go into a space")?;
-        let space = self.find(&target, &view, Some(&window.rect()), create)?;
+            .ok_or("no window that can move is focused; a fullscreen, pinned or widget window cannot go into a frame")?;
+        let frame = self.find(&target, &view, Some(&window.rect()), create)?;
         let request = Request::Send {
             window: window.id,
-            frame: space.id,
+            frame: frame.id,
         };
         let Response::Placed { rect } = self.compositor.request(&request)? else {
             return Err("bad reply from driftwm".into());
         };
         let mut answer = json!({
-            "space": space.id,
+            "frame": frame.id,
             "window": window.id,
             "rect": [rect.x, -rect.y, rect.w, rect.h],
         });
         if follow {
-            answer["view"] = self.visit(&view, &space, false)?;
+            answer["view"] = self.visit(&view, &frame, false)?;
         }
         Ok(answer)
     }
 
-    fn target_space(&mut self, target: Option<SpaceTarget>) -> Result<Space, String> {
+    fn target_frame(&mut self, target: Option<FrameTarget>) -> Result<Frame, String> {
         let view = self.view()?;
-        self.find(&target.unwrap_or(SpaceTarget::Here), &view, None, false)
+        self.find(&target.unwrap_or(FrameTarget::Here), &view, None, false)
     }
 
     fn shift(&mut self, direction: Direction) -> Result<Value, String> {
@@ -2273,21 +2277,21 @@ impl Session {
         }))
     }
 
-    fn tile(&mut self, target: Option<SpaceTarget>) -> Result<Value, String> {
-        let space = self.target_space(target)?;
-        let request = Request::Grid { frame: space.id };
+    fn tile(&mut self, target: Option<FrameTarget>) -> Result<Value, String> {
+        let frame = self.target_frame(target)?;
+        let request = Request::Grid { frame: frame.id };
         let Response::Gridded { windows, columns } = self.compositor.request(&request)? else {
             return Err("bad reply from driftwm".into());
         };
-        Ok(json!({ "space": space.id, "windows": windows, "columns": columns }))
+        Ok(json!({ "frame": frame.id, "windows": windows, "columns": columns }))
     }
 
-    fn frame_here(&mut self, slot: u8) -> Result<Id, String> {
+    fn frame_here(&mut self, number: u8) -> Result<Id, String> {
         let view = self.view()?;
-        let title = format!("Space {slot}");
+        let title = format!("Frame {number}");
         let kept = self
             .board
-            .space(slot)
+            .numbered(number)
             .and_then(|object| match &object.shape {
                 Shape::Frame {
                     title: known,
@@ -2297,7 +2301,7 @@ impl Session {
                 _ => None,
             });
         let Some(id) = kept else {
-            return self.insert(self.frame_object(view.area, title, Some(slot))?);
+            return self.insert(self.frame_object(view.area, title, Some(number))?);
         };
         self.checkpoint();
         if let Some(Shape::Frame { rect, .. }) =
@@ -2308,92 +2312,104 @@ impl Session {
         Ok(id)
     }
 
-    fn assign(&mut self, slot: u8, id: Option<Id>, view: bool) -> Result<Value, String> {
+    fn number_frame(&mut self, number: u8, id: Option<Id>, view: bool) -> Result<Value, String> {
         let id = if view {
-            self.frame_here(slot)?
+            self.frame_here(number)?
         } else {
-            let id = match (id, &self.selection[..]) {
-                (Some(id), _) | (None, &[id]) => id,
-                (None, []) => {
-                    let view = self.view()?;
-                    self.home(&view, None)
-                        .filter(|space| space.rect.contains(view.center()))
-                        .map(|space| space.id)
-                        .ok_or("select a frame or go into one to number it; --view frames the current view")?
-                }
-                (None, _) => return Err("space assign numbers one frame at a time".into()),
-            };
-            match self.board.object(id).map(|object| &object.shape) {
-                None => return Err(format!("there is no annotation {id}")),
-                Some(Shape::Frame { .. }) => {}
-                Some(_) => return Err("only a frame can be a space".into()),
-            }
+            let id = self.chosen_frame(id)?;
             self.checkpoint();
-            self.board.number(id, Some(slot))?;
+            self.board.number(id, Some(number))?;
             id
         };
         self.sync()?;
-        Ok(json!({ "space": id, "slot": slot }))
+        Ok(json!({ "frame": id, "number": number }))
     }
 
-    fn unassign(&mut self, slot: u8) -> Result<Value, String> {
+    fn unnumber_frame(&mut self, number: u8) -> Result<Value, String> {
         let id = self
             .board
-            .space(slot)
+            .numbered(number)
             .map(|object| object.id)
-            .ok_or_else(|| format!("no frame is space {slot}"))?;
+            .ok_or_else(|| format!("no frame is number {number}"))?;
         self.checkpoint();
         self.board.number(id, None)?;
         self.sync()?;
-        Ok(json!({ "space": id, "slot": Value::Null }))
+        Ok(json!({ "frame": id, "number": Value::Null }))
     }
 
-    fn space_list(&mut self) -> Value {
-        let spaces = self.spaces();
-        let listed: Vec<Value> = spaces
+    fn frame_list(&mut self) -> Value {
+        let frames = self.frames();
+        let saved = self.saved.list();
+        let mut listed: Vec<Value> = frames
             .iter()
-            .map(|space| {
-                let rect = space.rect;
+            .map(|frame| {
+                let rect = frame.rect;
                 let windows: Vec<u64> = self
                     .inside_of(&rect)
                     .iter()
                     .map(|window| window.id)
                     .collect();
                 json!({
-                    "slot": space.slot,
-                    "id": space.id,
-                    "title": space.title,
+                    "id": frame.id,
+                    "number": frame.number,
+                    "title": frame.title,
                     "rect": [rect.x, -rect.y, rect.w, rect.h],
                     "windows": windows,
+                    "saved": saved.contains(&frame.title),
                 })
             })
             .collect();
+        listed.extend(
+            saved
+                .iter()
+                .filter(|name| !frames.iter().any(|frame| frame.title == **name))
+                .map(|name| {
+                    json!({
+                        "id": Value::Null,
+                        "number": Value::Null,
+                        "title": name,
+                        "rect": Value::Null,
+                        "windows": Value::Null,
+                        "saved": true,
+                    })
+                }),
+        );
         json!(listed)
     }
 
-    fn space(&mut self, action: SpaceAction) -> Result<Value, String> {
+    fn frame(&mut self, action: FrameAction, reply: &Responder) -> Result<Option<Value>, String> {
         self.refresh()?;
-        match action {
-            SpaceAction::Assign { slot, id, view } => self.assign(slot, id, view),
-            SpaceAction::Unassign { slot } => self.unassign(slot),
-            SpaceAction::Go { target, create } => {
+        let value = match action {
+            FrameAction::Number { number, id, view } => self.number_frame(number, id, view),
+            FrameAction::Unnumber { number } => self.unnumber_frame(number),
+            FrameAction::Go { target, create } => {
                 let view = self.view()?;
                 let toggle = matches!(
                     target,
-                    SpaceTarget::Slot(_) | SpaceTarget::Name(_) | SpaceTarget::Item(_)
+                    FrameTarget::Number(_) | FrameTarget::Name(_) | FrameTarget::Item(_)
                 );
-                let space = self.find(&target, &view, None, create)?;
-                self.visit(&view, &space, toggle)
+                let frame = self.find(&target, &view, None, create)?;
+                self.visit(&view, &frame, toggle)
             }
-            SpaceAction::Move { direction } => self.shift(direction),
-            SpaceAction::Send {
+            FrameAction::Move { direction } => self.shift(direction),
+            FrameAction::Send {
                 target,
                 follow,
                 create,
             } => self.send(target, follow, create),
-            SpaceAction::Tile { target } => self.tile(target),
-            SpaceAction::List => Ok(self.space_list()),
-        }
+            FrameAction::Tile { target } => self.tile(target),
+            FrameAction::List => Ok(self.frame_list()),
+            FrameAction::Save { id } => return self.save_frame(id, reply),
+            FrameAction::Paste { name, at } => return self.paste_saved(&name, at, reply),
+            FrameAction::Launch { target } => self.launch(target),
+            FrameAction::Rename { from, to } => self.rename_saved(&from, &to),
+            FrameAction::Forget { name } => {
+                self.saved_name(&name)?;
+                self.saved.delete(&name)?;
+                Ok(json!({ "forgot": name }))
+            }
+        };
+        value.map(Some)
     }
 
     fn bounds(&mut self, id: Id) -> Result<Rect, String> {

@@ -104,6 +104,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::{self, 
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     self, ZwlrLayerSurfaceV1,
 };
+use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
+use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
 pub struct Client {
     pub id: ClientId,
@@ -145,6 +147,7 @@ pub struct State {
     pub ext_session_lock_manager: Option<ExtSessionLockManagerV1>,
     pub idle_notifier: Option<ExtIdleNotifierV1>,
     pub virtual_keyboard_manager: Option<ZwpVirtualKeyboardManagerV1>,
+    pub virtual_pointer_manager: Option<ZwlrVirtualPointerManagerV1>,
     pub tablet_manager: Option<ZwpTabletManagerV2>,
     pub data_device_manager: Option<WlDataDeviceManager>,
     /// Created by [`Client::get_data_device`], not at bind time.
@@ -612,6 +615,7 @@ impl Client {
             ext_session_lock_manager: None,
             idle_notifier: None,
             virtual_keyboard_manager: None,
+            virtual_pointer_manager: None,
             tablet_manager: None,
             data_device_manager: None,
             data_device: None,
@@ -1011,6 +1015,21 @@ impl Client {
         let keyboard = manager.create_virtual_keyboard(seat, &self.qh, ());
         self.connection.flush().unwrap();
         keyboard
+    }
+
+    /// `zwlr_virtual_pointer_manager_v1.create_virtual_pointer_with_output`
+    /// on this client's seat, or `create_virtual_pointer` without an output.
+    pub fn create_virtual_pointer(&mut self, output: Option<&WlOutput>) -> ZwlrVirtualPointerV1 {
+        let manager = self.state.virtual_pointer_manager.as_ref().unwrap();
+        let seat = self.state.seat.as_ref();
+        let pointer = match output {
+            Some(output) => {
+                manager.create_virtual_pointer_with_output(seat, Some(output), &self.qh, ())
+            }
+            None => manager.create_virtual_pointer(seat, &self.qh, ()),
+        };
+        self.connection.flush().unwrap();
+        pointer
     }
 
     /// `zwp_tablet_manager_v2.get_tablet_seat` on this client's seat, from
@@ -2026,6 +2045,9 @@ impl Dispatch<WlRegistry, ()> for State {
                 } else if interface == ZwpVirtualKeyboardManagerV1::interface().name {
                     let version = min(version, ZwpVirtualKeyboardManagerV1::interface().version);
                     state.virtual_keyboard_manager = Some(registry.bind(name, version, qh, ()));
+                } else if interface == ZwlrVirtualPointerManagerV1::interface().name {
+                    let version = min(version, ZwlrVirtualPointerManagerV1::interface().version);
+                    state.virtual_pointer_manager = Some(registry.bind(name, version, qh, ()));
                 } else if interface == WlDataDeviceManager::interface().name {
                     let version = min(version, WlDataDeviceManager::interface().version);
                     state.data_device_manager = Some(registry.bind(name, version, qh, ()));
@@ -2869,6 +2891,32 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for State {
         _state: &mut Self,
         _proxy: &ZwpVirtualKeyboardV1,
         _event: <ZwpVirtualKeyboardV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        unreachable!()
+    }
+}
+
+impl Dispatch<ZwlrVirtualPointerManagerV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwlrVirtualPointerManagerV1,
+        _event: <ZwlrVirtualPointerManagerV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        unreachable!()
+    }
+}
+
+impl Dispatch<ZwlrVirtualPointerV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwlrVirtualPointerV1,
+        _event: <ZwlrVirtualPointerV1 as wayland_client::Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qhandle: &QueueHandle<Self>,

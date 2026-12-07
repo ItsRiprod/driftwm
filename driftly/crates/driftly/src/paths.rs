@@ -46,8 +46,8 @@ pub fn boards_dir() -> PathBuf {
     data_dir().join("boards")
 }
 
-pub fn sessions_dir() -> PathBuf {
-    data_dir().join("sessions")
+pub fn saved_frames_dir() -> PathBuf {
+    data_dir().join("frames")
 }
 
 pub fn state_file() -> PathBuf {

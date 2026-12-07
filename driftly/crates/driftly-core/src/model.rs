@@ -442,7 +442,7 @@ impl Shape {
                 ..
             } => {
                 if slot.is_some_and(|slot| !(1..=SLOTS).contains(&slot)) {
-                    return Err(format!("a space number is 1 to {SLOTS}"));
+                    return Err(format!("a frame number is 1 to {SLOTS}"));
                 }
                 if around.is_empty() {
                     validate_rect(rect)?;
@@ -627,14 +627,14 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_carries_a_space_number_only_when_it_has_one() {
+    fn a_frame_carries_a_number_only_when_it_has_one() {
         let old =
             "{\"frame\":{\"rect\":{\"x\":0.0,\"y\":0.0,\"w\":50.0,\"h\":40.0},\"title\":\"Docs\"}}";
         let mut frame: Shape = serde_json::from_str(old).unwrap();
         assert_eq!(
             frame.slot(),
             None,
-            "a frame written before spaces loads unnumbered"
+            "a frame written before numbers loads unnumbered"
         );
         assert!(!serde_json::to_string(&frame).unwrap().contains("slot"));
         assert!(frame.set_slot(Some(4)));
@@ -653,7 +653,7 @@ mod tests {
             text: String::new(),
             style: NoteStyle::Plain,
         };
-        assert!(!note.set_slot(Some(1)), "only a frame is a space");
+        assert!(!note.set_slot(Some(1)), "only a frame is numbered");
     }
 
     #[test]

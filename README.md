@@ -75,18 +75,18 @@ Edit `~/.config/driftly/driftly.lua`, for example:
 
 ```lua
 require("driftly.whiteboard")
-require("driftly.spaces")
+require("driftly.frames")
 
 dl.bind("SUPER + Return", dl.dsp.exec("ghostty"), { description = "Terminal" })
 ```
 
-`driftly.whiteboard` adds the whiteboard keys (on `mod+alt`) and starts the `driftly` daemon at login. `driftly.spaces` adds the space keys (`mod+1` to `9` and friends). The session puts `driftly/dist/current` first on `PATH`, so `driftly` and `driftwm msg` in bindings and scripts run the installed build.
+`driftly.whiteboard` adds the whiteboard keys (on `mod+alt`) and starts the `driftly` daemon at login. `driftly.frames` adds the frame keys (`mod+1` to `9`, `mod+ctrl` for frames, `mod+ctrl+space` for the menu). The session puts `driftly/dist/current` first on `PATH`, so `driftly` and `driftwm msg` in bindings and scripts run the installed build.
 
 Saving `driftly.lua`, or any file it loads, reloads the config. A mistake keeps the previous config and shows the error with its file and line in driftwm's error bar. At login a broken config does not stop the session: driftwm starts on its defaults and shows the error. The config API is in [driftly/README.md](driftly/README.md#configuration).
 
 Coming from the old fork session or from stock driftwm, the stock package is no longer needed once you are in driftly; `sudo pacman -R driftwm` also removes its "driftwm" login entry.
 
-The whiteboard menu (`mod+alt+space`) and the keybind cheatsheet (`rofi -modi keys:rofi-keybinds -show keys`, on `mod+slash` in the starter config) are the rofi scripts in `driftly/rofi/`; `dev/install` puts them next to the binaries, on the session's `PATH`.
+The menu (`mod+ctrl+space` for frames, `mod+slash` for hotkeys in the starter config) is the rofi script `driftly/rofi/rofi-driftly`; `dev/install` puts it next to the binaries, on the session's `PATH`.
 
 ## Features
 

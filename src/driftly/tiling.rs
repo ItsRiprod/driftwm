@@ -65,11 +65,11 @@ impl DriftWm {
             .item(id)
             .ok_or_else(|| format!("there is no annotation {id}"))?;
         if !matches!(item.shape, Shape::Frame { .. }) {
-            return Err("only a frame is a space".into());
+            return Err("only a frame can hold windows".into());
         }
         match self.annotation_canvas_shape(item) {
             Some(Shape::Frame { rect, .. }) => Ok(rect),
-            _ => Err(format!("space {id} is not shown: its windows are closed")),
+            _ => Err(format!("frame {id} is not shown: its windows are closed")),
         }
     }
 
@@ -284,7 +284,7 @@ impl DriftWm {
             .window_by_id(ElementId(window))
             .filter(|element| !element.is_widget() && self.tile_placed(element))
             .cloned()
-            .ok_or("that window cannot go into a space: it is fullscreen, pinned or a widget")?;
+            .ok_or("that window cannot go into a frame: it is fullscreen, pinned or a widget")?;
         let from = self
             .tile_rect(&element)
             .ok_or("that window has no place on the canvas")?;

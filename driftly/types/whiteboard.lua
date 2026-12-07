@@ -1,0 +1,77 @@
+---@meta
+
+---@alias driftly.Color
+---| '"white"' # #ffffff
+---| '"yellow"' # #ffd60a
+---| '"orange"' # #ff9f0a
+---| '"red"' # #ff453a
+---| '"pink"' # #ff375f
+---| '"purple"' # #bf5af2
+---| '"blue"' # #0a84ff
+---| '"teal"' # #40c8e0
+---| '"green"' # #30d158
+---| '"gray"' # #8e8e93
+---| string # A palette name or "#rrggbb" / "#rrggbbaa"
+
+---@alias driftly.Width
+---| '"s"' # 2
+---| '"m"' # 4
+---| '"l"' # 6
+---| '"xl"' # 10
+---| string # A width name or a number from 0.5 to 64, as text
+
+---@alias driftly.TextSize
+---| '"s"' # 14
+---| '"m"' # 18
+---| '"l"' # 24
+---| '"xl"' # 32
+---| string # A size name or a number from 6 to 100, as text
+
+---@alias driftly.CodeTheme
+---| '"ocean_dark"' # the default
+---| '"eighties_dark"'
+---| '"mocha_dark"'
+---| '"ocean_light"'
+---| '"inspired_github"'
+---| '"solarized_dark"'
+---| '"solarized_light"'
+---| '"carbonfox"'
+---| '"coldark_dark"'
+---| '"tokyo_night"'
+---| '"rose_pine"'
+---| '"gruvbox_dark_hard"'
+---| '"catppuccin_mocha"'
+---| '"kanagawa"'
+---| '"monokai"'
+---| '"dracula"'
+---| '"one_half_dark"'
+---| '"nord"'
+
+---@alias driftly.Route
+---| '"straight"' # the default
+---| '"elbow"'
+---| '"curve"'
+
+---@class driftly.Whiteboard
+---@field code_theme? driftly.CodeTheme Colors fenced code blocks, panel included (default "ocean_dark")
+---@field defaults? driftly.WhiteboardDefaults What new marks, notes, arrows and frames start with
+---@field palette? table<string, string> Color names to "#rrggbb" or "#rrggbbaa"; renames, overrides or adds entries
+---@field scale? number Multiplies every font, stroke and handle: 0.25 to 8 (default 1.0)
+---@field sizes? table<string, number> Text size names to 6 to 100
+---@field widths? table<string, number> Stroke width names to 0.5 to 64
+
+---@class driftly.WhiteboardDefaults
+---@field arrow? driftly.Color An arrow's color (default "blue")
+---@field auto_tile? boolean Tile windows into a frame they are sent to (default true)
+---@field frame? driftly.Color A frame's color (default "gray")
+---@field frame_padding? number Space inside a frame when tiling: 0 to 1000 (default 32.0)
+---@field highlighter_opacity? number 0.05 to 1 (default 0.45)
+---@field highlighter_width? number 0.5 to 64 (default 18.0)
+---@field mark? driftly.Color A box, ellipse or underline's color (default "yellow")
+---@field note? driftly.Color A note's color (default "white")
+---@field note_size? driftly.TextSize A note's text size (default "m")
+---@field route? driftly.Route An arrow's path (default "straight")
+---@field space_gap? number Gap between tiled windows: 0 to 1000 (default 12.0)
+---@field sticky? driftly.Color A sticky note's color (default "yellow")
+---@field title_size? number A frame title's text size: 6 to 100 (default 16.0)
+---@field width? driftly.Width A stroke's width (default "m")

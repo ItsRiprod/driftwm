@@ -658,6 +658,14 @@ impl DriftWm {
     /// output → just focus; any clipping → pan that output into view. A window
     /// off every screen falls back to the active output.
     pub fn activate_window_output_local(&mut self, window: &Window) {
+        if let Some(home) = self.output_for_window(window) {
+            self.activate_window_on(window, &home);
+        }
+    }
+
+    /// Reveal and focus `window` on `home`: fully visible there → just focus;
+    /// any clipping → pan `home` into view.
+    pub fn activate_window_on(&mut self, window: &Window, home: &Output) {
         // An activation aimed at a window still hidden for a deferred adopt is a
         // no-op, not an early reveal: the window is mid-relaunch under the
         // user's own grab and arrives on its own within the relaunch deadline.
@@ -666,20 +674,17 @@ impl DriftWm {
         if self.hidden_by_deferred_adopt(window) {
             return;
         }
-        let Some(home) = self.output_for_window(window) else {
-            return;
-        };
         // Exit fullscreen before activating a different window on that output
         // — otherwise the target gets focus while hidden behind the
         // fullscreen window, and the visibility check below runs against the
         // parked camera instead of the restored one.
         if self
-            .fullscreen_window_on(&home)
+            .fullscreen_window_on(home)
             .is_some_and(|fs| &fs != window)
         {
-            self.exit_fullscreen_on(&home);
+            self.exit_fullscreen_on(home);
         }
-        if self.window_visible_at_least_on(window, &home, ACTIVATION_VISIBLE_THRESHOLD) {
+        if self.window_visible_at_least_on(window, home, ACTIVATION_VISIBLE_THRESHOLD) {
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
             self.raise_and_focus(window, serial);
             // As in `navigate_to_window_on`.
@@ -687,7 +692,7 @@ impl DriftWm {
         } else {
             self.navigate_to_window_on(
                 window,
-                &home,
+                home,
                 NavZoom::from_reset(self.config.zoom_reset_on_activation),
             );
         }

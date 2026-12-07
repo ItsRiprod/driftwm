@@ -2,9 +2,9 @@ use driftly_core::model::{Id, Point, Rect};
 use driftly_core::tiling::{Direction, center};
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Space {
+pub struct Frame {
     pub id: Id,
-    pub slot: Option<u8>,
+    pub number: Option<u8>,
     pub title: String,
     pub rect: Rect,
 }
@@ -43,16 +43,16 @@ impl View {
     }
 }
 
-pub fn ordered(mut spaces: Vec<Space>) -> Vec<Space> {
-    spaces.sort_by(|a, b| {
-        let key = |space: &Space| (space.slot.unwrap_or(u8::MAX), space.rect.y, space.rect.x);
+pub fn ordered(mut frames: Vec<Frame>) -> Vec<Frame> {
+    frames.sort_by(|a, b| {
+        let key = |frame: &Frame| (frame.number.unwrap_or(u8::MAX), frame.rect.y, frame.rect.x);
         let (ka, kb) = (key(a), key(b));
         ka.0.cmp(&kb.0)
             .then(ka.1.total_cmp(&kb.1))
             .then(ka.2.total_cmp(&kb.2))
             .then(a.id.cmp(&b.id))
     });
-    spaces
+    frames
 }
 
 fn distance(rect: &Rect, point: Point) -> f64 {
@@ -61,24 +61,24 @@ fn distance(rect: &Rect, point: Point) -> f64 {
     dx.hypot(dy)
 }
 
-pub fn current(spaces: &[Space], last: Option<Id>, at: Point) -> Option<usize> {
+pub fn current(frames: &[Frame], last: Option<Id>, at: Point) -> Option<usize> {
     let still = last.and_then(|id| {
-        spaces
+        frames
             .iter()
-            .position(|space| space.id == id && space.rect.contains(at))
+            .position(|frame| frame.id == id && frame.rect.contains(at))
     });
-    let area = |space: &Space| space.rect.w * space.rect.h;
+    let area = |frame: &Frame| frame.rect.w * frame.rect.h;
     still
         .or_else(|| {
-            spaces
+            frames
                 .iter()
                 .enumerate()
-                .filter(|(_, space)| space.rect.contains(at))
+                .filter(|(_, frame)| frame.rect.contains(at))
                 .min_by(|a, b| area(a.1).total_cmp(&area(b.1)))
                 .map(|(index, _)| index)
         })
         .or_else(|| {
-            spaces
+            frames
                 .iter()
                 .enumerate()
                 .min_by(|a, b| distance(&a.1.rect, at).total_cmp(&distance(&b.1.rect, at)))
@@ -121,46 +121,46 @@ pub fn toward(origin: Point, direction: Direction, rects: &[Rect]) -> Option<usi
 mod tests {
     use super::*;
 
-    fn space(id: Id, slot: Option<u8>, x: f64, y: f64) -> Space {
-        Space {
+    fn frame(id: Id, number: Option<u8>, x: f64, y: f64) -> Frame {
+        Frame {
             id,
-            slot,
+            number,
             title: String::new(),
             rect: Rect::new(x, y, 100.0, 100.0),
         }
     }
 
     #[test]
-    fn numbered_spaces_come_first_then_the_rest_top_to_bottom_left_to_right() {
-        let spaces = vec![
-            space(1, None, 500.0, 0.0),
-            space(2, Some(3), 0.0, 900.0),
-            space(3, None, 0.0, 400.0),
-            space(4, Some(1), 800.0, 800.0),
-            space(5, None, 100.0, 0.0),
+    fn numbered_frames_come_first_then_the_rest_top_to_bottom_left_to_right() {
+        let frames = vec![
+            frame(1, None, 500.0, 0.0),
+            frame(2, Some(3), 0.0, 900.0),
+            frame(3, None, 0.0, 400.0),
+            frame(4, Some(1), 800.0, 800.0),
+            frame(5, None, 100.0, 0.0),
         ];
-        let ids: Vec<Id> = ordered(spaces).iter().map(|space| space.id).collect();
+        let ids: Vec<Id> = ordered(frames).iter().map(|frame| frame.id).collect();
         assert_eq!(ids, vec![4, 2, 5, 1, 3]);
     }
 
     #[test]
-    fn the_current_space_is_the_last_one_while_the_view_is_in_it_else_the_one_around_or_nearest() {
-        let spaces = vec![
-            space(1, Some(1), 0.0, 0.0),
-            Space {
+    fn the_current_frame_is_the_last_one_while_the_view_is_in_it_else_the_one_around_or_nearest() {
+        let frames = vec![
+            frame(1, Some(1), 0.0, 0.0),
+            Frame {
                 rect: Rect::new(-500.0, -500.0, 1000.0, 1000.0),
-                ..space(2, Some(2), 0.0, 0.0)
+                ..frame(2, Some(2), 0.0, 0.0)
             },
-            space(3, None, 1000.0, 0.0),
+            frame(3, None, 1000.0, 0.0),
         ];
-        assert_eq!(current(&spaces, Some(2), [50.0, 50.0]), Some(1));
+        assert_eq!(current(&frames, Some(2), [50.0, 50.0]), Some(1));
         assert_eq!(
-            current(&spaces, None, [50.0, 50.0]),
+            current(&frames, None, [50.0, 50.0]),
             Some(0),
             "the smallest around the view"
         );
         assert_eq!(
-            current(&spaces, Some(1), [1300.0, 50.0]),
+            current(&frames, Some(1), [1300.0, 50.0]),
             Some(2),
             "nearest when none is around"
         );

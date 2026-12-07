@@ -159,10 +159,10 @@ impl Board {
         arrows
     }
 
-    pub fn space(&self, slot: u8) -> Option<&Object> {
+    pub fn numbered(&self, number: u8) -> Option<&Object> {
         self.objects
             .iter()
-            .find(|object| object.shape.slot() == Some(slot))
+            .find(|object| object.shape.slot() == Some(number))
     }
 
     pub fn claim(&mut self, id: Id) {
@@ -181,7 +181,7 @@ impl Board {
             .object_mut(id)
             .ok_or_else(|| format!("there is no annotation {id}"))?;
         if !object.shape.set_slot(slot) {
-            return Err("only a frame can be a space".into());
+            return Err("only a frame can be numbered".into());
         }
         self.claim(id);
         Ok(())
@@ -237,7 +237,7 @@ pub struct Snapshot {
 }
 
 impl Document for Snapshot {
-    const NOUN: &'static str = "session";
+    const NOUN: &'static str = "saved frame";
 
     fn parse(text: &str) -> Result<Self, String> {
         let mut snapshot: Snapshot = serde_json::from_str(text).map_err(|e| e.to_string())?;
@@ -269,10 +269,14 @@ impl Document for Snapshot {
 }
 
 pub fn valid_name(name: &str, noun: &str) -> Result<(), String> {
-    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
-    if name.is_empty() || name.len() > 64 || name.starts_with('.') || !name.chars().all(allowed) {
+    let refused = |c: char| c == '/' || c.is_control();
+    if name.trim().is_empty()
+        || name.chars().count() > 64
+        || name.starts_with('.')
+        || name.chars().any(refused)
+    {
         return Err(format!(
-            "'{name}' is not a {noun} name: use 1 to 64 letters, digits, '.', '_' or '-', not starting with '.'"
+            "'{name}' is not a {noun} name: use 1 to 64 characters without '/', not starting with '.'"
         ));
     }
     Ok(())
@@ -362,11 +366,6 @@ impl<T: Document> Store<T> {
         std::fs::remove_file(self.path(name))
             .map_err(|e| format!("cannot delete {} '{name}': {e}", T::NOUN))
     }
-
-    pub fn rename(&self, from: &str, to: &str) -> Result<(), String> {
-        std::fs::rename(self.path(from), self.path(to))
-            .map_err(|e| format!("cannot rename {} '{from}': {e}", T::NOUN))
-    }
 }
 
 #[cfg(test)]
@@ -452,7 +451,7 @@ pub(crate) mod tests {
     #[test]
     fn board_names_cannot_leave_the_folder() {
         assert!(valid_name("lesson-2.intro", "board").is_ok());
-        for bad in ["", "../x", "a/b", ".hidden", "a b"] {
+        for bad in ["", "../x", "a/b", ".hidden"] {
             assert!(valid_name(bad, "board").is_err(), "{bad}");
         }
     }
@@ -549,10 +548,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_space_number_belongs_to_one_frame_at_a_time() {
+    fn a_frame_number_belongs_to_one_frame_at_a_time() {
         let mut board = with(vec![frame(1, Some(2)), frame(2, None), rect(3)]);
         board.number(2, Some(2)).unwrap();
-        assert_eq!(board.space(2).map(|object| object.id), Some(2));
+        assert_eq!(board.numbered(2).map(|object| object.id), Some(2));
         assert_eq!(
             board.object(1).unwrap().shape.slot(),
             None,
@@ -566,20 +565,20 @@ pub(crate) mod tests {
         );
         assert!(board.number(9, Some(4)).is_err());
         board.number(2, None).unwrap();
-        assert_eq!(board.space(2), None);
+        assert_eq!(board.numbered(2), None);
     }
 
     #[test]
-    fn a_copy_of_a_space_is_a_plain_frame() {
+    fn a_copy_of_a_numbered_frame_is_unnumbered() {
         let mut board = with(vec![frame(1, Some(5))]);
         let copies = vec![board.object(1).unwrap().clone()];
         let ids = board.insert_copies(copies);
         assert_eq!(board.object(ids[0]).unwrap().shape.slot(), None);
-        assert_eq!(board.space(5).map(|object| object.id), Some(1));
+        assert_eq!(board.numbered(5).map(|object| object.id), Some(1));
     }
 
     #[test]
-    fn a_board_written_before_spaces_loads_and_saves_unchanged() {
+    fn a_board_written_before_frame_numbers_loads_and_saves_unchanged() {
         let text = "{\"version\":2,\"next_id\":2,\"objects\":[{\"id\":1,\"shape\":{\"frame\":{\"rect\":{\"x\":0.0,\"y\":0.0,\"w\":50.0,\"h\":40.0},\"title\":\"Docs\",\"fill\":false,\"around\":[],\"pad\":0.0}},\"color\":\"#8e8e93\",\"width\":4.0,\"placement\":\"below\"}]}";
         let board = Board::parse(text).unwrap();
         assert_eq!(board.objects[0].shape.slot(), None);
@@ -587,15 +586,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_board_with_window_bindings_written_before_sessions_saves_unchanged() {
+    fn a_board_with_window_bindings_written_before_saved_frames_saves_unchanged() {
         let text = "{\"version\":2,\"next_id\":2,\"objects\":[{\"id\":1,\"shape\":{\"rect\":{\"rect\":{\"x\":1.0,\"y\":2.0,\"w\":30.0,\"h\":40.0},\"fill\":false}},\"color\":\"#ffd60a\",\"width\":4.0,\"placement\":{\"attached\":{\"app_id\":\"code\",\"title\":\"Main.java\"}}}]}";
         let board = Board::parse(text).unwrap();
         assert_eq!(serde_json::to_string(&board).unwrap(), text);
     }
 
     #[test]
-    fn a_session_file_keeps_its_windows_and_refuses_a_mark_on_a_window_it_does_not_list() {
-        let dir = scratch("sessions");
+    fn a_saved_frame_keeps_its_windows_and_refuses_a_mark_on_a_window_it_does_not_list() {
+        let dir = scratch("saved-frames");
         let store = Store::<Snapshot>::new(dir.clone());
         let mut board = sample();
         let Placement::Attached(binding) = &mut board.objects[0].placement else {
@@ -617,8 +616,7 @@ pub(crate) mod tests {
         };
         store.save("work", &snapshot).unwrap();
         assert_eq!(store.load("work"), (snapshot.clone(), None));
-        store.rename("work", "play").unwrap();
-        assert_eq!(store.list(), vec!["play".to_string()]);
+        assert_eq!(store.list(), vec!["work".to_string()]);
 
         let mut dangling = snapshot;
         dangling.windows.clear();
@@ -631,7 +629,7 @@ pub(crate) mod tests {
         std::fs::write(dir.join("broken.json"), text).unwrap();
         let (empty, warning) = store.load("broken");
         assert_eq!(empty, Snapshot::default());
-        assert!(warning.unwrap().contains("an empty session"));
+        assert!(warning.unwrap().contains("an empty saved frame"));
         assert!(
             !dir.join("broken.json").exists(),
             "moved aside, not overwritten"
@@ -640,10 +638,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_session_name_follows_the_board_name_rules() {
-        assert!(valid_name("Work-2", "session").is_ok());
-        let refused = valid_name("My work", "session").unwrap_err();
-        assert!(refused.contains("not a session name"), "{refused}");
+    fn a_name_is_any_title_a_file_can_carry() {
+        assert!(valid_name("Work-2", "saved frame").is_ok());
+        assert!(valid_name("My work (draft)", "saved frame").is_ok());
+        for refused in ["", "  ", ".hidden", "a/b", "tab\there", &"x".repeat(65)] {
+            let error = valid_name(refused, "saved frame").unwrap_err();
+            assert!(error.contains("not a saved frame name"), "{error}");
+        }
     }
 
     #[test]

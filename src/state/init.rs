@@ -140,6 +140,7 @@ impl DriftWm {
             SecurityContextState::new::<Self, _>(&dh, client_is_unrestricted);
         let virtual_keyboard_state =
             VirtualKeyboardManagerState::new::<Self, _>(&dh, client_is_unrestricted);
+        crate::driftly::virtual_pointer::create_global(&dh);
         let idle_inhibit_state = IdleInhibitManagerState::new::<Self>(&dh);
         let idle_notifier_state = IdleNotifierState::new(&dh, loop_handle.clone());
         let presentation_state = PresentationState::new::<Self>(&dh, 1); // CLOCK_MONOTONIC

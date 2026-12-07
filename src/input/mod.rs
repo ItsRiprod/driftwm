@@ -194,8 +194,20 @@ where
     } else {
         output.current_transform()
     };
+    native_screen_pos(transform, output_geo_size, |size| {
+        event.position_transformed(size)
+    })
+}
+
+pub(crate) fn native_screen_pos(
+    transform: Transform,
+    output_geo_size: smithay::utils::Size<i32, smithay::utils::Logical>,
+    native: impl FnOnce(
+        smithay::utils::Size<i32, smithay::utils::Logical>,
+    ) -> Point<f64, smithay::utils::Logical>,
+) -> Point<f64, smithay::utils::Logical> {
     let size = transform.invert().transform_size(output_geo_size);
-    transform.transform_point_in(event.position_transformed(size), &size.to_f64())
+    transform.transform_point_in(native(size), &size.to_f64())
 }
 
 /// Canvas-space surface origin of the window whose *root* surface is `surface` —
@@ -1294,22 +1306,31 @@ impl DriftWm {
         })
     }
 
-    fn on_pointer_motion_absolute<I: InputBackend>(
-        &mut self,
-        event: I::PointerMotionAbsoluteEvent,
-    ) {
+    fn on_pointer_motion_absolute<I: InputBackend>(&mut self, event: I::PointerMotionAbsoluteEvent)
+    where
+        I::Device: 'static,
+    {
         // Real pointer motion restores the cursor that touch input hid.
         self.cursor.hidden_by_touch = false;
         self.pointer_pen = None;
-        let output = match self.active_output() {
-            Some(o) => o,
-            None => return,
+        let device = event.device();
+        let target = match crate::driftly::virtual_pointer::as_virtual_pointer::<I>(&device) {
+            Some(pointer) => {
+                let target = self.virtual_pointer_target(pointer, event.position());
+                if let Some((output, _)) = &target {
+                    self.focused_output = Some(output.clone());
+                }
+                target
+            }
+            None => self.active_output().and_then(|output| {
+                let output_geo = self.space.output_geometry(&output)?;
+                let screen_pos = event_screen_pos::<I, _>(&output, output_geo.size, &event);
+                Some((output, screen_pos))
+            }),
         };
-        let Some(output_geo) = self.space.output_geometry(&output) else {
+        let Some((output, screen_pos)) = target else {
             return;
         };
-
-        let screen_pos = event_screen_pos::<I, _>(&output, output_geo.size, &event);
 
         // When locked, pointer only targets the lock surface
         if self.session_lock.is_locked() {

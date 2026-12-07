@@ -207,7 +207,7 @@ fn a_required_file_that_does_not_compile_is_still_watched() {
 fn the_whiteboard_module_starts_the_daemon_and_binds_its_keys() {
     let loaded = run(
         "whiteboard",
-        "require(\"driftly.whiteboard\")\nrequire(\"driftly.spaces\")\n",
+        "require(\"driftly.whiteboard\")\nrequire(\"driftly.frames\")\n",
     )
     .unwrap();
     let config = loaded.compositor();
@@ -218,7 +218,11 @@ fn the_whiteboard_module_starts_the_daemon_and_binds_its_keys() {
     );
     assert_eq!(
         config["keybindings"]["mod+1"],
-        json!("spawn driftly --notify space go 1")
+        json!("spawn driftly --notify frame go 1")
+    );
+    assert_eq!(
+        config["keybindings"]["mod+ctrl+space"],
+        json!("spawn driftly --notify menu frames")
     );
     assert!(loaded.binds.iter().all(|b| b.site.starts_with("driftly.")));
 }

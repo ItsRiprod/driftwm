@@ -48,8 +48,8 @@ pub enum FitTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SpaceTarget {
-    Slot(u8),
+pub enum FrameTarget {
+    Number(u8),
     Name(String),
     Item(Id),
     Next,
@@ -58,23 +58,23 @@ pub enum SpaceTarget {
     Toward(Direction),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SpaceAction {
-    Assign {
-        slot: u8,
+pub enum FrameAction {
+    Number {
+        number: u8,
         id: Option<Id>,
         view: bool,
     },
-    Unassign {
-        slot: u8,
+    Unnumber {
+        number: u8,
     },
     Go {
-        target: SpaceTarget,
+        target: FrameTarget,
         create: bool,
     },
     Send {
-        target: SpaceTarget,
+        target: FrameTarget,
         follow: bool,
         create: bool,
     },
@@ -82,33 +82,25 @@ pub enum SpaceAction {
         direction: Direction,
     },
     Tile {
-        target: Option<SpaceTarget>,
+        target: Option<FrameTarget>,
     },
     List,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionAction {
     Save {
         id: Option<Id>,
-        name: Option<String>,
-        force: bool,
-    },
-    List,
-    Delete {
-        name: String,
-    },
-    Rename {
-        from: String,
-        to: String,
     },
     Paste {
         name: String,
         at: Option<Point>,
     },
     Launch {
-        target: Option<SpaceTarget>,
+        target: Option<FrameTarget>,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    Forget {
+        name: String,
     },
 }
 
@@ -196,8 +188,8 @@ pub enum Command {
     Fit {
         what: FitTarget,
     },
-    Space {
-        action: SpaceAction,
+    Frame {
+        action: FrameAction,
     },
     Select {
         target: Option<Target>,
@@ -227,9 +219,6 @@ pub enum Command {
     },
     Board {
         action: BoardAction,
-    },
-    Session {
-        action: SessionAction,
     },
 }
 

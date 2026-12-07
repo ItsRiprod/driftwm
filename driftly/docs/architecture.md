@@ -28,7 +28,7 @@ reference, at any z position.
 | Component | Language | Lives in | Owns |
 |---|---|---|---|
 | `driftly-core` | Rust | `driftly/crates/driftly-core` in this repo, no smithay | item model, IPC types, anchor resolution, connector routing, hit-testing, reveal timing, the tiling geometry (`tiling`); text measurement is passed in by the caller |
-| `driftly-config` | Rust | `driftly/crates/driftly-config` in this repo, no smithay | evaluates `driftly.lua` (mlua, Lua 5.4 vendored), the `dl` API and the built-in `driftly.whiteboard` and `driftly.spaces` modules |
+| `driftly-config` | Rust | `driftly/crates/driftly-config` in this repo, no smithay | evaluates `driftly.lua` (mlua, Lua 5.4 vendored), the `dl` API and the built-in `driftly.whiteboard` and `driftly.frames` modules |
 | annotation glue (bin crate) | Rust | the compositor (`src/driftly/annotations`, `src/driftly/render.rs`, `src/driftly/shaders`) | render elements, text layout, input hit-testing and grabs, keyboard intercept for note editing, pick sessions, IPC dispatch, effects |
 | tiling glue (bin crate) | Rust | the compositor (`src/driftly/tiling.rs`) | where windows sit inside a frame: a new window's half, the hole a closed one leaves, send, shove and grid |
 | config glue (lib and bin crate) | Rust | the compositor (`src/driftly/config.rs`, `src/driftly/config_watch.rs`) | turns `driftly.lua` into driftwm's config, hot reload |
@@ -65,7 +65,7 @@ compositor). Nothing reads TOML at runtime.
   whiteboard follows the same save without a watcher of its own. A failed reload keeps the running config and shows the error in the error bar; a
   failed load at startup runs on driftwm's defaults and shows the error, so a bad file never stops
   the session
-- `driftly binds` prints the bindings as JSON for the `mod+slash` cheatsheet and the menu
+- `driftly binds` prints the bindings as JSON for the menu's Hotkeys tab
 
 The compositor holds only a transient display list, sent whole by the daemon after every change,
 hidden or not: hiding the board is a flag (`flags { hidden }`), so the frames stay known to the
@@ -145,7 +145,7 @@ out-of-range input with a message and changes nothing.
 
 An `Item` has an id, a layer (`below`, `{attached: WINDOW}`, `above`), a style (color, width, font
 size) and a shape: `rect`, `ellipse`, `underline`, `freehand`, `frame` (title, optional `around`
-window ids and padding, optional space number `slot` 1 to 9, drawn as a badge), `connector` (two anchors, route, heads, dashed, label), `note` (top-left
+window ids and padding, optional frame number `slot` 1 to 9, drawn as a badge), `connector` (two anchors, route, heads, dashed, label), `note` (top-left
 corner, text, style `plain` or `sticky`; a note written before
 styles carries `sticky: true` and still loads). An anchor is
 `{point: [x, y]}`, `{window: ID}` or `{item: ID}`; a connector is below or above, never attached,
@@ -340,15 +340,19 @@ Drawing notes from slice 2:
 ### Hooks in driftwm
 
 Small hook calls in upstream files; everything else is in new files under `src/driftly/`
-(`annotations/`, `render.rs`, `tiling.rs`, three shaders in `shaders/`, `config.rs`,
-`config_watch.rs`, and `tests/annotations.rs`, `tests/tiling.rs` and `tests/focus_warp.rs`).
+(`activation.rs`, `annotations/`, `render.rs`, `tiling.rs`, three shaders in `shaders/`,
+`config.rs`, `config_watch.rs`, `virtual_pointer.rs`, and `tests/activation.rs`,
+`tests/annotations.rs`, `tests/tiling.rs`, `tests/focus_warp.rs` and `tests/virtual_pointer.rs`).
 
 | File | Hook |
 |---|---|
 | `Cargo.toml` | path dependencies on `driftly-core` and `driftly-config`; the `driftly` crates as workspace members; `pulldown-cmark`; cosmic-text 0.19 instead of 0.17, for text decorations (drop this hook when upstream moves) |
 | `src/main.rs` | `mod driftly;`; installs `driftly::config_watch` on the event loop |
 | `src/render/mod.rs` | `mod annotations;` with `#[path = "../driftly/render.rs"]` |
-| `src/tests/mod.rs` | `mod annotations;`, `mod tiling;` and the focus warp tests, each with `#[path]` into `src/driftly/tests/` |
+| `src/tests/mod.rs` | `mod activation;`, `mod annotations;`, `mod tiling;`, the focus warp, the virtual pointer and the `lua_types` generator tests, each with `#[path]` into `src/driftly/tests/` |
+| `src/tests/client.rs` | binds `zwlr_virtual_pointer_manager_v1`; `create_virtual_pointer` |
+| `src/state/init.rs` | `virtual_pointer::create_global`, the `zwlr_virtual_pointer_v1` global wayvnc needs for input |
+| `src/input/mod.rs` | `on_pointer_motion_absolute` maps a virtual pointer's motion through `virtual_pointer_target` (its own output, or the whole layout) instead of the active output; `native_screen_pos` split out of `event_screen_pos` for it, since a virtual pointer sends the advertised transform's native orientation even where that transform is render-only |
 | `src/config/mod.rs` | `mod driftly;` with `#[path = "../driftly/config.rs"]`; every load and reload goes through `driftly::load` |
 | `src/config/toml.rs` | the default config path is `driftly.lua`, after `--config` and `DRIFTWM_CONFIG` |
 | `src/state/reload.rs` | a reload goes through `Config::reload_from`, which keeps the running config when the file is missing or broken |
@@ -362,7 +366,8 @@ Small hook calls in upstream files; everything else is in new files under `src/d
 | `src/input/pointer.rs` | `annotation_button` first in `on_pointer_button` |
 | `src/input/keyboard.rs` | `annotation_key` in the key filter (Escape and Enter during a pick, every key while typing) |
 | `src/text.rs` | `with_text_engine`; the three buffer setters in `shape_line` without the font system argument, as cosmic-text 0.19 takes them |
-| `src/handlers/mod.rs` | `send_selection` for text copied out of a note |
+| `src/handlers/mod.rs` | `send_selection` for text copied out of a note; a foreign-toplevel `activate` (rofi's window switcher, a taskbar) goes through `activate_window_on_active_output`, which reveals the window on the pointer's output unless it is pinned or fullscreen, where it stays output-local |
+| `src/state/navigation.rs` | the body of `activate_window_output_local` split out as `activate_window_on(window, output)` |
 | `src/state/session_store.rs` | `materialize_entry` and `valid_entry_geometry` made `pub(crate)` |
 | `src/state/mod.rs` | `valid_entry_geometry` added to the existing `pub(crate) use session_store::{..}` |
 | `src/tests/relaunch.rs` | `inject_cache`, `begin_window`, `finish_window`, `present_token` made `pub(super)` for the annotation tests |
@@ -373,29 +378,35 @@ Small hook calls in upstream files; everything else is in new files under `src/d
   events from driftwm, window lists from driftwm's state feed, and a 300 ms autosave tick; std
   Unix sockets, `serde_json`, `clap`, and `driftly-config` for the settings
 - a command that needs the pointer starts a pick and its reply is held until the pick's event
-  arrives
+  arrives; `frame save` of an untitled frame holds its reply the same way (`naming`) until the
+  title edit it started ends with `edited`, then saves under the typed title or fails on an
+  empty one
 - marks attach by window id at run time and by app id and title in the saved board; when the
   window list changes the daemon rebinds, and an unbound mark is left out of the list it sends
-- the forgotten-key fallback is the whiteboard menu (`driftly menu`, a rofi script mode in
-  `~/.local/bin/rofi-driftly` that reuses the `mod+slash` cheatsheet's reading of `driftly binds`)
-  and the cheatsheet itself; the bindings of the built-in modules carry a description each
+- the forgotten-key fallback is the menu's Hotkeys tab (`driftly menu hotkeys`, a rofi script
+  mode in `rofi-driftly` that reads `driftly binds` and `config.reference.toml`); the bindings of
+  the built-in modules carry a description each, whose `Frame:`, `Whiteboard:` or `Recording:`
+  prefix is the row's category
+- rofi 2 starts script modes detached (their parent is the user's systemd, not rofi), so
+  `rofi-driftly` exports its own pid as `DRIFTLY_ROFI_PID` before it execs rofi, and every action
+  waits on that pid to end before running; walking the parent chain finds no rofi
 
-### Spaces
+### Frames
 
-The daemon owns which frames are spaces and where the view goes; the compositor owns where
+The daemon owns which frames are numbered and where the view goes; the compositor owns where
 windows sit inside a frame (see Tiling above), draws the badge and answers `view`.
 
 - the number lives on the frame shape (`slot`, omitted when empty, so boards written before keep
   loading and saving byte for byte); `Board::number` and `Board::claim` keep one frame per number,
   `insert_copies` clears it, `checkpoint` snapshots cover it, and a `changed` event keeps the
   daemon's number whatever the compositor sends back
-- a space's rectangle comes from the board and driftwm's window list (a frame around windows from
+- a frame's rectangle comes from the board and driftwm's window list (a frame around windows from
   their visual frames, an attached one from `window`)
-- `fit` and `space go` share one path: `view`, then IPC `Zoom` (capped at 1, the reply is the
+- `fit` and `frame go` share one path: `view`, then IPC `Zoom` (capped at 1, the reply is the
   zoom driftwm applied) and `Camera`, offset so the target sits in the middle of the usable area;
-  `space go` remembers per output the view it left and where it landed, so a second press while
+  `frame go` remembers per output the view it left and where it landed, so a second press while
   the view is still there goes back (driftwm's own go-back is cleared by an IPC zoom)
-- `space send`, `space move` and `space tile` resolve the frame and the focused window here and
+- `frame send`, `frame move` and `frame tile` resolve the frame and the focused window here and
   forward as `send`, `shove` and `grid`; the daemon places no window itself and keeps no layout
   state. It sends the `whiteboard` table's `auto_tile`, `space_gap` and `frame_padding` as
   `tiling` at startup and after each config reload, together with `ui`
@@ -414,18 +425,22 @@ windows sit inside a frame (see Tiling above), draws the badge and answers `view
 - `--create` puts a new frame, the usable view's size at zoom 1, 200 px right of everything
   (windows and unattached annotations), level with the current view
 
-### Sessions
+### Saved frames
 
-A session is a saved frame (`driftly session ...`), not driftwm's own session file.
+A saved frame (`driftly frame save|paste|rename|forget`) is not driftwm's own session file.
 
-- `sessions/NAME.json` beside `boards/` is a `Snapshot`: the board's fields (`version`,
+- `frames/TITLE.json` beside `boards/` is a `Snapshot`, named by the frame's title (any 1 to 64
+  characters without `/`, not starting with `.`): the board's fields (`version`,
   `next_id`, `objects`, the same `Object` type) plus `size` (the frame) and `windows` (`id` from
   1, `app_id`, `title`, `frame` the visual frame, `content` the content rectangle, `csd`), all
   relative to the frame's top-left corner, Y down. The frame is object 1 and ids run from 1.
-  `Store` is generic over a `Document` (`Board`, `Snapshot`), so both are read, written, listed,
-  renamed and moved aside when unreadable the same way
+  `Store` is generic over a `Document` (`Board`, `Snapshot`), so both are read, written, listed
+  and moved aside when unreadable the same way
+- the title is the identity: `frame save` overwrites the file of the frame's title, `frame
+  rename` rewrites the title inside the file with the file name, and `frame list` leaves out a
+  saved frame whose title is a frame on the board
 - a `Binding` gains two fields, written only when set, so older boards load and save byte for
-  byte: `saved`, the session window a mark refers to (session files only), and `at`, the bound
+  byte: `saved`, the saved window a mark refers to (saved frame files only), and `at`, the bound
   window's frame center when it was last seen
 - membership (`snapshot::capture`) works on a `Resolution`: the `query` bounds, origins and
   routed ends, the same whether the board is shown or hidden
@@ -433,7 +448,7 @@ A session is a saved frame (`driftly session ...`), not driftwm's own session fi
   without widgets and stand-ins, plus `window` for the content rectangle and `csd`
 - paste: one `standin` request per saved window (a refused one is skipped and its marks go to the
   canvas), `snapshot::copies` translates and binds, `Board::insert_copies` gives fresh ids, joins
-  arrows and clears the space number, all in one `checkpoint`
+  arrows and clears the frame number, all in one `checkpoint`
 - undo (`history.rs`): a step is the board snapshot plus the placeholders the step created. Undo
   sends `dismiss` with them and keeps for redo only those driftwm closed (still dormant); redo
   creates those again with `standin` and rewires their new ids in that step and in every later
@@ -441,8 +456,8 @@ A session is a saved frame (`driftly session ...`), not driftwm's own session fi
 - rebind never takes a title from a stand-in (its title is empty). A binding whose window is gone
   takes an open window with its app id and title, else the stand-in of its app id nearest to
   `at`, ties to the lowest id, so the choice is deterministic
-- `session launch` sends driftwm's `Relaunch` for each stand-in whose center is in the space
-  `space tile` would use
+- `frame launch` sends driftwm's `Relaunch` for each stand-in whose center is in the frame
+  `frame tile` would use
 
 ## Plan
 

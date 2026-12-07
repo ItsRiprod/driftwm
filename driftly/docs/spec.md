@@ -19,25 +19,25 @@ One presenter, keyboard first, recording at 1080p from a 3840x2160 monitor at ou
 |---|---|
 | Architecture option B: Rust daemon plus an annotation layer inside a driftwm fork | user |
 | Keep all three arrow routes: straight, elbow, curve | user |
-| Remove the toolbar; the `mod+slash` cheatsheet is the fallback for forgotten keys | user |
+| Remove the toolbar; the menu's Hotkeys tab (`mod+slash`) is the fallback for forgotten keys | user |
 | Connectors default to the `below` layer | user |
 | No unmodified keys act on the selection; every action is a `mod+alt` binding | user |
 | Remove reveal animations (they played on step changes, and steps are gone) | user |
 | Arrows coming back when a window reopens is not required | user |
-| The rofi key cheatsheet (`mod+slash`) is the primary "I forgot the key" fallback | proposed, user agreed |
+| The menu's Hotkeys tab (`mod+slash`) is the primary "I forgot the key" fallback | proposed, user agreed |
 | Six palette colors on number keys, hex accepted anywhere | proposed, user agreed |
 | Cuts and trims listed under "Removed" | proposed, not objected to |
 | The driftwm fork may stay a fork permanently | user |
-| Remove badges (numbered marks; a space's number badge is a different thing) | user |
+| Remove badges (numbered marks; a frame's number badge is a different thing) | user |
 | Notes default to the `below` layer | user |
 | No input-method or compose-key text input in notes | user |
 | Bindings on `mod+alt` (easier to press than `mod+ctrl`) | user |
 | Remove lesson steps (presenter mode) | user |
 | Remove the spotlight | user |
 | Select several by `mod+alt` marquee and click; a group is moved, not reshaped or scaled | user |
-| Frames double as numbered spaces (desktops): a number 1 to 9 per frame, a jump moves only the focused monitor | user |
-| Space keys: `mod+1..9` go, `mod+shift+1..9` bring the window, `mod+ctrl+1..9` number the frame, `mod+ctrl+shift+1..9` number the view, `mod+alt+arrows` go to the neighboring frame, `mod+ctrl+arrows` move the window within its frame, `mod+ctrl+shift+arrows` bring it to the neighboring frame, `mod+ctrl+Tab` next and previous, `mod+ctrl+c` fit the frame, `mod+ctrl+t` tile; `mod+0` stays zoom reset | user |
-| The scratchpad and the test space are named spaces on the keys the Hyprland setup uses; there is no minimize | user |
+| Frames double as numbered desktops: a number 1 to 9 per frame, a jump moves only the focused monitor | user |
+| Frame keys: `mod+1..9` go, `mod+shift+1..9` bring the window, `mod+ctrl+1..9` number the frame, `mod+ctrl+shift+1..9` number the view, `mod+alt+arrows` go to the neighboring frame, `mod+ctrl+arrows` move the window within its frame, `mod+ctrl+shift+arrows` bring it to the neighboring frame, `mod+ctrl+Tab` next and previous, `mod+ctrl+c` fit the frame, `mod+ctrl+t` tile, `mod+ctrl+s` save, `mod+ctrl+Return` launch the placeholders, `mod+ctrl+space` the menu; `mod+0` stays zoom reset | user |
+| The scratchpad and the test frame are titled frames on the keys the Hyprland setup uses; there is no minimize | user |
 | Plain and sticky notes are always Markdown; there is no switch and no separate style | user |
 | Markdown shows its source only on the line being typed, and is formatted everywhere else | user |
 | Markdown formatting styles and hides the characters that are typed; checkboxes and bullets are drawn over their characters off the typed line, and a fenced block sits on a dark panel with its fence lines hidden | user |
@@ -50,10 +50,13 @@ One presenter, keyboard first, recording at 1080p from a 3840x2160 monitor at ou
 | `__text__` underlines, as in Discord, instead of the bold standard Markdown gives it; `**text**` is the only bold | user |
 | Frames tile like Hyprland: a new window halves the focused one, a closed one gives its space back; more than half inside counts as inside | user |
 | The pointer follows keyboard focus and a window the layout moves | user |
-| Sessions: a frame saved with its marks and windows, pasted anywhere with each window as a dormant placeholder that starts its app on Enter | user |
-| Sessions do not restore what an app had open, and use the app's own `.desktop` launch command | user |
-| A whiteboard menu on its own key (`mod+alt+space`): rofi tabs for tools, boards, spaces and sessions; it replaces "no separate menu command" | user |
-| The whiteboard keys leave the `mod+slash` cheatsheet, which shows one row that opens the menu | user |
+| Saved frames: a frame saved with its marks and windows, pasted anywhere with each window as a dormant placeholder that starts its app on Enter | user |
+| Saved frames do not restore what an app had open, and use the app's own `.desktop` launch command | user |
+| One menu with two tabs, Frames (`mod+ctrl+space`) and Hotkeys (`mod+slash`); Enter is its only key, with no hints and no other actions; boards are command-line only | user |
+| One word for the concept: "frame" (numbered desktops) and "saved frame" (the copy in a file); `driftly frame` replaces `space` and `session`, and `driftly.frames` replaces `driftly.spaces` | user |
+| A saved frame is named by its frame's title; saving replaces the saved frame of that title without asking, and an untitled frame is titled in place first | user |
+| The Frames tab shows only number and title, and a saved frame whose title is on the board shows once, as that frame | user |
+| The Hotkeys tab drops Ghostty, matches words literally, keeps the grouped order and collapses keys that differ by a digit 1 to 9 | user |
 | A bound command that fails says why in a desktop notification (`--notify`) | user |
 | The project is named driftly (it was driftmark native) | user |
 | Frame tiling runs inside the compositor, on its open and close events; the daemon only names the frame and the window | user |
@@ -144,27 +147,28 @@ model.
 - `fit board|selected|ID` moves the focused output's view to the annotations, a frame flush to
   its edges; nothing goes under the bars.
 
-### Spaces
+### Frames
 
-A frame can be a space: a numbered desktop on the infinite canvas. Its title is the space's name;
-its number (1 to 9) shows on a small badge at the frame's top right corner, apart from the title.
-Every frame is a space for `next` and `prev`; only numbered ones have number keys.
+A frame is a numbered desktop on the infinite canvas. Its number (1 to 9) shows on a small badge
+at the frame's top right corner, apart from the title. Every frame counts for `next` and `prev`;
+only numbered ones have number keys.
 
 - At most one frame per number per board; giving a number to a frame takes it from the frame
-  that had it. A copy of a space is a plain frame. Undo covers numbers. Old boards load unchanged.
-- `space assign N` numbers the selected frame (or the id given), or with nothing selected the
-  frame the view is in. `space assign N --view` saves the current view, position and zoom: a new
-  frame "Space N", or the frame still titled "Space N" moved there, so a view page does not
-  leave copies behind.
-- `space go N|NAME` fits the focused monitor's view to the frame (zoom never above 1, nothing
-  under the bars). Going again to the space the view is showing returns to the view from before
-  the jump. A number no frame has is an error that says how to make the space.
-- `space go here|left|right|up|down`: the frame the view is in (else the nearest), or the nearest
+  that had it. A copy of a numbered frame is unnumbered. Undo covers numbers. Old boards load
+  unchanged.
+- `frame number N` numbers the selected frame (or the id given), or with nothing selected the
+  frame the view is in. `frame number N --view` saves the current view, position and zoom: a new
+  frame "Frame N", or the frame still titled "Frame N" moved there, so a view page does not leave
+  copies behind.
+- `frame go N|TITLE` fits the focused monitor's view to the frame (zoom never above 1, nothing
+  under the bars). Going again to the frame the view is showing returns to the view from before
+  the jump. A number no frame has is an error that says how to make it.
+- `frame go here|left|right|up|down`: the frame the view is in (else the nearest), or the nearest
   frame in that direction from it.
-- `space send N|NAME|DIRECTION [--follow]` moves the focused window into the frame: half of the
+- `frame send N|TITLE|DIRECTION [--follow]` moves the focused window into the frame: half of the
   largest window there, or with none a free spot at its own size. A direction starts from the
   window's frame.
-- `space move DIRECTION` gives the focused window that half of its frame (the screen outside any
+- `frame move DIRECTION` gives the focused window that half of its frame (the screen outside any
   frame) and stacks the frame's other windows in the rest; a window already there flips the rest
   between rows and columns.
 - Automatic tiling (`auto_tile`): a window opened while the focused window is in a frame takes
@@ -172,65 +176,69 @@ Every frame is a space for `next` and `prev`; only numbered ones have number key
   leaves a frame, the windows that exactly border one of its sides grow into the hole, the one
   it was split from first. Dialogs, widgets, placeholders, pinned and fullscreen windows are
   left alone.
-- `space next|prev`, `space send next|prev --follow`: numbered frames 1 to 9 first, then the
-  others top to bottom, left to right, from the space last gone to (while the view is in it), or
+- `frame next|prev`, `frame send next|prev --follow`: numbered frames 1 to 9 first, then the
+  others top to bottom, left to right, from the frame last gone to (while the view is in it), or
   the frame around the view, or the nearest one.
-- `space tile [N|NAME]` arranges the windows more than half inside the frame in an even grid
+- `frame tile [N|TITLE]` arranges the windows more than half inside the frame in an even grid
   inside it, once; fullscreen, pinned and widget windows are left alone.
-- `--create` makes a frame with that name, the size of the view at zoom 1, beside everything on
-  the canvas. The scratchpad and the test space use it.
-- driftwm bookmark N exists only while a frame is space N and follows its center, so the bar's
+- `--create` makes a frame with that title, the size of the view at zoom 1, beside everything on
+  the canvas. The scratchpad and the test frame use it.
+- driftwm bookmark N exists only while a frame is number N and follows its center, so the bar's
   workspace list shows the numbered frames and nothing else, and `active_bookmark` follows
-  spaces. Activating a workspace from the bar fits the view to its frame. Spaces work with the
+  frames. Activating a workspace from the bar fits the view to its frame. Frame keys work with the
   board hidden or locked.
 
-### Sessions
+### Saved frames
 
-A session is a saved frame: the frame, the annotations that lie fully inside it, and the windows
-whose center is inside it (or that the frame fits around).
+A saved frame is a copy of a frame in a file: the frame, the annotations that lie fully inside
+it, and the windows whose center is inside it (or that the frame fits around). Its title is its
+name.
 
-- `session save` saves the selected frame (or an id) under its title or `--name`, refusing to
-  overwrite without `--force`; `list`, `rename`, `delete` manage the saved ones.
-- `session paste NAME` shows an outline of the frame under the pointer; a click places it,
+- `frame save` (`mod+ctrl+s`) saves the selected frame, or the frame the view is in (or an id),
+  under its title and replaces a saved frame with that title. An untitled frame starts typing its
+  title, and the save happens when the typing ends; an empty title fails with a notification.
+  `frame rename` retitles a saved frame (the file and the title inside it), `frame forget` deletes
+  one; `frame list` shows them after the frames on the board, leaving out a saved frame whose
+  title is on the board.
+- `frame paste TITLE` shows an outline of the frame under the pointer; a click places it,
   Enter places it at the pointer, Escape or a right click cancels. `--at X,Y` places it without
   the pointer. Each saved window comes back as a placeholder, driftwm's dormant stand-in, at its
   place and size; marks that were on a window are on its placeholder. A window whose app has no
   usable `.desktop` entry is skipped and named. The paste is one undo step; undo also closes the
-  placeholders still dormant, redo brings them back.
+  placeholders still dormant, redo brings them back. The pasted frame keeps the title, so saving it
+  updates the same saved frame.
 - Enter on a placeholder (or a click on its name) starts the app in it, and its marks stay on the
-  app's window. `session launch` (`mod+alt+Return`) starts every placeholder in the current space.
-- Arrows are saved when both ends belong to the session; an end on something left out becomes a
-  free point where it was.
+  app's window. `frame launch` (`mod+ctrl+Return`) starts every placeholder in the current frame.
+- Arrows are saved when both ends belong to the saved frame; an end on something left out becomes
+  a free point where it was.
 - Not restored: an app's own state (terminal directory, browser tabs, open files).
 
 ### Menu and fallbacks for forgotten keys
 
-- `driftly menu` (`mod+alt+space`) opens rofi with four tabs and nothing else from the global
-  rofi setup: Tools, Boards, Spaces, Sessions. It runs `rofi-driftly` (on `PATH`, else
-  `~/.local/bin`) and hands it its own path in `DRIFTLY`, so the menu calls the binary the session
-  installed.
-- Tools lists every binding of `driftly.lua` whose description starts `Whiteboard:`,
-  `Recording:` or `Session:` (from `driftly binds`), with its key; Enter runs it.
-- Boards lists the saved boards, the open one marked; Enter opens one, `alt+n` makes a new one,
-  `alt+s` saves a copy of the open one, `alt+d` deletes.
-- Spaces lists the frames on the open board with number, title and window count; Enter goes
-  there, `alt+m` moves the focused window there, `alt+t` tiles it, `alt+s` saves it as a session.
-  The menu names a frame `item:ID`, so untitled frames and repeated titles work.
-- Sessions lists the saved sessions with their mark count and apps; Enter pastes (the
-  click-to-place pick starts once rofi has closed), `alt+r` renames, `alt+d` deletes.
-- Names are asked for in a second small rofi; deletes and overwrites ask to confirm. An empty tab
-  says what to do, and every tab says so when the daemon is not running.
-- The key cheatsheet (`mod+slash`, `rofi/rofi-keybinds`) lists every binding of
-  `driftly.lua` with its description (from `driftly binds`) and runs the chosen one on Enter. When the config has the menu key, the
-  `Whiteboard:`, `Recording:`, `Session:` and `Lesson:` bindings are replaced there by one
-  "Whiteboard menu" row; `Space:` bindings stay. No in-app key reference or toolbar.
+- `driftly menu [frames|hotkeys]` opens rofi with two tabs, Frames (`mod+ctrl+space`) and Hotkeys
+  (`mod+slash`), and nothing else from the global rofi setup. It runs `rofi-driftly` (on `PATH`,
+  else `~/.local/bin`) and hands it its own path in `DRIFTLY`, so the menu calls the binary the
+  session installed. Enter is the only key; there is no hint line.
+- Frames lists the frames on the open board (number and title), then the saved frames whose title
+  is not on the board. Enter on a frame goes there (named `item:ID`, so untitled frames and
+  repeated titles work); Enter on a saved frame pastes it (the click-to-place pick starts once rofi
+  has closed).
+- Hotkeys lists every binding (from `driftly binds` and driftwm's defaults in
+  `config.reference.toml`) with its key and category, matched literally and kept in its grouped
+  order; Enter runs it. Keys that differ only by a digit 1 to 9 are one row, which Enter does not
+  run, and neither do mouse drags and the menu keys. The two arrow-head actions that have no key
+  are rows of their own.
+- An empty tab says what to do, and every tab says so when the daemon is not running.
+- rofi starts script modes detached (their parent is the user's systemd), so the menu passes
+  rofi's process id to its actions in `DRIFTLY_ROFI_PID`; each action waits for that process to
+  end before it runs.
 - Every bound driftly command carries `--notify`: a failure is also sent with
   `notify-send -a driftly`, without waiting for it.
 
 ### Boards
 
 As today: named boards, autosave, reopen the last one, corrupt files quarantined, `board save`
-refuses to overwrite without `--force`, `list` and `status` as JSON. Sessions are stored and
+refuses to overwrite without `--force`, `list` and `status` as JSON. Saved frames are stored and
 quarantined the same way, in their own folder.
 
 ## Removed
@@ -238,6 +246,7 @@ quarantined the same way, in their own folder.
 | Removed | Why |
 |---|---|
 | Ink inside notes | freehand marks cover it |
+| Boards, tools, rename and delete in the menu | the menu is two tabs with Enter only; boards and saved-frame upkeep are command-line |
 | `connect` shorthand | duplicates `arrow` |
 | Snapping and guide lines | complexity for little gain |
 | `front` / `back` | layers replace manual stacking |
@@ -246,7 +255,7 @@ quarantined the same way, in their own folder.
 | Badges | not needed |
 | Lesson steps: step numbers on objects, `step` commands, authoring mode, saved step views, `fit step` | not needed |
 | Spotlight | not needed |
-| Toolbar | the whiteboard menu and the cheatsheet cover forgotten keys |
+| Toolbar | the menu's Hotkeys tab covers forgotten keys |
 | Reveal animations | they played on step changes; steps are removed |
 | Dot dash; start and none heads | rarely needed |
 | Gray on a number key | nine keyed colors plus hex |
@@ -256,7 +265,7 @@ quarantined the same way, in their own folder.
 
 ## Out of scope
 
-- Restoring what an app had open in a session (terminal working directory, browser tabs, editor
+- Restoring what an app had open in a saved frame (terminal working directory, browser tabs, editor
   files) and per-app launch commands; a placeholder runs the app's `.desktop` `Exec=` line.
 
 - Input-method composition (Chinese, Japanese, Korean) and compose-key or dead-key sequences

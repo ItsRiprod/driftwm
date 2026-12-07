@@ -3,11 +3,11 @@ mod command;
 mod compositor;
 mod config;
 mod daemon;
+mod frame;
 mod history;
 mod paths;
 mod session;
 mod snapshot;
-mod space;
 mod window;
 
 use std::io::{BufRead, BufReader, Write};
@@ -22,8 +22,8 @@ use driftly_core::tools::Tool;
 use serde_json::Value;
 
 use command::{
-    ArrowArgs, BoardAction, Command, FitTarget, Flag, Geometry, LayerArg, MarkArgs, NoteArgs,
-    Reply, SessionAction, SetArgs, SpaceAction, SpaceTarget, Switch, Target, flip_point,
+    ArrowArgs, BoardAction, Command, FitTarget, Flag, FrameAction, FrameTarget, Geometry, LayerArg,
+    MarkArgs, NoteArgs, Reply, SetArgs, Switch, Target, flip_point,
 };
 
 #[derive(Parser)]
@@ -129,29 +129,29 @@ enum BoardSub {
 }
 
 #[derive(Subcommand)]
-enum SpaceSub {
+enum FrameSub {
     /// Number a frame: the id given, the selected frame, or with nothing selected the frame the view is in
-    Assign {
+    Number {
         #[arg(value_parser = clap::value_parser!(u8).range(1..=9))]
-        slot: u8,
+        number: u8,
         id: Option<u64>,
-        /// Number the current view instead: a new frame around it, or the "Space N" frame moved to it
+        /// Number the current view instead: a new frame around it, or the "Frame N" frame moved to it
         #[arg(long, conflicts_with = "id")]
         view: bool,
     },
     /// Take the number off its frame
-    Unassign {
+    Unnumber {
         #[arg(value_parser = clap::value_parser!(u8).range(1..=9))]
-        slot: u8,
+        number: u8,
     },
-    /// Move the view to a space (a number, a frame's title, item:ID, here, next, prev, left, right, up or down); a number or title again returns to the view before
+    /// Move the view to a frame (a number, a title, item:ID, here, next, prev, left, right, up or down); a number or title again returns to the view before
     Go {
         target: String,
         /// Make a frame with that title if there is none
         #[arg(long)]
         create: bool,
     },
-    /// Move the focused window into a space
+    /// Move the focused window into a frame
     Send {
         target: String,
         /// Then go there
@@ -161,52 +161,48 @@ enum SpaceSub {
         #[arg(long)]
         create: bool,
     },
-    /// Go to the next space
+    /// Go to the next frame
     Next,
-    /// Go to the previous space
+    /// Go to the previous frame
     Prev,
     /// Give the focused window the half of its frame (or of the screen) on that side and stack the other windows in the rest
     Move { direction: DirectionOpt },
-    /// Arrange the windows in a space in a grid (the current space unless one is named)
+    /// Arrange the windows in a frame in a grid (the current frame unless one is named)
     Tile { target: Option<String> },
-    /// List the spaces as JSON
+    /// List the frames on the board and the saved frames that are not on it, as JSON
     List,
-}
-
-#[derive(Subcommand)]
-enum SessionSub {
-    /// Save a frame with the marks and the windows inside it (the id given or the selected frame)
-    Save {
-        id: Option<u64>,
-        /// The session's name; without it the frame's title
-        #[arg(long)]
-        name: Option<String>,
-        #[arg(long)]
-        force: bool,
-    },
-    /// List the saved sessions as JSON
-    List,
-    /// Delete a saved session
-    Delete { name: String },
-    /// Rename a saved session
-    Rename { from: String, to: String },
-    /// Put a session on the canvas, its windows as placeholders; without --at click where it goes
+    /// Save a frame with the marks and the windows inside it under its title, replacing a saved frame of that title (the id given, the selected frame, or the frame the view is in); an untitled frame is named first
+    Save { id: Option<u64> },
+    /// Put a saved frame on the canvas, its windows as placeholders; without --at click where it goes
     Paste {
         name: String,
         /// Canvas X,Y of the frame's top-left corner (Y grows upward)
         #[arg(long, allow_hyphen_values = true)]
         at: Option<String>,
     },
-    /// Launch every placeholder in a space (the current space unless one is named)
+    /// Launch every placeholder in a frame (the current frame unless one is named)
     Launch { target: Option<String> },
+    /// Rename a saved frame
+    Rename { from: String, to: String },
+    /// Delete a saved frame; the frame on the board stays
+    Forget { name: String },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum MenuTab {
+    Frames,
+    Hotkeys,
 }
 
 #[derive(Subcommand)]
 enum Sub {
     /// Run the daemon that owns the board
     Daemon,
-    /// Open the whiteboard menu in rofi: tools, boards, spaces and sessions
-    Menu,
+    /// Open the menu in rofi on its frames or hotkeys tab
+    Menu {
+        #[arg(value_enum, default_value = "frames")]
+        tab: MenuTab,
+    },
     /// List the key, mouse, gesture and touch bindings of driftly.lua as JSON
     Binds,
     /// Act on the focused window
@@ -310,10 +306,10 @@ enum Sub {
         #[arg(default_value = "board")]
         what: String,
     },
-    /// Frames as numbered desktops
-    Space {
+    /// Frames: numbered desktops, and saved frames pasted back with their windows as placeholders
+    Frame {
         #[command(subcommand)]
-        action: SpaceSub,
+        action: FrameSub,
     },
     /// Select annotations; without ids, click the one to select; 'none' clears the selection
     Select {
@@ -391,11 +387,6 @@ enum Sub {
     Board {
         #[command(subcommand)]
         action: BoardSub,
-    },
-    /// Saved frames with their marks and windows, pasted back as placeholders
-    Session {
-        #[command(subcommand)]
-        action: SessionSub,
     },
 }
 
@@ -491,33 +482,37 @@ fn targets(texts: &[String]) -> Result<Option<Target>, String> {
     }
 }
 
-fn space_target(text: &str, create: bool) -> Result<SpaceTarget, String> {
+fn frame_target(text: &str, create: bool) -> Result<FrameTarget, String> {
     let target = match text.trim() {
-        "next" => SpaceTarget::Next,
-        "prev" => SpaceTarget::Prev,
-        "here" => SpaceTarget::Here,
-        "left" => SpaceTarget::Toward(Direction::Left),
-        "right" => SpaceTarget::Toward(Direction::Right),
-        "up" => SpaceTarget::Toward(Direction::Up),
-        "down" => SpaceTarget::Toward(Direction::Down),
-        "" => return Err("name a space by its number or its title".into()),
-        name if name.starts_with("item:") => SpaceTarget::Item(
+        "next" => FrameTarget::Next,
+        "prev" => FrameTarget::Prev,
+        "here" => FrameTarget::Here,
+        "left" => FrameTarget::Toward(Direction::Left),
+        "right" => FrameTarget::Toward(Direction::Right),
+        "up" => FrameTarget::Toward(Direction::Up),
+        "down" => FrameTarget::Toward(Direction::Down),
+        "" => return Err("name a frame by its number or its title".into()),
+        name if name.starts_with("item:") => FrameTarget::Item(
             name["item:".len()..]
                 .parse()
                 .map_err(|_| format!("'{name}' is not a frame like item:12"))?,
         ),
         name => match name.parse::<u8>() {
-            Ok(slot) if (1..=9).contains(&slot) => SpaceTarget::Slot(slot),
+            Ok(number) if (1..=9).contains(&number) => FrameTarget::Number(number),
             _ if name.chars().count() > driftly_core::model::MAX_TITLE => {
-                return Err("that space name is too long".into());
+                return Err("that frame title is too long".into());
             }
-            _ => SpaceTarget::Name(name.to_string()),
+            _ => FrameTarget::Name(name.to_string()),
         },
     };
-    if create && !matches!(target, SpaceTarget::Name(_)) {
-        return Err("--create makes a space with a name, not a number or a direction".into());
+    if create && !matches!(target, FrameTarget::Name(_)) {
+        return Err("--create makes a frame with a title, not a number or a direction".into());
     }
     Ok(target)
+}
+
+fn optional_target(text: Option<&str>) -> Result<Option<FrameTarget>, String> {
+    text.map(|text| frame_target(text, false)).transpose()
 }
 
 fn layer(layer: LayerOpt) -> LayerArg {
@@ -530,7 +525,7 @@ fn layer(layer: LayerOpt) -> LayerArg {
 
 fn command(sub: Sub) -> Result<Command, String> {
     Ok(match sub {
-        Sub::Daemon | Sub::Menu | Sub::Binds | Sub::Window { .. } => {
+        Sub::Daemon | Sub::Menu { .. } | Sub::Binds | Sub::Window { .. } => {
             unreachable!(
                 "the daemon, the menu, the binds listing and window actions run before commands are built"
             )
@@ -657,41 +652,48 @@ fn command(sub: Sub) -> Result<Command, String> {
                 },
             }
         }
-        Sub::Space { action } => Command::Space {
+        Sub::Frame { action } => Command::Frame {
             action: match action {
-                SpaceSub::Assign { slot, id, view } => SpaceAction::Assign { slot, id, view },
-                SpaceSub::Move { direction: side } => SpaceAction::Move {
+                FrameSub::Number { number, id, view } => FrameAction::Number { number, id, view },
+                FrameSub::Unnumber { number } => FrameAction::Unnumber { number },
+                FrameSub::Move { direction: side } => FrameAction::Move {
                     direction: direction(side),
                 },
-                SpaceSub::Unassign { slot } => SpaceAction::Unassign { slot },
-                SpaceSub::Go { target, create } => SpaceAction::Go {
-                    target: space_target(&target, create)?,
+                FrameSub::Go { target, create } => FrameAction::Go {
+                    target: frame_target(&target, create)?,
                     create,
                 },
-                SpaceSub::Send {
+                FrameSub::Send {
                     target,
                     follow,
                     create,
-                } => SpaceAction::Send {
-                    target: space_target(&target, create)?,
+                } => FrameAction::Send {
+                    target: frame_target(&target, create)?,
                     follow,
                     create,
                 },
-                SpaceSub::Next => SpaceAction::Go {
-                    target: SpaceTarget::Next,
+                FrameSub::Next => FrameAction::Go {
+                    target: FrameTarget::Next,
                     create: false,
                 },
-                SpaceSub::Prev => SpaceAction::Go {
-                    target: SpaceTarget::Prev,
+                FrameSub::Prev => FrameAction::Go {
+                    target: FrameTarget::Prev,
                     create: false,
                 },
-                SpaceSub::Tile { target } => SpaceAction::Tile {
-                    target: target
-                        .as_deref()
-                        .map(|text| space_target(text, false))
-                        .transpose()?,
+                FrameSub::Tile { target } => FrameAction::Tile {
+                    target: optional_target(target.as_deref())?,
                 },
-                SpaceSub::List => SpaceAction::List,
+                FrameSub::List => FrameAction::List,
+                FrameSub::Save { id } => FrameAction::Save { id },
+                FrameSub::Paste { name, at } => FrameAction::Paste {
+                    name,
+                    at: at.as_deref().map(point).transpose()?,
+                },
+                FrameSub::Launch { target } => FrameAction::Launch {
+                    target: optional_target(target.as_deref())?,
+                },
+                FrameSub::Rename { from, to } => FrameAction::Rename { from, to },
+                FrameSub::Forget { name } => FrameAction::Forget { name },
             },
         },
         Sub::Select { targets: texts } => Command::Select {
@@ -764,24 +766,6 @@ fn command(sub: Sub) -> Result<Command, String> {
                 BoardSub::Delete { name } => BoardAction::Delete { name },
             },
         },
-        Sub::Session { action } => Command::Session {
-            action: match action {
-                SessionSub::Save { id, name, force } => SessionAction::Save { id, name, force },
-                SessionSub::List => SessionAction::List,
-                SessionSub::Delete { name } => SessionAction::Delete { name },
-                SessionSub::Rename { from, to } => SessionAction::Rename { from, to },
-                SessionSub::Paste { name, at } => SessionAction::Paste {
-                    name,
-                    at: at.as_deref().map(point).transpose()?,
-                },
-                SessionSub::Launch { target } => SessionAction::Launch {
-                    target: target
-                        .as_deref()
-                        .map(|text| space_target(text, false))
-                        .transpose()?,
-                },
-            },
-        },
     })
 }
 
@@ -806,11 +790,17 @@ fn send(command: &Command) -> Result<Value, String> {
     }
 }
 
-fn menu() -> Result<Value, String> {
+fn menu(tab: MenuTab) -> Result<Value, String> {
     let script = paths::menu_script()
         .ok_or("rofi-driftly is not installed: put it on PATH or in ~/.local/bin")?;
     let own = std::env::current_exe().map_err(|e| e.to_string())?;
+    let tab = match tab {
+        MenuTab::Frames => "frames",
+        MenuTab::Hotkeys => "hotkeys",
+    };
     let error = std::process::Command::new(&script)
+        .arg("--open")
+        .arg(tab)
         .env("DRIFTLY", own)
         .exec();
     Err(format!("could not start {}: {error}", script.display()))
@@ -844,7 +834,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Sub::Daemon => daemon::run().map(|()| Value::Null),
-        Sub::Menu => menu(),
+        Sub::Menu { tab } => menu(tab),
         Sub::Binds => binds(),
         Sub::Window {
             action: WindowSub::Kill,
@@ -892,24 +882,24 @@ mod tests {
     }
 
     #[test]
-    fn a_space_is_named_by_number_title_or_direction() {
-        assert_eq!(space_target("3", false), Ok(SpaceTarget::Slot(3)));
+    fn a_frame_is_named_by_number_title_or_direction() {
+        assert_eq!(frame_target("3", false), Ok(FrameTarget::Number(3)));
         assert_eq!(
-            space_target(" Scratchpad ", true),
-            Ok(SpaceTarget::Name("Scratchpad".into()))
+            frame_target(" Scratchpad ", true),
+            Ok(FrameTarget::Name("Scratchpad".into()))
         );
         assert_eq!(
-            space_target("12", false),
-            Ok(SpaceTarget::Name("12".into())),
+            frame_target("12", false),
+            Ok(FrameTarget::Name("12".into())),
             "only 1 to 9 are numbers"
         );
-        assert_eq!(space_target("next", false), Ok(SpaceTarget::Next));
-        assert!(space_target("4", true).is_err(), "--create needs a name");
-        assert!(space_target("", false).is_err());
-        assert_eq!(space_target("item:12", false), Ok(SpaceTarget::Item(12)));
-        assert!(space_target("item:x", false).is_err());
+        assert_eq!(frame_target("next", false), Ok(FrameTarget::Next));
+        assert!(frame_target("4", true).is_err(), "--create needs a name");
+        assert!(frame_target("", false).is_err());
+        assert_eq!(frame_target("item:12", false), Ok(FrameTarget::Item(12)));
+        assert!(frame_target("item:x", false).is_err());
         assert!(
-            space_target("item:12", true).is_err(),
+            frame_target("item:12", true).is_err(),
             "--create needs a name"
         );
     }
@@ -917,12 +907,22 @@ mod tests {
     #[test]
     fn notify_is_accepted_before_or_after_the_subcommand() {
         let before = Cli::try_parse_from(["driftly", "--notify", "label", "Intro"]).unwrap();
-        let after = Cli::try_parse_from(["driftly", "session", "save", "--notify"]).unwrap();
+        let after = Cli::try_parse_from(["driftly", "frame", "save", "--notify"]).unwrap();
         let plain = Cli::try_parse_from(["driftly", "undo"]).unwrap();
         assert!(before.notify && after.notify && !plain.notify);
         assert!(matches!(
             Cli::try_parse_from(["driftly", "menu"]).unwrap().command,
-            Sub::Menu
+            Sub::Menu {
+                tab: MenuTab::Frames
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["driftly", "menu", "hotkeys"])
+                .unwrap()
+                .command,
+            Sub::Menu {
+                tab: MenuTab::Hotkeys
+            }
         ));
     }
 

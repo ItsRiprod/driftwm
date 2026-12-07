@@ -183,7 +183,7 @@ mod tests {
             panic!("still a frame");
         };
         assert!(around.is_empty());
-        assert_eq!(slot, Some(2), "a reshaped space keeps its number");
+        assert_eq!(slot, Some(2), "a reshaped frame keeps its number");
     }
 
     #[test]

@@ -9,7 +9,7 @@ const PRELUDE: &str = include_str!("prelude.lua");
 const PRELUDE_NAME: &str = "=driftly";
 const MODULES: [(&str, &str); 2] = [
     ("driftly.whiteboard", include_str!("../lua/whiteboard.lua")),
-    ("driftly.spaces", include_str!("../lua/spaces.lua")),
+    ("driftly.frames", include_str!("../lua/frames.lua")),
 ];
 const WHITEBOARD: &str = "whiteboard";
 const MODIFIERS: [&str; 7] = ["mod", "super", "logo", "alt", "ctrl", "control", "shift"];
