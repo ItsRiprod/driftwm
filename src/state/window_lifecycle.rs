@@ -6,7 +6,10 @@
 //! that goes around it.
 //!
 //! Also the per-surface teardown sweep, shared by the normal and crash
-//! shutdown paths so the two cannot drift apart and leak.
+//! shutdown paths so the two cannot drift apart and leak. The per-iteration
+//! housekeeping the main loop and the test pump share,
+//! `refresh_and_flush_clients`, lives here too: it is where a window whose
+//! client died without an `unmap_window` leaves the stage.
 
 use driftwm::config::AppliedWindowRule;
 use driftwm::window_ext::WindowExt;
@@ -107,8 +110,7 @@ impl DriftWm {
         // Captured close pixels are consumed at teardown; drop any that outlive
         // their surface (never-closed hide-to-tray captures, skipped animations).
         self.close_pixels.remove(&id);
-        self.pending_center.remove(surface);
-        self.pending_size.remove(surface);
+        self.map_pending.remove(surface);
         self.pending_fit.remove(surface);
         self.pending_fullscreen.remove(surface);
         // blur_cache is keyed per output, so drop every output's entry for this surface.
@@ -124,17 +126,15 @@ impl DriftWm {
             .capture_state
             .remove(&format!("cap-tl:{:?}", id));
         self.image_copy_capture_state.remove_toplevel(surface);
-        // A relaunched surface that died before adoption — waiting for its first
-        // commit, or for the grab holding the adopt back — must not leave either
-        // stash behind (the pending relaunch itself is keyed by suspended id and
-        // GC'd on its own deadline).
-        self.pending_adoptions.remove(surface);
-        // Drained through the reveal like every other exit from the stash, so no
-        // path can leave a window hidden for an adopt that will never come. It
-        // runs *after* the removals above and would write some of them back —
-        // the reveal's own `alive()` guard is what stops that, not the call
-        // order: the crash route gets here with the window still on the stage,
-        // and only its dead surface turns the reveal into a plain drain.
+        // A relaunched surface that died while a grab held its adopt back must
+        // not leave that stash behind (the pending relaunch itself is keyed by
+        // suspended id and GC'd on its own deadline). Drained through the reveal
+        // like every other exit from the stash, so no path can leave a window
+        // hidden for an adopt that will never come. It runs *after* the removals
+        // above and would write some of them back — the reveal's own `alive()`
+        // guard is what stops that, not the call order: the crash route gets
+        // here with the window still on the stage, and only its dead surface
+        // turns the reveal into a plain drain.
         if let Some(idx) = self
             .deferred_adoptions
             .iter()
@@ -143,15 +143,44 @@ impl DriftWm {
             let entry = self.deferred_adoptions.remove(idx);
             self.reveal_deferred_adopt(&entry.root, entry.origin, RevealCause::Abandoned);
         }
-        self.auto_anchor_snapshot.remove(surface);
-        // Drop snapshots pointing at the destroyed surface as their anchor.
-        // Keep `None`-anchor entries (user had no focus) and stand-in anchors
-        // (no surface — never the destroyed one).
-        self.auto_anchor_snapshot
-            .retain(|_, anchor| match anchor.as_ref() {
-                None => true,
-                Some(w) => w.wl_surface().is_none_or(|s| &*s != surface),
-            });
+        for pending in self.map_pending.values_mut() {
+            if pending
+                .anchor
+                .as_ref()
+                .is_some_and(|w| w.wl_surface().is_some_and(|s| &*s == surface))
+            {
+                pending.anchor = None;
+            }
+        }
+    }
+
+    /// The per-iteration duties shared by the main loop and the test server
+    /// pump, so the two can't drift apart; runs even on idle (no-render) turns.
+    /// The adoption sweep sits behind `retain_alive` on purpose — it adopts by
+    /// stage lookup, and a window whose client died in this iteration's
+    /// dispatch must be gone first — and ahead of the pull, so a reveal is
+    /// re-seated in the iteration that made it.
+    pub fn refresh_and_flush_clients(&mut self) {
+        self.stage.retain_alive();
+        // Prune animation entries whose window left the stage — covers crash
+        // paths (no `unmap_window`) and lets the fixture baseline drain without
+        // a tick source.
+        let stage = &self.stage;
+        self.window_animations
+            .retain_ids(|id| stage.window_by_id(id).is_some());
+        // Same sweep for the crossfade halves. It covers teardown only: the id
+        // survives `Stage::replace`, so conversion and adoption drop theirs at
+        // the replace itself.
+        self.resize_captures
+            .retain_ids(|id| stage.window_by_id(id).is_some());
+        self.resize_crossfades
+            .retain(|id, _| stage.window_by_id(*id).is_some());
+        self.refresh_window_outputs();
+        self.popups.cleanup();
+        self.sweep_deferred_adoptions();
+        self.apply_pending_focus_warp();
+        self.refresh_pointer_focus();
+        self.display_handle.flush_clients().ok();
     }
 
     pub fn window_for_surface(&self, surface: &WlSurface) -> Option<Window> {
@@ -163,8 +192,10 @@ impl DriftWm {
     }
 
     /// The window rules matching `window` right now, resolved against the live
-    /// config rather than the map-time copy `config::applied_rule` holds — the
-    /// `pass_keys` / `pass_mouse` exception, so a reload applies immediately.
+    /// config rather than read off the map-time copy `config::applied_rule`
+    /// holds. The placement pass resolves that copy through here; after mapping,
+    /// its only use is the `pass_keys` / `pass_mouse` exception, so a reload
+    /// applies immediately.
     pub(crate) fn live_rule_for(&self, window: &Window) -> Option<AppliedWindowRule> {
         let app_id = window.app_id_or_class().unwrap_or_default();
         let title = window.window_title().unwrap_or_default();

@@ -13,24 +13,20 @@ use crate::ipc::protocol::{Request, Response, WindowSelector};
 use crate::state::StageWindow;
 
 use super::{
-    Fixture, TICK, adopt_last_configure, client_sees_maximized, map_top_panel, settle,
-    window_by_app_id,
+    Fixture, TICK, adopt_last_configure, client_sees_maximized, config, map_top_panel, park_view,
+    settle, window_by_app_id,
 };
 
 /// Pins fill's inset at 12, so the sizes these tests expect configured don't
 /// track the default.
 fn config_outer_gap() -> Config {
-    let mut config = Config::default();
-    config.snap_outer_gap = 12.0;
-    config
+    config("[snap]\nouter_gap = 12.0\n")
 }
 
 /// No inset at all, so a lone window's fill rect is the fit rect: the
 /// usable area edge to edge.
 fn config_no_outer_gap() -> Config {
-    let mut config = Config::default();
-    config.snap_outer_gap = 0.0;
-    config
+    config("[snap]\nouter_gap = 0.0\n")
 }
 
 /// Map one toplevel with a buffer at `size`, settle, and drain the configure
@@ -61,19 +57,6 @@ fn origin_view(f: &mut Fixture) {
     f.state().with_output_state(|os| {
         os.zoom = 1.0;
         os.camera = Point::from((0.0, 0.0));
-    });
-}
-
-/// Park the viewport at `camera`/`zoom` with nothing in flight. Mapping a
-/// window arms a navigation, so any test that later runs an animation to a
-/// standstill has to disarm that first or it settles somewhere else.
-fn park_view(f: &mut Fixture, camera: Point<f64, Logical>, zoom: f64) {
-    f.state().with_output_state(|os| {
-        os.camera = camera;
-        os.camera_target = None;
-        os.zoom = zoom;
-        os.zoom_target = None;
-        os.zoom_animation_anchor = None;
     });
 }
 
@@ -230,6 +213,169 @@ fn fullscreen_reassert_is_idempotent() {
             "re-assert must only repeat the fullscreen configure, got:\n{configures}"
         );
     }
+}
+
+/// Map an 800x600 "fs" window and settle it. Returns the client surface and
+/// the window.
+fn map_fs(
+    f: &mut Fixture,
+    id: super::client::ClientId,
+) -> (
+    wayland_client::protocol::wl_surface::WlSurface,
+    smithay::desktop::Window,
+) {
+    let surface = map_settled(f, id, "fs", (800, 600));
+    let window = window_by_app_id(f, "fs").unwrap();
+    (surface, window)
+}
+
+/// Make `window` fullscreen and adopt the fullscreen size.
+fn enter_fullscreen(
+    f: &mut Fixture,
+    id: super::client::ClientId,
+    surface: &wayland_client::protocol::wl_surface::WlSurface,
+    window: &smithay::desktop::Window,
+) {
+    f.client(id).window(surface).set_fullscreen(None);
+    f.double_roundtrip(id);
+    adopt_last_configure(f, id, surface);
+    f.double_roundtrip(id);
+    assert!(
+        f.state().stage.is_fullscreen(window),
+        "test setup bug: the window must be fullscreen"
+    );
+    f.client(id).window(surface).format_recent_configures();
+}
+
+/// Leave fullscreen and adopt the size the exit configures.
+fn leave_fullscreen(
+    f: &mut Fixture,
+    id: super::client::ClientId,
+    surface: &wayland_client::protocol::wl_surface::WlSurface,
+) {
+    f.client(id).window(surface).unset_fullscreen();
+    f.double_roundtrip(id);
+    adopt_last_configure(f, id, surface);
+    f.double_roundtrip(id);
+}
+
+/// Send `request` and return the states of every configure it was answered
+/// with, along with the states of the configure before it.
+fn answer_to(
+    f: &mut Fixture,
+    id: super::client::ClientId,
+    surface: &wayland_client::protocol::wl_surface::WlSurface,
+    request: fn(&super::client::Window),
+) -> (
+    Vec<wayland_protocols::xdg::shell::client::xdg_toplevel::State>,
+    Vec<Vec<wayland_protocols::xdg::shell::client::xdg_toplevel::State>>,
+) {
+    let window = f.client(id).window(surface);
+    let seen = window.configures_received.len();
+    let before = window.configures_received.last().unwrap().1.states.clone();
+    request(window);
+    f.double_roundtrip(id);
+    let answers = f.client(id).window(surface).configures_received[seen..]
+        .iter()
+        .map(|(_, configure)| configure.states.clone())
+        .collect();
+    (before, answers)
+}
+
+/// A maximize request on a fullscreen window is ignored: no fit runs under
+/// it, the configure that answers it changes no state, and the exit lands it
+/// windowed.
+#[test]
+fn a_maximize_request_on_a_fullscreen_window_is_ignored() {
+    use wayland_protocols::xdg::shell::client::xdg_toplevel::State;
+
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let (surface, window) = map_fs(&mut f, id);
+    enter_fullscreen(&mut f, id, &surface, &window);
+    let parked = f.state().stage.position_of(&window);
+
+    let (before, answers) = answer_to(&mut f, id, &surface, |w| w.set_maximized());
+
+    assert!(
+        !answers.is_empty(),
+        "the request must be answered with a configure"
+    );
+    assert!(
+        answers.iter().all(|states| *states == before
+            && states.contains(&State::Fullscreen)
+            && !states.contains(&State::Maximized)),
+        "the answer must leave the states as they were (fullscreen, not maximized): \
+         before {before:?}, got {answers:?}"
+    );
+    assert!(
+        !f.state().stage.is_fit(&window),
+        "no fit may run under the fullscreen"
+    );
+    assert_eq!(
+        f.state().stage.position_of(&window),
+        parked,
+        "the parked window must not move"
+    );
+
+    leave_fullscreen(&mut f, id, &surface);
+    assert!(
+        !f.state().stage.is_fullscreen(&window) && !f.state().stage.is_fit(&window),
+        "the exit must land the window windowed"
+    );
+    assert!(
+        !client_sees_maximized(&mut f, id, &surface),
+        "the exit must not configure the window maximized"
+    );
+}
+
+/// An unmaximize request on a fit window gone fullscreen is ignored too:
+/// nothing moves, the configure that answers it changes no state, and the
+/// exit returns it to its fit.
+#[test]
+fn an_unmaximize_request_on_a_fullscreen_fit_window_is_ignored() {
+    use wayland_protocols::xdg::shell::client::xdg_toplevel::State;
+
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let (surface, window) = map_fs(&mut f, id);
+    fit_and_settle(&mut f, &window, id, &surface);
+    assert!(
+        f.state().stage.is_fit(&window),
+        "test setup bug: the window must be fit"
+    );
+    enter_fullscreen(&mut f, id, &surface, &window);
+    let parked = f.state().stage.position_of(&window);
+
+    let (before, answers) = answer_to(&mut f, id, &surface, |w| w.unset_maximized());
+
+    assert!(
+        !answers.is_empty(),
+        "the request must be answered with a configure"
+    );
+    assert!(
+        answers
+            .iter()
+            .all(|states| *states == before && states.contains(&State::Fullscreen)),
+        "the answer must leave the states as they were: before {before:?}, got {answers:?}"
+    );
+    assert_eq!(
+        f.state().stage.position_of(&window),
+        parked,
+        "the parked window must not move"
+    );
+    assert!(
+        f.state().stage.is_fullscreen(&window),
+        "the window must stay fullscreen"
+    );
+
+    leave_fullscreen(&mut f, id, &surface);
+    assert!(
+        f.state().stage.is_fit(&window),
+        "the exit must return the window to its fit"
+    );
 }
 
 #[test]
@@ -868,16 +1014,18 @@ fn unfill_after_a_plain_fullscreen_exit_drops_the_stale_recenter() {
 /// equal-size branch must drop a recenter already owed, not merely skip
 /// inserting its own.
 ///
-/// No keybind is involved. A fit the client acks, then fullscreen — the entry
-/// saves the fit-era size. The client unmaximizes before acking the fullscreen
-/// configure, and that unfit is a differing-size exit, so it registers a
-/// recenter, aimed at the center of the *fullscreen* rect the window currently
-/// occupies. The client then unfullscreens, still without acking: the geometry
-/// it commits is the fit-era size the entry saved, so the exit takes the
-/// equal-size branch and restores the position outright. Left untouched, the
-/// unfit's recenter survives, lies inert while the committed size is unchanged,
-/// then fires on the next differing-size commit — a resize — and discards both
-/// the exit's placement and the drag in between.
+/// A fit the client acks, then fullscreen — the entry saves the fit-era size.
+/// An unfit runs before the client acks the fullscreen configure, and that
+/// unfit is a differing-size exit, so it registers a recenter, aimed at the
+/// center of the *fullscreen* rect the window currently occupies. Bindings and
+/// maximize requests both skip a fullscreen window, so the unfit is called
+/// directly: the drop guards the exit should anything else come to owe a
+/// recenter across a fullscreen. The client then unfullscreens, still without
+/// acking: the geometry it commits is the fit-era size the entry saved, so the
+/// exit takes the equal-size branch and restores the position outright. Left
+/// untouched, the unfit's recenter survives, lies inert while the committed
+/// size is unchanged, then fires on the next differing-size commit — a resize
+/// — and discards both the exit's placement and the drag in between.
 #[test]
 fn fullscreen_exit_drops_the_stale_recenter_so_the_next_resize_does_not_teleport() {
     let mut f = Fixture::new();
@@ -910,11 +1058,10 @@ fn fullscreen_exit_drops_the_stale_recenter_so_the_next_resize_does_not_teleport
         "precondition: fullscreen"
     );
 
-    // Unmaximize, still without acking. Fit membership survives fullscreen, so
-    // this runs a real unfit, and the pre-fit size it restores differs from the
+    // Unfit, still without acking. Fit membership survives fullscreen, so this
+    // runs a real unfit, and the pre-fit size it restores differs from the
     // fit-era geometry the client still commits — a recenter is left owed.
-    let cw = f.client(id).window(&surface);
-    cw.unset_maximized();
+    f.state().unfit_window(&window);
     f.double_roundtrip(id);
     let root = super::server_surface(&window);
     assert!(
@@ -1768,12 +1915,11 @@ fn fill_at_zoom_and_pan_uses_canvas_space_usable_area() {
 }
 
 fn config_ssd() -> Config {
-    let mut config = Config::default();
-    config.decorations.default_mode = DecorationMode::Server;
-    config.decorations.border_width = 5;
     // A non-zero outer gap is what makes the border's own contribution to the
     // inset legible below; at 0 the two are indistinguishable.
-    config.snap_outer_gap = 12.0;
+    let mut config = config("[snap]\nouter_gap = 12.0\n");
+    config.decorations.default_mode = DecorationMode::Server;
+    config.decorations.border_width = 5;
     config
 }
 

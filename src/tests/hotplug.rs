@@ -4,9 +4,18 @@
 //! assert. Client-side `wl_surface` enter/leave aren't recorded, so window
 //! membership is asserted server-side via `output_for_window`.
 
-use smithay::utils::Point;
+use smithay::desktop::layer_map_for_output;
+use smithay::output::Output;
+use smithay::utils::{Logical, Point};
+use wayland_client::protocol::wl_surface::WlSurface as ClientSurface;
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
+    Anchor, KeyboardInteractivity,
+};
 
-use super::{Fixture, config, map_window, window_by_app_id};
+use super::client::{ClientId, LayerConfigureProps};
+use super::input_backend::{key_press, key_release};
+use super::{Fixture, TICK, config, keyboard_focus, map_window, server_surface, window_by_app_id};
 
 /// A window on the surviving output keeps its stage entry when a different
 /// output is unplugged.
@@ -483,5 +492,376 @@ position = [0, 0]
         scales.last(),
         Some(&180),
         "the widget renders for its own 1.5 output, got {scales:?}"
+    );
+}
+
+/// A view a test parks on an output before unplugging it: off the default
+/// centred camera, and at a zoom the round trip through a viewport centre
+/// keeps exact.
+type View = (Point<f64, Logical>, f64);
+const PANNED: View = (Point::new(-1234.0, -5678.0), 0.5);
+
+fn park(output: &Output, (camera, zoom): View) {
+    let mut os = crate::state::output_state(output);
+    os.camera = camera;
+    os.camera_target = None;
+    os.zoom = zoom;
+    os.zoom_target = None;
+}
+
+fn view(output: &Output) -> View {
+    let os = crate::state::output_state(output);
+    (os.camera, os.zoom)
+}
+
+/// A monitor unplugged beside another comes back at the view it had, though the
+/// state file stops listing it once it is unmapped.
+#[test]
+fn a_second_monitor_plugged_back_in_gets_its_view_back() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let out2 = f.add_output(2, (1920, 1080));
+    park(&out2, PANNED);
+
+    f.remove_output(&out2);
+    let back = f.hotplug_output(2, (1920, 1080));
+
+    assert_eq!(view(&back), PANNED);
+}
+
+#[test]
+fn the_last_monitor_plugged_back_in_gets_its_view_back() {
+    let mut f = Fixture::new();
+    let out1 = f.add_output(1, (1920, 1080));
+    park(&out1, PANNED);
+
+    f.remove_output(&out1);
+    let back = f.hotplug_output(1, (1920, 1080));
+
+    assert_eq!(view(&back), PANNED);
+}
+
+/// The last monitor comes back at the view its placeholder reached while it
+/// was away, not the one it was unplugged at.
+#[test]
+fn the_last_monitor_comes_back_at_the_view_its_placeholder_reached() {
+    let mut f = Fixture::new();
+    let out1 = f.add_output(1, (1920, 1080));
+    park(&out1, PANNED);
+    f.remove_output(&out1);
+    let moved: View = (Point::from((2048.0, 512.0)), 0.25);
+    park(&out1, moved);
+
+    let back = f.hotplug_output(1, (1920, 1080));
+
+    assert_eq!(view(&back), moved);
+}
+
+/// The same when a window mapped while no monitor was attached moved it.
+#[test]
+fn the_last_monitor_comes_back_where_a_window_mapped_while_away_moved_its_view() {
+    let mut f = Fixture::with_config(config(
+        r#"
+[zoom]
+reset_on_new_window = true
+"#,
+    ));
+    let out1 = f.add_output(1, (1920, 1080));
+    park(&out1, PANNED);
+    f.remove_output(&out1);
+    let id = f.add_client();
+    map_window(&mut f, id, "a", (400, 300));
+    let moved = f.state().landing_view_on(&out1);
+    assert_ne!(
+        moved, PANNED,
+        "precondition: the map moved the placeholder's view"
+    );
+
+    let back = f.hotplug_output(1, (1920, 1080));
+
+    assert_eq!(view(&back), moved);
+}
+
+/// Control: a monitor never seen before starts at the default centred view,
+/// whatever view another unplugged monitor holds.
+#[test]
+fn a_monitor_never_seen_before_starts_at_the_default_view() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let out2 = f.add_output(2, (1920, 1080));
+    park(&out2, PANNED);
+    f.remove_output(&out2);
+
+    let fresh = f.hotplug_output(3, (1920, 1080));
+
+    assert_eq!(view(&fresh), (Point::from((-960.0, -540.0)), 1.0));
+}
+
+#[test]
+fn a_monitor_unplugged_again_comes_back_at_its_latest_view() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let out2 = f.add_output(2, (1920, 1080));
+    park(&out2, PANNED);
+    f.remove_output(&out2);
+    let back = f.hotplug_output(2, (1920, 1080));
+
+    let later: View = (Point::from((2048.0, 512.0)), 0.25);
+    park(&back, later);
+    f.remove_output(&back);
+    let again = f.hotplug_output(2, (1920, 1080));
+
+    assert_eq!(view(&again), later);
+}
+
+/// A monitor unplugged while showing a fullscreen window comes back at the view
+/// from before the fullscreen, which the unplug ends.
+#[test]
+fn a_monitor_unplugged_in_fullscreen_comes_back_at_the_view_before_it() {
+    let mut f = Fixture::with_config(config(
+        r#"
+[[window_rules]]
+app_id = "fs"
+output = "HEADLESS-2"
+"#,
+    ));
+    f.add_output(1, (1920, 1080));
+    let out2 = f.add_output(2, (1920, 1080));
+    let id = f.add_client();
+    let surface = map_window(&mut f, id, "fs", (400, 300));
+    let window = window_by_app_id(&mut f, "fs").unwrap();
+    park(&out2, PANNED);
+    f.client(id).window(&surface).set_fullscreen(None);
+    f.double_roundtrip(id);
+    assert_eq!(
+        f.state().stage.fullscreen_output_of(&window),
+        Some("HEADLESS-2")
+    );
+    assert_ne!(
+        view(&out2),
+        PANNED,
+        "precondition: the fullscreen parked the view elsewhere"
+    );
+
+    f.remove_output(&out2);
+    let back = f.hotplug_output(2, (1920, 1080));
+
+    assert_eq!(view(&back), PANNED);
+}
+
+/// One tick into a flight from [`PANNED`] towards `landing`: under way, landed
+/// nowhere yet.
+fn tick_into_flight(f: &mut Fixture, output: &Output, landing: View) {
+    f.state().tick_viewports(TICK);
+    let now = view(output);
+    assert!(
+        now != PANNED && now != landing,
+        "precondition: the flight is under way, at {now:?}"
+    );
+}
+
+/// A monitor unplugged mid-pan comes back at the view the pan was heading to,
+/// not at the frame it had reached.
+#[test]
+fn a_monitor_unplugged_mid_pan_comes_back_at_the_pans_target() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let out2 = f.add_output(2, (1920, 1080));
+    park(&out2, PANNED);
+    let landing: View = (Point::from((2048.0, 512.0)), PANNED.1);
+    crate::state::output_state(&out2).camera_target = Some(landing.0);
+    tick_into_flight(&mut f, &out2, landing);
+
+    f.remove_output(&out2);
+    let back = f.hotplug_output(2, (1920, 1080));
+
+    assert_eq!(view(&back), landing);
+}
+
+/// The same for a zoom, whose camera lands where its anchor puts it.
+#[test]
+fn a_monitor_unplugged_mid_zoom_comes_back_at_the_zooms_landing() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let out2 = f.add_output(2, (1920, 1080));
+    park(&out2, PANNED);
+    // Holding canvas (1000, 2000) at screen (960, 540) at zoom 0.25 puts the
+    // camera at (1000 - 960 / 0.25, 2000 - 540 / 0.25).
+    let landing: View = (Point::from((-2840.0, -160.0)), 0.25);
+    f.state().set_camera_anchor(
+        &out2,
+        Point::from((1000.0, 2000.0)),
+        Point::from((960.0, 540.0)),
+        landing.1,
+    );
+    tick_into_flight(&mut f, &out2, landing);
+
+    f.remove_output(&out2);
+    let back = f.hotplug_output(2, (1920, 1080));
+
+    assert_eq!(view(&back), landing);
+}
+
+/// Layers held in any output's layer map, the placeholder's included.
+fn mapped_layers(f: &mut Fixture) -> usize {
+    let outputs: Vec<Output> = f.state().space.outputs().cloned().collect();
+    outputs
+        .iter()
+        .map(|o| layer_map_for_output(o).layers().count())
+        .sum()
+}
+
+/// A Top bar created with no output named, mapped the way a bar maps it if the
+/// compositor configures it.
+fn create_bar(f: &mut Fixture, id: ClientId, kb: KeyboardInteractivity) -> ClientSurface {
+    let layer = f.client(id).create_layer(None, Layer::Top, "bar");
+    let surface = layer.surface.clone();
+    layer.set_configure_props(LayerConfigureProps {
+        size: Some((300, 40)),
+        anchor: Some(Anchor::Top),
+        kb_interactivity: Some(kb),
+        ..Default::default()
+    });
+    layer.commit();
+    f.roundtrip(id);
+    // A layer closed at its creation is sent no configure to answer.
+    if !f.client(id).layer(&surface).configures_received.is_empty() {
+        let layer = f.client(id).layer(&surface);
+        layer.set_size(300, 40);
+        layer.attach_new_buffer();
+        layer.ack_last_and_commit();
+        f.double_roundtrip(id);
+    }
+    surface
+}
+
+/// A bar created while no monitor is attached has no output to live on: it is
+/// closed, not mapped on the placeholder the last monitor left.
+#[test]
+fn a_bar_created_with_no_monitor_attached_is_closed() {
+    let mut f = Fixture::new();
+    let out = f.add_output(1, (1920, 1080));
+    f.remove_output(&out);
+    let id = f.add_client();
+
+    let bar = create_bar(&mut f, id, KeyboardInteractivity::None);
+
+    assert!(
+        f.client(id).layer(&bar).close_requested,
+        "the bar must be closed"
+    );
+    assert_eq!(mapped_layers(&mut f), 0, "no layer map may hold the bar");
+    // Retires the placeholder, which teardown counts as a leak.
+    f.hotplug_output(1, (1920, 1080));
+}
+
+/// A launcher asking for the keyboard while no monitor is attached is closed
+/// before it can take it, and the keyboard stays with the window once a
+/// monitor is plugged back in.
+#[test]
+fn a_launcher_created_with_no_monitor_attached_does_not_take_the_keyboard() {
+    let mut f = Fixture::new();
+    let out = f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    map_window(&mut f, id, "a", (400, 300));
+    let window = window_by_app_id(&mut f, "a").unwrap();
+    f.remove_output(&out);
+
+    let launcher = create_bar(&mut f, id, KeyboardInteractivity::Exclusive);
+
+    assert_eq!(
+        keyboard_focus(&mut f),
+        Some(server_surface(&window)),
+        "the launcher must not take the keyboard"
+    );
+    assert!(f.client(id).layer(&launcher).close_requested);
+
+    f.hotplug_output(1, (1920, 1080));
+    f.double_roundtrip(id);
+    assert_eq!(keyboard_focus(&mut f), Some(server_surface(&window)));
+}
+
+/// Guard: with a monitor attached the same bar maps and stays open.
+#[test]
+fn a_bar_created_with_a_monitor_attached_maps() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+
+    let bar = create_bar(&mut f, id, KeyboardInteractivity::None);
+
+    assert!(!f.client(id).layer(&bar).close_requested);
+    assert_eq!(mapped_layers(&mut f), 1);
+}
+
+/// Guard: once a monitor is plugged back in, a bar created then maps and
+/// stays open.
+#[test]
+fn a_bar_created_after_the_monitor_is_plugged_back_in_maps() {
+    let mut f = Fixture::new();
+    let out = f.add_output(1, (1920, 1080));
+    f.remove_output(&out);
+    f.hotplug_output(1, (1920, 1080));
+    let id = f.add_client();
+
+    let bar = create_bar(&mut f, id, KeyboardInteractivity::None);
+
+    assert!(!f.client(id).layer(&bar).close_requested);
+    assert_eq!(mapped_layers(&mut f), 1);
+}
+
+const KEY_Z: u32 = 44;
+
+/// Unplugging a monitor ends the pointer grab, and with it a menu open on any
+/// monitor: the menu is dismissed, and the keyboard goes back to its window.
+#[test]
+fn unplugging_a_monitor_dismisses_an_open_menu() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let out2 = f.add_output(2, (1920, 1080));
+    let id = f.add_client();
+    let parent = map_window(&mut f, id, "parent", (400, 300));
+    let window = window_by_app_id(&mut f, "parent").unwrap();
+    let popup = f.client(id).create_popup(&parent);
+    let menu = popup.surface.clone();
+    popup.commit();
+    f.roundtrip(id);
+    let popup = f.client(id).popup(&menu);
+    popup.grab(1);
+    popup.attach_new_buffer();
+    popup.ack_last_and_commit();
+    f.double_roundtrip(id);
+    assert!(
+        f.state().popup_grab.is_some(),
+        "precondition: the menu holds a popup grab"
+    );
+    // A key typed into the menu moves the keyboard onto it.
+    key_press(&mut f, KEY_Z);
+    key_release(&mut f, KEY_Z);
+    assert_ne!(
+        keyboard_focus(&mut f),
+        Some(server_surface(&window)),
+        "precondition: the keyboard is on the menu"
+    );
+
+    f.remove_output(&out2);
+    f.roundtrip(id);
+
+    assert!(
+        f.client(id).popup(&menu).popup_done,
+        "the menu must be dismissed"
+    );
+    assert!(
+        f.state().popup_grab.is_none(),
+        "the popup grab must be released"
+    );
+    assert!(
+        !f.state().seat.get_pointer().unwrap().is_grabbed(),
+        "the pointer must not stay grabbed"
+    );
+    assert_eq!(
+        keyboard_focus(&mut f),
+        Some(server_surface(&window)),
+        "the keyboard must go back to the menu's window"
     );
 }

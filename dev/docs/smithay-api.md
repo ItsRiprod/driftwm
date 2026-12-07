@@ -190,7 +190,7 @@ tool.proximity_out(self, &tool::ProximityOutEvent { serial, time });
 - `under` is `Option<(ToolFocus, Point<f64, Logical>)>` and may be `None`; every other call before `proximity_in` is dropped with a warning ("the tool hasn't entered tablet proximity"), so pass `None` rather than skipping `proximity_in`.
 - `AxisFrame` has public `Option` fields (`pressure`, `distance`, `tilt`, `rotation`, `slider`, `wheel`) and builder methods; `changed_axes` in `src/input/tablet.rs` fills it from a backend event's `*_has_changed` flags.
 - `FocusTarget` forwards `TabletToolTarget` to `WlSurface`'s impl (`src/state/focus.rs`). smithay calls a target's `proximity_out` whether or not its client bound the tool, so anything done there beyond forwarding reaches pointer-only clients too. `TabletSeat::with_tools` holds the seat lock across its callback and deadlocks if the callback uses a tool handle (master `7ddcd173` replaces it with `get_tools`).
-- `TabletToolHandle::client_tools(&client) -> impl Iterator<Item = ZwpTabletToolV2>` (`wayland/tablet_manager/tablet_tool.rs`) lists the live `zwp_tablet_tool_v2` instances a client holds for that tool, so non-empty means the client has the tool bound; `wl_pointer_under` in `src/input/mod.rs` gates `wl_pointer` delivery on it. The `Client` comes from `WlSurface::client()`. The iterator holds the instance list's mutex while it lives, so consume it in place. That mutex is not the tool's grab mutex, so calling `client_tools` from inside a `TabletToolTarget` callback is safe.
+- `TabletToolHandle::client_tools(&client) -> impl Iterator<Item = ZwpTabletToolV2>` (`wayland/tablet_manager/tablet_tool.rs`) lists the live `zwp_tablet_tool_v2` instances a client holds for that tool, so non-empty means the client has the tool bound; `wl_pointer_under` in `src/input/pointer_focus.rs` gates `wl_pointer` delivery on it. The `Client` comes from `WlSurface::client()`. The iterator holds the instance list's mutex while it lives, so consume it in place. That mutex is not the tool's grab mutex, so calling `client_tools` from inside a `TabletToolTarget` callback is safe.
 - Tool grabs mirror the pointer's (`input/tablet/tool/{mod,grab}.rs`): `TabletToolHandle::{has_grab(serial), is_grabbed(), grab_start_data(), with_grab(..), set_grab(data, grab, time, serial, focus), unset_grab(data, serial, time)}`. `tool::GrabStartData { focus: Option<(ToolFocus, Point)>, trigger: GrabTrigger::{Proximity, Tip, Button(u32)}, location }`. A tip down installs the implicit `DownGrab`, keyed on the `DownEvent`'s serial (the one the client reads in `zwp_tablet_tool_v2.down`) with the tool's focus as start focus; it ends on up or proximity-out and pins tool focus to that surface meanwhile.
 - **No client request validates against a tool.** smithay's `wl_data_device.start_drag` handler (`wayland/selection/data_device/device.rs`) checks `pointer.has_grab(serial)`, then `touch.has_grab(serial)`, and denies otherwise, before `dnd_requested` ever runs, so a drag citing a tablet serial passes only if the pointer grab carries that same serial, and then replaces whatever grab that is. xdg move/resize validation is driftwm's own (`check_grab` in `src/handlers/xdg_shell.rs`), as is the popup-grab serial check. driftwm lends the tip's serial only to a press forwarded to a client (`forward_serial` in `on_pointer_button`), so all three accept a tablet client while a binding's grab stays out of reach.
 - `DnDGrab<D, S, F>` (`input/dnd/grab.rs`) is generic over its source: `S` is `WlDataSource`, or `WlSurface` for a drag with no source. Those are the only `dnd::Source` impls. Its pointer `motion` sends `wl_pointer` to the *start* focus and hands the `focus` argument to `wl_data_device` as the drop target, so a filter on `under` changes the drop target, not `wl_pointer`. The release unsets it with `restore_focus`, which re-sends a motion to `pending_focus`, the `focus` last handed to `PointerHandle::motion`, so the drop target gets a `wl_pointer` enter.
@@ -198,6 +198,21 @@ tool.proximity_out(self, &tool::ProximityOutEvent { serial, time });
 ### Touch (`FrameMarker`, rev `4cf0b620`)
 
 `TouchTarget` and `TouchGrab` methods lost their `seq: Serial` parameter. `frame` and `cancel` carry a `FrameMarker` instead, and a target implements `last_frame(&self, seat, data) -> Option<FrameMarker>` so `TouchHandle` can send one `frame`/`cancel` per client rather than per slot (`WlSurface` answers from `client_compositor_state(client).last_touch_frame()`; `FocusTarget` forwards). `TouchInnerHandle::set_grab(handler, data, serial, grab)` takes an ordinary serial — smithay's `DefaultGrab` passes the down event's; driftwm's gesture grab mints one with `SERIAL_COUNTER`.
+
+### Touch slots (rev `4cf0b620`)
+
+- **The libinput backend's `TouchSlot` is libinput's per-device slot** (`TouchEventSlot::slot`, `backend/libinput/mod.rs`), never `seat_slot()`: two touchscreens' first fingers both arrive as slot 0. A single-touch device's slot is `None`. Build one with `TouchSlot::from(Option<u32>)`; the field is private, and `i32::from(slot)` reads it back (`-1` for `None`).
+- **`TouchHandle` keys its touch points by slot alone** (`TouchInternal::focus`, `input/touch/mod.rs`): a `down` on a live slot overwrites that point's focus and location, and an `up` or `motion` for an unknown slot does nothing. driftwm hands every downstream consumer a seat-wide slot instead (`TouchState::claim_seat_slot` and its siblings in `src/input/touch.rs`).
+- **The winit backend posts a `TouchCancel` after every lift**: a touch release arrives as motion + `TouchUp`, then winit's `PointerLeft` for the finger becomes a cancel naming the same id (`backend/winit/mod.rs`).
+- **libinput (1.30.3) cancels every touching slot before a device goes**: on unplug and on `libinput_suspend` alike it posts one `TOUCH_CANCEL` per touching slot, then a frame, then `DEVICE_REMOVED` (`fallback_return_to_neutral_state` in `evdev-fallback.c`). A finger still down when a device is re-added posts nothing at all until it lifts and lands again.
+
+### Touch drag-and-drop (rev `4cf0b620`)
+
+- **Admission is the serial alone.** `wl_data_device.start_drag` (`wayland/selection/data_device/device.rs`) admits a touch drag when `touch.has_grab(serial)`, an equality test against the serial `set_grab` stored (`input/touch/mod.rs`), and then calls `dnd_requested` with `GrabType::Touch`. It checks neither the start slot, nor how many fingers are down, nor whether the client is the grab's focus. A grab keeps its serial for its whole life, so a serial cited after its finger lifted still matches.
+- **The focus argument of `TouchHandle::motion` is the drop target.** `TouchInternal::motion` ignores it and delivers to the slot's stored focus; only `DnDGrab`'s touch `motion` (`input/dnd/grab.rs`) reads it, handing it to `update_focus`, which enters, moves over or leaves a `wl_data_device` target and sends `location - origin` as the surface-local point. With `None` nothing is ever entered, and the lift finds no target.
+- **The touch `DnDGrab` follows its start slot only.** `motion` and `up` of any other slot return at once, and `down` swallows every new finger, so a finger landing mid-drag reaches nobody. Its own finger's motion still goes to the origin through the inner handle (`touch_focus()` is `None` without the `xwayland` feature, and the stored focus wins anyway), so the origin keeps getting `wl_touch.motion`.
+- **The drag's own lift never reaches the origin.** `up` for the start slot sets `should_drop` and unsets the grab without `handle.up`: the origin gets no `wl_touch.up`, and `TouchInternal` keeps the slot focused on the origin until another `up`, a `down` on that slot, or a `cancel` that reaches it. A `cancel` reaches only the slots not yet settled by a `frame`, and clears the focus of each one it reaches.
+- **`dropped` and `cancelled` run under the input handle's mutex.** `unset` runs `drop` or `cancel`, which call `DndGrabHandler::dropped` / `cancelled`, and `unset` runs from inside a grab callback (the lift, `cancel`, a replacing `set_grab`) or from `unset_grab`, all with the touch handle's (for a pointer drag, the pointer's) inner mutex locked. `TouchInternal::with_grab` runs it too, still under that mutex, when the grab's start focus is no longer alive: every `down`, `up`, `motion`, `frame`, `cancel`, `shape` and `orientation` on the handle checks first. A touch drag inherits its start focus with the start data of the grab it replaces: the surface under the sequence's first finger, which need not be the origin `start_drag` names. The drag ends on the next touch event after that surface dies. Nothing they call may take that lock again: no `is_grabbed`, `with_grab`, `grab_start_data`, `set_grab`, `unset_grab`, `frame` or `cancel` on that handle.
 
 
 ### MemoryRenderBuffer
@@ -440,6 +455,90 @@ the event types you actually produce:
 
 driftwm's synthetic backend for tests lives in `src/tests/input_backend.rs`.
 
+## libinput source and calloop `EventSource` (rev `4cf0b620`, calloop 0.14.4)
+
+Source: smithay `src/backend/libinput/mod.rs` (`impl EventSource for
+LibinputInputBackend`, ~line 707); calloop `src/sources/mod.rs`.
+
+- `LibinputInputBackend`'s `process_events` ignores `readiness`, does nothing
+  unless `token` is its own, calls `context.dispatch()?` **once**, then pops
+  every queued libinput event (`for event in &mut self.context`, which is
+  `libinput_get_event` only, no I/O) and calls the callback once per event. It
+  returns `Ok(PostAction::Continue)` unless `context.dispatch()` fails, whose
+  `io::Error` it returns. Registered `Interest::READ`, `Mode::Level`;
+  `reregister` takes `factory.token()` again, and calloop builds that factory
+  as `TokenFactory::new(reg_token)` (sub-id cleared), so the token has the
+  same value as at registration and one stored from an earlier
+  `process_events` stays valid. Tablet-pad events fall to a silent `_ => {}`
+  (~line 868); a `trace!` arm only catches sub-kinds smithay does not match,
+  in practice the legacy `PointerEvent::Axis` that libinput 1.19+ posts beside
+  the `Scroll*` events (`input` 0.10 with `libinput_1_19`). Event types
+  `input` 0.10 does not know never reach smithay (its iterator skips them).
+  Every switch toggle is delivered. `SpecialEvent` is `UnusedEvent`.
+- Because the iterator pops libinput's queue while the callback runs, events
+  libinput queues *during* handling (a send-events change) are delivered in
+  the same readiness. A wrapper that collects first must pass again to keep
+  that, and bound its passes: each pass's `dispatch()` also reads fresh fd
+  data, so a device reporting faster than handling never lets it finish.
+- **libinput (1.30) posts a removed device's synthetic releases and its
+  `DeviceRemoved` within one `libinput_dispatch`, releases first**:
+  `evdev_device_dispatch` handles a read's `-ENODEV` (a revoked fd: logind on
+  a VT switch) by calling `evdev_device_remove` inline. So one drain holds
+  both. An unplug differs: the kernel releases held keys itself
+  (`input_disconnect_device`), and that release can land in an earlier drain
+  than the removal.
+- calloop `EventSource`: associated `Event`, `Metadata`, `Ret`,
+  `Error: Into<Box<dyn Error + Sync + Send>>`;
+  `process_events<F>(&mut self, Readiness, Token, F) -> Result<PostAction,
+  Self::Error> where F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret`;
+  `register`/`reregister(&mut self, &mut Poll, &mut TokenFactory)`,
+  `unregister(&mut self, &mut Poll)`, all `-> calloop::Result<()>`; defaults:
+  `const NEEDS_EXTRA_LIFECYCLE_EVENTS = false`, `before_sleep() ->
+  calloop::Result<Option<(Readiness, Token)>>` (`Ok(None)`),
+  `before_handle_events(&mut self, EventIterator<'_>)` (no-op). calloop's own
+  `impl EventSource for Box<T>` shows a full delegation. `Poll`, `Readiness`,
+  `Token`, `TokenFactory`, `PostAction`, `EventIterator` are at the crate root.
+- **Asking calloop for another turn**: with `NEEDS_EXTRA_LIFECYCLE_EVENTS =
+  true`, `before_sleep` runs every loop iteration; returning
+  `Ok(Some((readiness, token)))` makes calloop poll with a zero timeout and
+  dispatch that synthetic event first (`loop_logic.rs` ~445-512), after the
+  other sources and the `run` closure have had their turn. The token must be
+  one the source accepts: for the libinput source, the token poll delivered
+  to `process_events`. `LibinputBatches` (`src/backend/udev.rs`) uses this.
+  The synthetic event is dispatched in the same iteration: calloop's early
+  return for an interrupted zero-timeout poll cannot fire (polling's
+  `Poller::wait` retries `EINTR` itself); if it did, the event would stay
+  queued for the next dispatch, without the zero timeout. `before_sleep` runs
+  once per entry in calloop's lifecycle list, and each reregister adds
+  another entry (`sources/mod.rs` ~355), so it can run more than once in one
+  dispatch; a `take()` makes every call after the first answer `None`.
+- **Telling relative from absolute pointers**, in this order: no
+  `DeviceCapability::Pointer` is not a pointer (tablet tools have acceleration
+  config but no pointer capability); `config_calibration_has_matrix()` is
+  absolute, even with acceleration (`evdev-fallback.c` gives a calibration
+  matrix exactly when the device has ABS_X and ABS_Y, and such a device can
+  post absolute motion; touchpads never have one); `config_accel_is_available()`
+  is relative (`evdev.c` sets up acceleration for a pointer exactly when it
+  has REL_X and REL_Y, `evdev-mt-touchpad.c` always for a touchpad); a pointer
+  with neither never moves. libinput gives the pointer capability to a
+  keyboard node with REL_WHEEL or REL_HWHEEL (many consumer-control nodes).
+- **Devices present at startup wait for fd activity**: libinput queues
+  `DeviceAdded` at `udev_assign_seat` (and at `resume`) without making its fd
+  readable, so they are not delivered until input, a hotplug or a libinput
+  timer wakes it. Nothing outside smithay can name the source's registration
+  token, so calloop cannot dispatch it without a readiness. Iterating the
+  `Libinput` context pops the queue without I/O (`dispatch()` would read
+  device fds and consume real input), so the startup devices need a manual
+  pop-only drain. What else can be queued at device creation: a reliable
+  closed lid's and a tablet-mode switch's initial `SwitchToggle`, and a
+  totem's initial proximity and tip. At `resume` the queue can also hold the
+  suspend's synthetic releases and touch cancels, so a drain there would drop
+  events the held-press logic needs. Startup devices bypass smithay's "New
+  device" log line, so the drain logs its own.
+- `input` 0.10 `Device` equality compares the raw `libinput_device` pointer,
+  so the device of an event and of its `DeviceRemoved` compare equal. The crate
+  has no safe peek at libinput's queue (`libinput_next_event_type`).
+
 ## Gotchas
 
 ### Compositor / Protocol Essentials
@@ -484,17 +583,20 @@ driftwm's synthetic backend for tests lives in `src/tests/input_backend.rs`.
 - **PopupKeyboardGrab/PopupPointerGrab** at `smithay::desktop::{PopupKeyboardGrab, PopupPointerGrab}`.
 - **PopupUngrabStrategy** at `smithay::desktop::PopupUngrabStrategy`, NOT `smithay::wayland::shell::xdg`.
 - **Never call `data.seat.get_pointer()` inside `PointerGrab::unset()`** — `unset()` runs while smithay's internal pointer mutex is held; re-entering it via `get_pointer()` deadlocks. Do all side-effects in `button()` before `handle.unset_grab()`.
+- **`unset()` is the one hook every end of a pointer grab passes through.** `PointerHandle::set_grab` calls the installed grab's `unset` before storing the new one (`PointerInternal::set_grab`, `input/pointer/mod.rs`), and so do `PointerHandle::unset_grab` and both `PointerInnerHandle::{set_grab, unset_grab}`; `with_grab` also calls it when it drops a grab whose start focus died. So a grab replaced by another, or torn down from outside (output unplug, session lock), never sees a release — state it set at start has to be undone in `unset`. Ordering trap: a grab constructor that writes shared state *before* `set_grab` has that write seen (and possibly undone) by the outgoing grab's `unset`; write it after the install.
 - **The per-surface user-data mutex is not re-entrant either, and far more code takes it than the name suggests.** `compositor::with_states` locks it for the whole closure, and so do the many APIs built on it — `with_pointer_constraint` (via `with_constraint_data`), `Window::geometry`, `get_parent`, `send_configure`, `with_pending_state`. Re-entering it from another closure on the same surface hangs the compositor: no panic, no log, 0% CPU, every thread in `__futex_wait`. Smithay's own `pointer_constraints::commit_hook` hits the same trap — its comment records the bug biting upstream. See `caveats.md` for the fix.
 - **`with_pointer_constraint(surface, pointer, |c: Option<PointerConstraintRef<'_, D>>| ...) -> T`** hands the closure `None` both when the surface carries no constraint data at all and when it has data but no entry for this pointer. `PointerConstraintRef<'_, D>` derefs to `PointerConstraint`, an `enum { Confined(ConfinedPointer), Locked(LockedPointer) }` with `is_active(&self) -> bool` and `region(&self) -> Option<&RegionAttributes>`. `activate(&self)` and `deactivate(self)` are both idempotent — an `AtomicBool::swap` sends `locked`/`confined` or `unlocked`/`unconfined` only on the edge, and a real deactivation additionally does `remove_entry` when the constraint's lifetime is `Oneshot`. `RegionAttributes { pub rects: Vec<(RectangleKind, Rectangle<i32, Logical>)> }` is `Clone + Debug + Default` but not `PartialEq`, and offers `contains(point)`. driftwm reaches all of it through `src/input/constraint.rs`.
 - **`LayerMap` guard (MutexGuard) must be dropped before calling `keyboard.set_focus()`** — `set_focus` triggers `SeatHandler::focus_changed()` which may need `&mut self`.
 - **Layer surface exclusive focus must be guarded** — only grab keyboard focus when it's not already on this surface. Otherwise every commit from an Exclusive layer surface steals focus back.
-- **`pointer_over_layer` must be reset on layer destroy and fullscreen enter** — stale flag breaks all input until next motion event.
 - **`TouchHandle::is_grabbed()` is true after any `down()`, and `grab_start_data()` is no better** — smithay's touch `DefaultGrab::down` (`input/touch/grab.rs`) installs its own `TouchDownGrab` unconditionally, so `is_grabbed()` can't distinguish "the compositor set a grab" from "a finger is down". `grab_start_data()` is the same tautology under another name: `set_grab` stores *every* grab as `GrabStatus::Active` (`input/touch/mod.rs`) and `grab_start_data()` returns `Some` for any `Active`, so it is `Some` after any `down()` too — it reports the start data of whichever grab is installed, not who installed it. Nothing on `TouchHandle` answers the question; assert on the compositor's own grab bookkeeping instead.
 - **`TouchHandle::frame` and `cancel` (rev `4cf0b620`) warn and return when nothing reached `TouchInternal` since the last frame** (`frame called without prior events`). Only what a grab forwards through `TouchInnerHandle` counts, so a compositor grab that swallows a whole frame — a pan, a held-back finger — leaves nothing pending and the libinput frame that follows would log at warn level on every gesture frame. driftwm gates every `touch.frame` on `TouchState::frame_owed`, set at the delivery point (`TouchTarget for FocusTarget`). `cancel` is not gated: a bare cancel (palm rejection, a lock with fingers down) logs once and revokes nothing, which is also what the per-slot marker check does for a settled slot.
 
 - **`PointerConstraintRef::deactivate(self, state, surface, pointer)` (rev `4cf0b620`) calls `PointerConstraintsHandler::remove_constraint(surface, pointer, Some(&constraint))` from inside the constraint closure** — the surface's user-data lock is still held. driftwm leaves `remove_constraint` at its empty default; anything it did there that touched the surface would be the re-entrant surface-lock freeze again. `new_constraint` and `cursor_position_hint` are default methods now. Smithay master `e3d461a0` moves the callback out of the lock and changes the argument to a `ConstraintRemove` enum.
 - **`ClickGrab` follows a moving start focus** (`51dd62ee`, `c3a96c78`): while the pointer stays over the start surface, `motion` re-derives coordinates from the live focus; once it leaves, the last known location of that surface is used. `SeatHandler::click_grab()` / `touch_down_grab()` let a compositor substitute the implicit grabs.
 - **A `wl_pointer` bound while the pointer is over the client's surface gets `enter` immediately** (`b5b5573c`); a late `wl_touch` gets `down`, a late tablet tool `proximity_in`/`down`. Fixture enter counts shift for objects bound after the cursor arrived.
+- **`PointerHandle::relative_motion(data, focus, &RelativeMotionEvent)` (rev `4cf0b620`) overwrites `pending_focus` with `focus`**, the focus `unset_grab` with restore re-sends a motion to, then calls the grab's `relative_motion`. `PointerInternal::relative_motion` ignores its `focus` argument and delivers to the current focus only, and sends nothing when there is none. `RelativeMotionEvent { delta, delta_unaccel: Point<f64, Logical>, utime: u64 }` carries `utime` in microseconds. `ClickGrab`, `PopupPointerGrab` and driftwm's `forward_pointer_grab_methods!` forward `relative_motion` to the handle.
+- **`Time<Monotonic>::as_millis()` is `(as_micros() / 1000) as u32`**, which wraps after about 50 days, so a millisecond value times 1000 is not a microsecond stamp. `Event::time_msec` defaults to `(time() / 1000) as u32` and no backend overrides it.
+
 ### Trait Impls / Method Clashes
 
 - **WlSurface protocol methods clash with trait methods** — `WlSurface::enter()` is the `wl_surface.enter(output)` protocol method. When delegating `KeyboardTarget::enter` etc. from a newtype, use fully-qualified syntax: `KT::<D>::enter(&self.0, ...)`.
@@ -503,6 +605,7 @@ driftwm's synthetic backend for tests lives in `src/tests/input_backend.rs`.
 ### Rendering
 
 - **Custom shader background via `PixelShaderElement`** — `GlesRenderer::compile_custom_pixel_shader(src, &[UniformName])` compiles GLSL (auto-prepends `#version 100`). `PixelShaderElement::new(shader, area, opaque_regions, alpha, uniforms, kind)` creates a render element. Built-in varyings: `v_coords` (0-1), `size` (output pixels), `alpha`. Custom uniforms via `Uniform::new(name, value)`.
+- **Every pushed custom uniform must be declared, with its type** — at draw time each `Uniform` in an element's list is looked up in the program's declared `UniformName`s (`gles/mod.rs` ~3001 for pixel shaders, ~3187 for texture shaders): an undeclared name fails the draw with `GlesError::UnknownUniform`, a value of the wrong type with `UniformTypeMismatch` (`gles/uniform.rs` ~273). Nothing is pushed per draw beyond the element's own list and GL keeps uniform values per program, so elements sharing one compiled program (every output's background, the canvas capture) must each carry every uniform, or one draws with another's last value.
 - **`render_elements!` macro `<=` form** for concrete renderer: `render_elements! { pub Name<=GlesRenderer>; Variant=Type, }` — generates non-generic enum with `impl RenderElement<GlesRenderer>`.
 - **`space_render_elements()` is public** at `smithay::desktop::space::space_render_elements`. Returns `Vec<SpaceRenderElements<R, E>>`.
 - **Element ordering in damage tracker**: first element = topmost (drawn last), last element = bottommost (drawn first). For background behind windows: use `damage_tracker.render_output()` directly with [cursor, space_elements, background] ordering.

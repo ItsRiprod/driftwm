@@ -30,13 +30,15 @@ use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Size};
 use smithay::wayland::seat::WaylandFocus;
 
 use driftwm::canvas::{Chrome, ScreenPos, content_to_rule, rule_to_internal, screen_to_canvas};
+use driftwm::config::RestoreWindows;
 use driftwm::desktop_entry::AppIdentity;
 use driftwm::session::{self, Origin, SessionEntry, SessionEnvelope, SessionOutput};
 use driftwm::window_ext::WindowExt;
 
 use super::persistence::viewport_moved;
 use super::{
-    AUTO_PLACE_CLUSTER_THRESHOLD, DriftWm, StageWindow, SuspendedId, SuspendedWindow, output_state,
+    AUTO_PLACE_CLUSTER_THRESHOLD, DriftWm, RelaunchCommand, StageWindow, SuspendedId,
+    SuspendedWindow, output_state,
 };
 
 /// How long a move/resize coalesces before the durable write lands.
@@ -84,7 +86,8 @@ pub struct SessionStore {
     /// the saved session.
     pub(crate) carried_forward: Vec<SessionEntry>,
     /// Per-output cameras read at startup, to seed outputs the runtime state
-    /// file hasn't recorded yet (fresh boot).
+    /// file hasn't recorded yet (fresh boot), each updated whenever
+    /// `DriftWm::unplugged_cameras` takes its output's view.
     pub(crate) durable_cameras: HashMap<String, (Point<f64, Logical>, f64)>,
     /// The bookmark registry read from the file at startup, stashed
     /// unconditionally (mirrors `durable_cameras`).
@@ -95,11 +98,18 @@ pub struct SessionStore {
     /// while nothing else holds focus, so an off-screen boot defers the record
     /// to the next one instead of erasing it.
     pub(crate) restore_focus: Option<SuspendedId>,
+    /// Restored stand-ins still to relaunch at session start, in materialize
+    /// order. Only `load_session` fills it, so a reload or a stand-in made
+    /// later never relaunches by itself.
+    pub(crate) startup_relaunches: Vec<SuspendedId>,
+    /// Set by [`DriftWm::start_restored_relaunches`]. Until then nothing
+    /// launches: `load_session` runs before the display is in `child_env`.
+    pub(crate) startup_relaunches_begun: bool,
     /// Per-output camera/zoom as of the last viewport motion that armed the
     /// debounce — the baseline [`DriftWm::session_store_watch_cameras`] diffs
     /// against. Keyed by output name, and dropped there on the first iteration
     /// that finds the output gone. Bounded by the connected outputs, so unlike
-    /// its sibling `state_file_cameras` it is deliberately absent from
+    /// its sibling `state_file.cameras` it is deliberately absent from
     /// `debug_counters`: the fixture does drive this one, and every scenario
     /// with a session path would end above baseline.
     last_seen_cameras: HashMap<String, (Point<f64, Logical>, f64)>,
@@ -125,10 +135,11 @@ impl DriftWm {
         let envelope = session::read(&path);
         // Always stash the durable cameras, even with restore off: the write
         // side carries them forward for outputs not currently connected (see
-        // `per_output_cameras`), so an unplugged monitor's viewport survives the
-        // next steady-state rewrite. The seed is only *applied* to a connecting
-        // output when `restore_camera` is on (see `saved_camera_state`), so
-        // flipping the flag on later restores from a file that never lost it.
+        // `per_output_cameras`), so a monitor not plugged in keeps its viewport
+        // through the next steady-state rewrite. The seed is only *applied* to a
+        // connecting output when `restore_camera` is on (see
+        // `saved_camera_state`), so flipping the flag on later restores from a
+        // file that never lost it.
         self.session_store.durable_cameras = envelope
             .outputs
             .iter()
@@ -151,6 +162,7 @@ impl DriftWm {
             .entries
             .into_iter()
             .filter(valid_entry_geometry)
+            .map(clean_relaunch_command)
             .map(|entry| {
                 if envelope.version == 1 {
                     body_entry_to_frame(entry, chrome)
@@ -161,11 +173,19 @@ impl DriftWm {
             .collect();
         let (materialize, carried) = session::partition_for_restore(entries, |e| {
             self.resolve_restore_windows_for_record(&e.app_id)
+                .restores()
         });
         self.session_store.carried_forward = carried;
         for entry in materialize {
             let held_focus = entry.focused;
+            // A stand-in made on purpose waits for the user, whatever the flag.
+            let relaunch = entry.origin == Origin::Quit
+                && self.resolve_restore_windows_for_record(&entry.app_id)
+                    == RestoreWindows::Relaunch;
             let sid = self.materialize_entry(entry);
+            if relaunch {
+                self.session_store.startup_relaunches.push(sid);
+            }
             // Last flag wins: a hand-edited file with several entries flagged
             // resolves to the last one, not the first. This build's own writes
             // never produce more than one.
@@ -217,6 +237,9 @@ impl DriftWm {
             entry.origin,
             entry.csd,
         ));
+        *s.relaunch_command.borrow_mut() = entry
+            .relaunch_command
+            .and_then(|argv| RelaunchCommand::new(argv, entry.relaunch_label));
         self.map_window(StageWindow::Suspended(s), loc, false);
         sid
     }
@@ -254,10 +277,61 @@ impl DriftWm {
         self.set_suspended_focus(id, SERIAL_COUNTER.next_serial());
     }
 
+    /// Begin relaunching the stand-ins `load_session` restored under
+    /// `restore_windows = "relaunch"`. Called once, from the event loop, when
+    /// the display and `DISPLAY` are in `child_env` for the apps to reach.
+    pub fn start_restored_relaunches(&mut self) {
+        self.session_store.startup_relaunches_begun = true;
+        self.advance_startup_relaunches();
+    }
+
+    /// Launch every queued stand-in whose app has no relaunch in flight; run
+    /// again whenever a pending relaunch ends.
+    ///
+    /// One app relaunches one window at a time: with several pending, a window
+    /// that shows its activation token only after its first sized commit is
+    /// adopted by `app_id` into the oldest stand-in, then moved by its token
+    /// into its own, leaving a slot empty. It also bounds the whole-launch
+    /// fallback, see [`DriftWm::relaunch_at_startup`].
+    pub(crate) fn advance_startup_relaunches(&mut self) {
+        if !self.session_store.startup_relaunches_begun {
+            return;
+        }
+        let queue = std::mem::take(&mut self.session_store.startup_relaunches);
+        let mut waiting = Vec::new();
+        for id in queue {
+            let Some(standin) = self.find_suspended(id) else {
+                continue;
+            };
+            let app_pending = self.pending_relaunches.keys().any(|&pending| {
+                self.find_suspended(pending)
+                    .is_some_and(|s| s.identity.app_id == standin.identity.app_id)
+            });
+            if app_pending {
+                waiting.push(id);
+                continue;
+            }
+            // An app with nothing to launch is logged and stays dormant.
+            self.relaunch_at_startup(id);
+        }
+        self.session_store.startup_relaunches = waiting;
+    }
+
     /// Per-output cameras to restore on connect: the durable fresh-boot seed
     /// with the runtime state file layered on top, so runtime wins within a
-    /// login session and durable only fills gaps the runtime file lacks.
+    /// login session and durable only fills gaps the runtime file lacks. The
+    /// view held for an unplugged output's reconnect is not in it:
+    /// `output_connected` takes that from `unplugged_cameras`, ahead of this.
     pub fn saved_camera_state(&self) -> HashMap<String, (CameraSeed, f64)> {
+        self.saved_camera_state_over(super::read_all_per_output_state())
+    }
+
+    /// As [`Self::saved_camera_state`], with `runtime` in place of what the
+    /// runtime state file holds.
+    pub(crate) fn saved_camera_state_over(
+        &self,
+        runtime: HashMap<String, (CameraSeed, f64)>,
+    ) -> HashMap<String, (CameraSeed, f64)> {
         // Camera restore is opt-in: without it, a connecting output starts at
         // its default centered camera, so the durable seed is withheld here (it
         // still carries forward on the write side). The runtime state file is
@@ -272,7 +346,7 @@ impl DriftWm {
         } else {
             HashMap::new()
         };
-        merge_saved_cameras(durable, super::read_all_per_output_state())
+        merge_saved_cameras(durable, runtime)
     }
 
     /// Cancel a pending debounce and flush now. Test-only on purpose: a
@@ -477,23 +551,70 @@ impl DriftWm {
             self.session_store.restore_focus = None;
         }
         let pending_focus = self.session_store.restore_focus;
+        // Resolved once per write: each resolution stats every application dir.
+        let saved_live: Vec<Option<(Window, AppIdentity)>> = windows
+            .iter()
+            .map(|w| {
+                if include_live {
+                    self.saved_live_window(w)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        // A toggle ends with the window: save the opened frame and the
+        // neighbours where they would sit around it.
+        #[allow(clippy::mutable_key_type)]
+        let mut offsets: HashMap<StageWindow, Point<i32, Logical>> = HashMap::new();
+        #[allow(clippy::mutable_key_type)]
+        let mut opened_csd: HashMap<StageWindow, bool> = HashMap::new();
+        if include_live {
+            // One at a time from the bottom of the stack, each against the
+            // layout the earlier ones left, as closing the windows in turn
+            // would: a neighbour one undo moves may no longer be docked to the
+            // next.
+            let mut layout = self.all_windows_with_snap_rects();
+            for (window, saved) in windows.iter().zip(&saved_live) {
+                let Some((client, _)) = saved else {
+                    continue;
+                };
+                let (loc, size) = self.live_window_rect(client);
+                let loc = loc + offsets.get(window).copied().unwrap_or_default();
+                let Some(undo) = self.decoration_undo_plan(client, Rectangle::new(loc, size))
+                else {
+                    continue;
+                };
+                for (element, shift) in
+                    self.cluster_shift_plan(client, undo.worn, undo.opened, &mut layout)
+                {
+                    *offsets.entry(element).or_default() += shift;
+                }
+                opened_csd.insert(window.clone(), undo.csd);
+            }
+        }
+        let offset = |w: &StageWindow| offsets.get(w).copied().unwrap_or_default();
         // Z-ordered tail: suspended stand-ins + (with restore on) live windows.
         // Tally live windows per app so carried quit records can be deduped
         // against the apps that actually came back.
         let mut tail: Vec<SessionEntry> = Vec::new();
         let mut live_counts: HashMap<String, usize> = HashMap::new();
-        for window in &windows {
+        for (window, saved) in windows.iter().zip(saved_live) {
             let has_focus = focused.as_ref() == Some(window);
             if let Some(s) = window.suspended() {
-                let loc = self.stage.position_of(window).unwrap_or_default();
+                let loc = self.stage.position_of(window).unwrap_or_default() + offset(window);
                 let mut entry = suspended_entry(s, loc, self.suspended_chrome());
                 // `pending_focus` is `None` whenever anything holds focus, so
                 // the two sources can never flag two entries.
                 entry.focused = has_focus || pending_focus == Some(s.id);
                 tail.push(entry);
-            } else if include_live
-                && let Some(mut entry) = self.live_window_entry(window, &mut next_live_id)
-            {
+            } else if let Some((client, identity)) = saved {
+                let mut entry = self.live_window_entry(
+                    &client,
+                    identity,
+                    &mut next_live_id,
+                    offset(window),
+                    opened_csd.get(window).copied(),
+                );
                 entry.focused = has_focus;
                 *live_counts.entry(entry.app_id.clone()).or_default() += 1;
                 tail.push(entry);
@@ -540,7 +661,7 @@ impl DriftWm {
     /// The effective `restore_windows` for `(app_id, title)`: a matching window
     /// rule's override wins, else the global default. Resolved live (not the
     /// stamped applied rule) so a hot-reload takes effect on the next write.
-    fn resolve_restore_windows(&self, app_id: &str, title: &str) -> bool {
+    fn resolve_restore_windows(&self, app_id: &str, title: &str) -> RestoreWindows {
         self.config
             .resolve_window_rules(app_id, title)
             .and_then(|r| r.restore_windows)
@@ -555,7 +676,7 @@ impl DriftWm {
     /// as a stand-in that saves itself again every cycle. A rule with no
     /// `app_id` can't be keyed to a record and is skipped, rather than left to
     /// answer for every app. Last match wins, as in `resolve_window_rules`.
-    fn resolve_restore_windows_for_record(&self, app_id: &str) -> bool {
+    fn resolve_restore_windows_for_record(&self, app_id: &str) -> RestoreWindows {
         self.config
             .window_rules
             .iter()
@@ -565,38 +686,61 @@ impl DriftWm {
             .unwrap_or(self.config.session.restore_windows)
     }
 
-    /// A `Quit` record for one live client window, or `None` when it can't come
-    /// back: a widget, a dialog (has a parent — dead or alive — or is modal,
-    /// matching suspend eligibility), an app a `restore_windows = false` rule
-    /// keeps out of the save, or an app that resolves to no `.desktop` entry.
-    fn live_window_entry(
-        &mut self,
-        window: &StageWindow,
-        next_id: &mut u64,
-    ) -> Option<SessionEntry> {
+    /// A live client window whose `Quit` record the session saves, with the
+    /// identity it relaunches as; `None` when it can't come back: a widget, a
+    /// dialog (has a parent — dead or alive — or is modal, matching suspend
+    /// eligibility), an app a `restore_windows = false` rule keeps out of the
+    /// save, a window with neither a `.desktop` entry nor a relaunch command
+    /// ([`Self::standin_identity`]), or one not on screen yet.
+    fn saved_live_window(&mut self, window: &StageWindow) -> Option<(Window, AppIdentity)> {
         let client = window.client()?.clone();
         if window.is_widget() || window.parent_surface().is_some() || window.is_modal() {
             return None;
         }
-        let app_id = window.app_id_or_class().unwrap_or_default();
-        let title = window.window_title().unwrap_or_default();
-        if !self.resolve_restore_windows(&app_id, &title) {
+        // Until its first placement its rect is provisional; held back for a
+        // deferred adopt, the stand-in it is bound for already saves it.
+        if client
+            .wl_surface()
+            .is_some_and(|surface| self.queues_geometry_request(&surface))
+        {
             return None;
         }
-        let identity = self.resolve_identity(&app_id)?;
+        let app_id = window.app_id_or_class().unwrap_or_default();
+        let title = window.window_title().unwrap_or_default();
+        if !self.resolve_restore_windows(&app_id, &title).restores() {
+            return None;
+        }
+        let identity = self.standin_identity(&app_id, &client)?;
+        Some((client, identity))
+    }
+
+    /// The `Quit` record for a live client window [`Self::saved_live_window`]
+    /// saves as `identity`. `offset` moves the recorded rect and `csd`
+    /// overrides the origin read from the decorations map, for a decoration
+    /// toggle undone for the save.
+    fn live_window_entry(
+        &self,
+        client: &Window,
+        identity: AppIdentity,
+        next_id: &mut u64,
+        offset: Point<i32, Logical>,
+        csd: Option<bool>,
+    ) -> SessionEntry {
         // A CSD window restores to a stand-in whose body is shrunk under the
         // bar, so persist that shrunken body — the same rect a live suspend
         // leaves, so restore + adopt reproduce the original footprint.
-        let csd = client.wl_surface().is_none_or(|s| self.surface_is_csd(&s));
-        let (loc, size) = self.live_window_rect(&client);
-        let body = self.standin_body_rect(Rectangle::new(loc, size), csd);
+        let csd =
+            csd.unwrap_or_else(|| client.wl_surface().is_none_or(|s| self.surface_is_csd(&s)));
+        let (loc, size) = self.live_window_rect(client);
+        let body = self.standin_body_rect(Rectangle::new(loc + offset, size), csd);
         // Recorded as the frame the stand-in will wear, like a live suspend's.
         let chrome = self.suspended_chrome();
         let frame = chrome.frame_size(body.size);
         let (x, y) = content_to_rule(body.loc, body.size, chrome);
+        let (relaunch_command, relaunch_label) = relaunch_fields(RelaunchCommand::get(client));
         let id = *next_id;
         *next_id += 1;
-        Some(SessionEntry {
+        SessionEntry {
             id,
             app_id: identity.app_id,
             desktop_id: identity.desktop_id,
@@ -606,7 +750,9 @@ impl DriftWm {
             origin: Origin::Quit,
             csd,
             focused: false,
-        })
+            relaunch_command,
+            relaunch_label,
+        }
     }
 
     /// The canvas rect a live window restores to. Fullscreen and pinned windows
@@ -636,9 +782,11 @@ impl DriftWm {
         (loc, window.geometry().size)
     }
 
-    /// Current per-output cameras, plus stale entries for outputs that were
-    /// present at boot but are gone now (an unplugged monitor's viewport isn't
-    /// lost — matching the runtime file's behavior).
+    /// Current per-output cameras, plus the durable entry of every output not
+    /// mapped now: the view held for its reconnect (see
+    /// `DriftWm::unplugged_cameras`), or the one the file held at startup for
+    /// an output not seen since. The runtime state file drops an unmapped
+    /// output; this one keeps it for the next login.
     fn per_output_cameras(&self) -> BTreeMap<String, SessionOutput> {
         let mut outputs = BTreeMap::new();
         for output in self.space.outputs() {
@@ -671,6 +819,7 @@ fn suspended_entry(s: &SuspendedWindow, loc: Point<i32, Logical>, chrome: Chrome
     let size = Size::from((size.w.min(max.w), size.h.min(max.h)));
     let frame = chrome.frame_size(size);
     let (x, y) = content_to_rule(loc, size, chrome);
+    let (relaunch_command, relaunch_label) = relaunch_fields(s.relaunch_command.borrow().clone());
     SessionEntry {
         id: s.id.0,
         app_id: s.identity.app_id.clone(),
@@ -681,7 +830,18 @@ fn suspended_entry(s: &SuspendedWindow, loc: Point<i32, Logical>, chrome: Chrome
         origin: s.origin,
         csd: s.csd,
         focused: false,
+        relaunch_command,
+        relaunch_label,
     }
+}
+
+fn relaunch_fields(command: Option<RelaunchCommand>) -> (Option<Vec<String>>, Option<String>) {
+    command.map_or((None, None), |command| {
+        (
+            Some(command.argv().to_vec()),
+            command.label().map(String::from),
+        )
+    })
 }
 
 /// Merge the durable fresh-boot seed under the runtime file, which wins.
@@ -737,6 +897,27 @@ pub(crate) fn valid_entry_geometry(entry: &SessionEntry) -> bool {
         );
     }
     ok
+}
+
+/// Rebuild an entry's relaunch command through [`RelaunchCommand::new`], so a
+/// hand-edit leaves no command with nothing to run (the window relaunches from
+/// its `.desktop` entry instead), no empty label and no label without a
+/// command. Done at load rather than at materialize so a carried-forward record
+/// heals on the next write too.
+fn clean_relaunch_command(mut entry: SessionEntry) -> SessionEntry {
+    let label = entry.relaunch_label.take();
+    let command = entry.relaunch_command.take().and_then(|argv| {
+        let command = RelaunchCommand::new(argv, label);
+        if command.is_none() {
+            tracing::warn!(
+                "session store: ignoring the empty relaunch command of '{}'",
+                entry.app_id
+            );
+        }
+        command
+    });
+    (entry.relaunch_command, entry.relaunch_label) = relaunch_fields(command);
+    entry
 }
 
 /// The canvas range `msg camera` and bookmarks may point the view at.
@@ -846,6 +1027,8 @@ mod tests {
             origin: Origin::Explicit,
             csd: false,
             focused: false,
+            relaunch_command: None,
+            relaunch_label: None,
         }
     }
 

@@ -1,4 +1,5 @@
 mod defaults;
+mod display;
 
 #[path = "../driftly/config.rs"]
 mod driftly;
@@ -21,17 +22,16 @@ use std::hash::Hash;
 
 use smithay::backend::input::AxisSource;
 use smithay::input::keyboard::{Keysym, ModifiersState};
-#[cfg(test)]
-use smithay::utils::Transform;
 use smithay::utils::{Logical, Point};
 
 use defaults::{
     default_bindings, default_gesture_bindings, default_mouse_bindings, default_touch_bindings,
 };
 use parse_helpers::{
-    Warnings, clamp_warn, collect_warn, non_negative, parse_backend_config,
-    parse_decoration_config, parse_effects_config, parse_focus_placement, parse_output_outline,
-    parse_output_rule, parse_window_rule, positive_or_default,
+    Warnings, clamp_warn, collect_warn, finite_non_negative, non_negative, non_negative_or_inf,
+    parse_backend_config, parse_decoration_config, parse_effects_config, parse_focus_placement,
+    parse_output_outline, parse_output_rule, parse_pattern, parse_restore_windows,
+    parse_window_rule, positive_or_default,
 };
 use toml::{ConfigFile, expand_tilde};
 
@@ -84,7 +84,8 @@ fn base_swipe_str(combo: &str) -> String {
 /// swipe before the one-shot direction engine runs. Returns
 /// `(context, combo, base_combo)` triples (context included so the message can
 /// scope the claim — the same combo may fire in another context). `base_key`
-/// maps a per-direction key to its base `Swipe` key.
+/// maps a per-direction key to its base `Swipe` key, or `None` to skip a
+/// candidate that isn't per-direction.
 fn shadowed_direction_bindings<K: Eq + Hash + Clone>(
     bindings: &ContextBindings<K, GestureConfigEntry>,
     candidates: &[(BindingContext, K, String)],
@@ -124,6 +125,46 @@ fn shadowed_direction_bindings<K: Eq + Hash + Clone>(
     out
 }
 
+/// Merge each context's user table into `bindings`, in order. A `"none"`
+/// action unbinds the key in that context. The parsers return the complete
+/// warning text on failure. Returns every inserted binding as
+/// `(context, key, key spelling)`, in insertion order.
+fn merge_context_bindings<K: Eq + Hash + Clone, V>(
+    bindings: &mut ContextBindings<K, V>,
+    tables: [(BindingContext, Option<HashMap<String, String>>); 3],
+    parse_key: impl Fn(&str) -> Result<K, String>,
+    parse_value: impl Fn(&K, &str, &str) -> Result<V, String>,
+    errors: &mut Warnings,
+) -> Vec<(BindingContext, K, String)> {
+    let mut inserted = Vec::new();
+    for (ctx, table) in tables {
+        let Some(entries) = table else {
+            continue;
+        };
+        for (key_str, action_str) in &entries {
+            let key = match parse_key(key_str) {
+                Ok(key) => key,
+                Err(msg) => {
+                    collect_warn(errors, msg);
+                    continue;
+                }
+            };
+            if action_str == "none" {
+                bindings.remove(ctx, &key);
+                continue;
+            }
+            match parse_value(&key, key_str, action_str) {
+                Ok(value) => {
+                    inserted.push((ctx, key.clone(), key_str.clone()));
+                    bindings.insert(ctx, key, value);
+                }
+                Err(msg) => collect_warn(errors, msg),
+            }
+        }
+    }
+    inserted
+}
+
 /// The `[section]` sub-table name of a binding context (`on-window`, etc.).
 fn context_table(context: BindingContext) -> &'static str {
     match context {
@@ -140,10 +181,11 @@ pub struct SessionConfig {
     /// leaves a suspended window behind instead of destroying the window.
     /// Overridable per window rule. Read at close time, so hot-reload applies.
     pub suspend_on_close: bool,
-    /// When true, eligible windows are serialized into the rolling durable save
-    /// and materialized as suspended windows on the next launch. Read at use, so
-    /// hot-reload applies.
-    pub restore_windows: bool,
+    /// Unless `Off`, eligible windows are serialized into the rolling durable
+    /// save and materialized as suspended windows on the next launch, and
+    /// `Relaunch` relaunches them at session start. Read at use, so hot-reload
+    /// applies to what the next save and launch do.
+    pub restore_windows: RestoreWindows,
     /// When true, each output's camera and zoom are seeded from the durable
     /// session on the next launch. Read at load time, so a mid-session flip
     /// takes effect on the next launch, not immediately.
@@ -187,11 +229,15 @@ pub struct Config {
     pub repeat_rate: i32,
     /// Edge auto-pan: activation zone width in pixels from viewport edge.
     pub edge_zone: f64,
-    /// Edge auto-pan: speed range (px/frame). Quadratic ramp from min to max.
+    /// Edge auto-pan: speed range (1 = 180 screen px/s). At depth `d` (0 at the
+    /// zone's inner boundary, 1 at the edge) the speed is
+    /// `d * (min + (max - min) * d²)`, so it eases in from 0 and reaches `max` at the edge.
     pub edge_pan_min: f64,
     pub edge_pan_max: f64,
     /// Cursor edge-pan: pan the viewport when the bare cursor touches a screen
-    /// edge (toggle with `toggle-cursor-pan`). This is the startup default.
+    /// edge (toggle with `toggle-cursor-pan`). Seeds the runtime switch at start
+    /// and whenever a reload changes it; a toggle in between survives a reload
+    /// that leaves it unchanged.
     pub edge_pan_cursor: bool,
     /// Cursor edge-pan activation zone, px from the edge.
     pub edge_pan_cursor_zone: f64,
@@ -237,7 +283,9 @@ pub struct Config {
     pub snap_gap: f64,
     /// Inset from the usable area's edge to a window's title bar / content edge
     /// under fill, parking, focus-nearest's reveal and resize-to-snap's stop.
-    pub snap_outer_gap: f64,
+    /// The `[snap]` value [`Self::outer_gap_on`] falls back to; private so
+    /// nothing reads the margin without naming its output.
+    snap_outer_gap: f64,
     pub snap_distance: f64,
     pub snap_break_force: f64,
     pub snap_corners: bool,
@@ -308,12 +356,20 @@ pub struct Config {
 }
 
 impl Config {
+    /// The `outer_gap` in effect on the output named `connector_name`: its
+    /// `[[outputs]]` override when it carries one, else `[snap] outer_gap`.
+    pub fn outer_gap_on(&self, connector_name: &str) -> f64 {
+        self.output_config(connector_name)
+            .and_then(|c| c.outer_gap)
+            .unwrap_or(self.snap_outer_gap)
+    }
+
     /// Inset from the usable area to a window's visual frame, in canvas px.
     /// `outer_gap` measures to the title bar / content edge and the border lies
     /// outside it, so the frame sits one border closer — outside the usable
     /// area at 0.
-    pub fn outer_frame_inset(&self, border_width: i32) -> f64 {
-        self.snap_outer_gap - border_width as f64
+    pub fn outer_frame_inset(&self, connector_name: &str, border_width: i32) -> f64 {
+        self.outer_gap_on(connector_name) - border_width as f64
     }
 
     pub fn lookup(&self, modifiers: &ModifiersState, sym: Keysym) -> Option<&Action> {
@@ -323,6 +379,14 @@ impl Config {
         };
         combo.normalize();
         self.bindings.get(&combo)
+    }
+
+    pub fn iter_key_bindings(&self) -> impl Iterator<Item = (&KeyCombo, &Action)> {
+        self.bindings.iter()
+    }
+
+    pub fn iter_tap_bindings(&self) -> impl Iterator<Item = (&Modifiers, &Action)> {
+        self.tap_bindings.iter()
     }
 
     /// Look up a tap-modifier binding by the completed chord's modifier set.
@@ -339,7 +403,7 @@ impl Config {
     ) -> Option<&MouseAction> {
         let binding = MouseBinding {
             modifiers: Modifiers::from_state(modifiers),
-            trigger: MouseTrigger::Button(button),
+            trigger: MouseTrigger::for_button(button),
         };
         self.mouse.lookup(&binding, context)
     }
@@ -575,7 +639,7 @@ impl Config {
                                         tap_bindings.insert(mods, action);
                                     }
                                     Err(e) => warn_and_collect!(
-                                        "config: invalid action '{action_str}': {e}"
+                                        "config: invalid tap binding '{key_str}' = '{action_str}': {e}"
                                     ),
                                 }
                             }
@@ -595,12 +659,14 @@ impl Config {
                                     bindings.insert(combo, action);
                                 }
                                 Err(e) => {
-                                    warn_and_collect!("config: invalid action '{action_str}': {e}");
+                                    warn_and_collect!(
+                                        "config: invalid key binding '{key_str}' = '{action_str}': {e}"
+                                    );
                                 }
                             }
                         }
                     }
-                    Err(e) => warn_and_collect!("config: invalid key combo '{key_str}': {e}"),
+                    Err(e) => warn_and_collect!("config: invalid key binding '{key_str}': {e}"),
                 }
             }
         }
@@ -627,141 +693,81 @@ impl Config {
         } else {
             default_mouse_bindings(mod_key)
         };
-        for (ctx, section) in [
-            (BindingContext::OnWindow, raw.mouse.on_window),
-            (BindingContext::OnCanvas, raw.mouse.on_canvas),
-            (BindingContext::Anywhere, raw.mouse.anywhere),
-        ] {
-            if let Some(entries) = section {
-                for (key_str, action_str) in &entries {
-                    match parse_mouse_binding(key_str, mod_key) {
-                        Ok(binding) => {
-                            if action_str == "none" {
-                                mouse_bindings.remove(ctx, &binding);
-                            } else {
-                                match parse_mouse_action(action_str) {
-                                    Ok(action) => {
-                                        mouse_bindings.insert(ctx, binding, action);
-                                    }
-                                    Err(e) => {
-                                        warn_and_collect!(
-                                            "config: invalid mouse action '{action_str}': {e}"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn_and_collect!("config: invalid mouse binding '{key_str}': {e}")
-                        }
-                    }
-                }
-            }
-        }
+        merge_context_bindings(
+            &mut mouse_bindings,
+            [
+                (BindingContext::OnWindow, raw.mouse.on_window),
+                (BindingContext::OnCanvas, raw.mouse.on_canvas),
+                (BindingContext::Anywhere, raw.mouse.anywhere),
+            ],
+            |key| {
+                parse_mouse_binding(key, mod_key)
+                    .map_err(|e| format!("config: invalid mouse binding '{key}': {e}"))
+            },
+            |_, key, action| {
+                parse_mouse_action(action)
+                    .map_err(|e| format!("config: invalid mouse binding '{key}' = '{action}': {e}"))
+            },
+            &mut errors,
+        );
 
         let mut gesture_bindings = if disable_gestures {
             ContextBindings::empty()
         } else {
             default_gesture_bindings(mod_key)
         };
-        // (context, per-direction binding, original combo string) recorded here and
-        // checked for base-swipe shadowing once all bindings are built.
-        let mut gesture_dir_candidates: Vec<(BindingContext, GestureBinding, String)> = Vec::new();
-        for (ctx, section) in [
-            (BindingContext::OnWindow, raw.gestures.on_window),
-            (BindingContext::OnCanvas, raw.gestures.on_canvas),
-            (BindingContext::Anywhere, raw.gestures.anywhere),
-        ] {
-            if let Some(entries) = section {
-                for (key_str, action_str) in &entries {
-                    match parse_gesture_binding(key_str, mod_key) {
-                        Ok(binding) => {
-                            if action_str == "none" {
-                                gesture_bindings.remove(ctx, &binding);
-                            } else {
-                                match parse_gesture_config_entry(&binding.trigger, action_str) {
-                                    Ok(entry) => {
-                                        if swipe_direction_fingers(&binding.trigger).is_some() {
-                                            gesture_dir_candidates.push((
-                                                ctx,
-                                                binding.clone(),
-                                                key_str.clone(),
-                                            ));
-                                        }
-                                        gesture_bindings.insert(ctx, binding, entry);
-                                    }
-                                    Err(e) => {
-                                        warn_and_collect!(
-                                            "config: invalid gesture binding '{key_str}' = '{action_str}': {e}"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn_and_collect!("config: invalid gesture binding '{key_str}': {e}")
-                        }
-                    }
-                }
-            }
-        }
+        let gesture_inserted = merge_context_bindings(
+            &mut gesture_bindings,
+            [
+                (BindingContext::OnWindow, raw.gestures.on_window),
+                (BindingContext::OnCanvas, raw.gestures.on_canvas),
+                (BindingContext::Anywhere, raw.gestures.anywhere),
+            ],
+            |key| {
+                parse_gesture_binding(key, mod_key)
+                    .map_err(|e| format!("config: invalid gesture binding '{key}': {e}"))
+            },
+            |binding, key, action| {
+                parse_gesture_config_entry(&binding.trigger, action).map_err(|e| {
+                    format!("config: invalid gesture binding '{key}' = '{action}': {e}")
+                })
+            },
+            &mut errors,
+        );
 
         let mut touch_bindings = if disable_touch {
             ContextBindings::empty()
         } else {
             default_touch_bindings()
         };
-        let mut touch_dir_candidates: Vec<(BindingContext, GestureTrigger, String)> = Vec::new();
-        for (ctx, section) in [
-            (BindingContext::OnWindow, raw.touch.on_window),
-            (BindingContext::OnCanvas, raw.touch.on_canvas),
-            (BindingContext::Anywhere, raw.touch.anywhere),
-        ] {
-            if let Some(entries) = section {
-                for (key_str, action_str) in &entries {
-                    match parse_touch_trigger(key_str) {
-                        Ok(trigger) => {
-                            if action_str == "none" {
-                                touch_bindings.remove(ctx, &trigger);
-                            } else {
-                                match parse_touch_config_entry(&trigger, action_str) {
-                                    Ok(entry) => {
-                                        if swipe_direction_fingers(&trigger).is_some() {
-                                            touch_dir_candidates.push((
-                                                ctx,
-                                                trigger.clone(),
-                                                key_str.clone(),
-                                            ));
-                                        }
-                                        touch_bindings.insert(ctx, trigger, entry);
-                                    }
-                                    Err(e) => {
-                                        warn_and_collect!(
-                                            "config: invalid touch binding '{key_str}' = '{action_str}': {e}"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn_and_collect!("config: invalid touch binding '{key_str}': {e}")
-                        }
-                    }
-                }
-            }
-        }
+        let touch_inserted = merge_context_bindings(
+            &mut touch_bindings,
+            [
+                (BindingContext::OnWindow, raw.touch.on_window),
+                (BindingContext::OnCanvas, raw.touch.on_canvas),
+                (BindingContext::Anywhere, raw.touch.anywhere),
+            ],
+            |key| {
+                parse_touch_trigger(key)
+                    .map_err(|e| format!("config: invalid touch binding '{key}': {e}"))
+            },
+            |trigger, key, action| {
+                parse_touch_config_entry(trigger, action)
+                    .map_err(|e| format!("config: invalid touch binding '{key}' = '{action}': {e}"))
+            },
+            &mut errors,
+        );
 
         let gesture_shadows =
-            shadowed_direction_bindings(&gesture_bindings, &gesture_dir_candidates, |b| {
+            shadowed_direction_bindings(&gesture_bindings, &gesture_inserted, |b| {
                 swipe_direction_fingers(&b.trigger).map(|fingers| GestureBinding {
                     modifiers: b.modifiers.clone(),
                     trigger: GestureTrigger::Swipe { fingers },
                 })
             });
-        let touch_shadows =
-            shadowed_direction_bindings(&touch_bindings, &touch_dir_candidates, |t| {
-                swipe_direction_fingers(t).map(|fingers| GestureTrigger::Swipe { fingers })
-            });
+        let touch_shadows = shadowed_direction_bindings(&touch_bindings, &touch_inserted, |t| {
+            swipe_direction_fingers(t).map(|fingers| GestureTrigger::Swipe { fingers })
+        });
         for (section, (ctx, combo, base)) in gesture_shadows
             .into_iter()
             .map(|s| ("gestures", s))
@@ -854,6 +860,28 @@ impl Config {
                 enable: t.enable.unwrap_or(true),
                 // `"none"` means auto-detect the touchscreen's output, same as unset.
                 map_to_output: t.map_to_output.clone().filter(|o| o.as_str() != "none"),
+                devices: t
+                    .devices
+                    .iter()
+                    .flatten()
+                    .filter_map(|d| {
+                        // A nameless entry can never match, so drop it like a
+                        // window rule with no criteria.
+                        let Some(name) = d.name.as_deref().map(str::trim).filter(|n| !n.is_empty())
+                        else {
+                            warn_and_collect!(
+                                "config: [[input.touch.devices]] entry with no name, ignoring"
+                            );
+                            return None;
+                        };
+                        Some(TouchDeviceMapping {
+                            name: parse_pattern(name.to_string(), &mut errors),
+                            // `"none"` opts this device out of the global
+                            // `map_to_output`, same sentinel as the scalar.
+                            map_to_output: d.map_to_output.clone().filter(|o| o.as_str() != "none"),
+                        })
+                    })
+                    .collect(),
             }
         };
 
@@ -865,19 +893,22 @@ impl Config {
         };
 
         let gesture_thresholds = GestureThresholds {
-            swipe_distance: non_negative(
-                raw.gestures.swipe_threshold.unwrap_or(12.0),
+            swipe_distance: non_negative_or_inf(
+                raw.gestures.swipe_threshold,
                 "gestures.swipe_threshold",
+                12.0,
                 &mut errors,
             ),
-            pinch_in_scale: non_negative(
-                raw.gestures.pinch_in_threshold.unwrap_or(0.85),
+            pinch_in_scale: non_negative_or_inf(
+                raw.gestures.pinch_in_threshold,
                 "gestures.pinch_in_threshold",
+                0.85,
                 &mut errors,
             ),
-            pinch_out_scale: non_negative(
-                raw.gestures.pinch_out_threshold.unwrap_or(1.15),
+            pinch_out_scale: non_negative_or_inf(
+                raw.gestures.pinch_out_threshold,
                 "gestures.pinch_out_threshold",
+                1.15,
                 &mut errors,
             ),
         };
@@ -895,18 +926,16 @@ impl Config {
                 fallback.swipe_distance_mm,
                 &mut errors,
             ),
-            pinch_in_scale: non_negative(
-                raw.touch
-                    .pinch_in_threshold
-                    .unwrap_or(fallback.pinch_in_scale),
+            pinch_in_scale: non_negative_or_inf(
+                raw.touch.pinch_in_threshold,
                 "touch.pinch_in_threshold",
+                fallback.pinch_in_scale,
                 &mut errors,
             ),
-            pinch_out_scale: non_negative(
-                raw.touch
-                    .pinch_out_threshold
-                    .unwrap_or(fallback.pinch_out_scale),
+            pinch_out_scale: non_negative_or_inf(
+                raw.touch.pinch_out_threshold,
                 "touch.pinch_out_threshold",
+                fallback.pinch_out_scale,
                 &mut errors,
             ),
             tap_max_ms: non_negative(
@@ -926,9 +955,10 @@ impl Config {
                 "touch.hold_time",
                 &mut errors,
             ) as u32,
-            dead_zone_mm: non_negative(
-                raw.touch.tap_travel.unwrap_or(fallback.dead_zone_mm),
+            dead_zone_mm: non_negative_or_inf(
+                raw.touch.tap_travel,
                 "touch.tap_travel",
+                fallback.dead_zone_mm,
                 &mut errors,
             ),
         };
@@ -991,19 +1021,22 @@ impl Config {
         let effects = parse_effects_config(raw.effects, &mut errors);
         let backend = parse_backend_config(raw.backend, &mut errors);
 
-        let trackpad_speed = non_negative(
-            raw.navigation.trackpad_speed.unwrap_or(1.5),
+        let trackpad_speed = finite_non_negative(
+            raw.navigation.trackpad_speed,
             "navigation.trackpad_speed",
+            1.5,
             &mut errors,
         );
-        let mouse_speed = non_negative(
-            raw.navigation.mouse_speed.unwrap_or(1.0),
+        let mouse_speed = finite_non_negative(
+            raw.navigation.mouse_speed,
             "navigation.mouse_speed",
+            1.0,
             &mut errors,
         );
-        let touch_speed = non_negative(
-            raw.navigation.touch_speed.unwrap_or(1.0),
+        let touch_speed = finite_non_negative(
+            raw.navigation.touch_speed,
             "navigation.touch_speed",
+            1.0,
             &mut errors,
         );
         let drift = clamp_warn(
@@ -1092,13 +1125,22 @@ impl Config {
                 .collect(),
         };
 
+        let restore_windows = match raw.session.restore_windows.map(parse_restore_windows) {
+            None => RestoreWindows::StandIn,
+            Some(Ok(mode)) => mode,
+            Some(Err(other)) => {
+                warn_and_collect!("config: unknown restore_windows '{other}', using true");
+                RestoreWindows::StandIn
+            }
+        };
+
         let config = Self {
             mod_key,
             focus_follows_mouse: raw.focus_follows_mouse.unwrap_or(false),
             focus_warps_pointer: raw.focus_warps_pointer.unwrap_or(false),
             session: SessionConfig {
                 suspend_on_close: raw.session.suspend_on_close.unwrap_or(false),
-                restore_windows: raw.session.restore_windows.unwrap_or(true),
+                restore_windows,
                 restore_camera: raw.session.restore_camera.unwrap_or(true),
                 restore_bookmarks: raw.session.restore_bookmarks.unwrap_or(true),
             },
@@ -1116,9 +1158,10 @@ impl Config {
                 "navigation.resize_step",
                 &mut errors,
             ),
-            pan_step: non_negative(
-                raw.navigation.pan_step.unwrap_or(100.0),
+            pan_step: finite_non_negative(
+                raw.navigation.pan_step,
                 "navigation.pan_step",
+                100.0,
                 &mut errors,
             ),
             repeat_delay: non_negative(
@@ -1131,25 +1174,29 @@ impl Config {
                 "input.keyboard.repeat_rate",
                 &mut errors,
             ),
-            edge_zone: non_negative(
-                raw.navigation.edge_pan.zone.unwrap_or(100.0),
+            edge_zone: non_negative_or_inf(
+                raw.navigation.edge_pan.zone,
                 "navigation.edge_pan.zone",
+                100.0,
                 &mut errors,
             ),
-            edge_pan_min: non_negative(
-                raw.navigation.edge_pan.speed_min.unwrap_or(4.0),
+            edge_pan_min: finite_non_negative(
+                raw.navigation.edge_pan.speed_min,
                 "navigation.edge_pan.speed_min",
+                4.0,
                 &mut errors,
             ),
-            edge_pan_max: non_negative(
-                raw.navigation.edge_pan.speed_max.unwrap_or(10.0),
+            edge_pan_max: finite_non_negative(
+                raw.navigation.edge_pan.speed_max,
                 "navigation.edge_pan.speed_max",
+                10.0,
                 &mut errors,
             ),
             edge_pan_cursor: raw.navigation.edge_pan.cursor_pan.unwrap_or(false),
-            edge_pan_cursor_zone: non_negative(
-                raw.navigation.edge_pan.cursor_zone.unwrap_or(20.0),
+            edge_pan_cursor_zone: non_negative_or_inf(
+                raw.navigation.edge_pan.cursor_zone,
                 "navigation.edge_pan.cursor_zone",
+                20.0,
                 &mut errors,
             ),
             edge_pan_latency_ms: raw.navigation.edge_pan.latency_ms.unwrap_or(120),
@@ -1157,25 +1204,29 @@ impl Config {
             auto_navigate_on_close: raw.navigation.auto_navigate_on_close.unwrap_or(true),
             auto_navigate_on_click: raw.navigation.auto_navigate_on_click.unwrap_or(false),
             cycle_hold,
-            zoom_step: non_negative(raw.zoom.step.unwrap_or(1.1), "zoom.step", &mut errors),
-            zoom_touch_speed: non_negative(
-                raw.zoom.touch_speed.unwrap_or(1.0),
+            zoom_step: positive_or_default(raw.zoom.step, "zoom.step", 1.1, &mut errors),
+            zoom_touch_speed: finite_non_negative(
+                raw.zoom.touch_speed,
                 "zoom.touch_speed",
+                1.0,
                 &mut errors,
             ),
-            zoom_trackpad_speed: non_negative(
-                raw.zoom.trackpad_speed.unwrap_or(1.0),
+            zoom_trackpad_speed: finite_non_negative(
+                raw.zoom.trackpad_speed,
                 "zoom.trackpad_speed",
+                1.0,
                 &mut errors,
             ),
-            zoom_mouse_speed: non_negative(
-                raw.zoom.mouse_speed.unwrap_or(1.0),
+            zoom_mouse_speed: non_negative_or_inf(
+                raw.zoom.mouse_speed,
                 "zoom.mouse_speed",
+                1.0,
                 &mut errors,
             ),
-            zoom_fit_padding: non_negative(
-                raw.zoom.fit_padding.unwrap_or(80.0),
+            zoom_fit_padding: finite_non_negative(
+                raw.zoom.fit_padding,
                 "zoom.fit_padding",
+                80.0,
                 &mut errors,
             ),
             zoom_reset_on_new_window: raw.zoom.reset_on_new_window.unwrap_or(false),
@@ -1191,20 +1242,23 @@ impl Config {
                 &mut errors,
             ),
             snap_enabled: raw.snap.enabled.unwrap_or(true),
-            snap_gap: non_negative(raw.snap.gap.unwrap_or(12.0), "snap.gap", &mut errors),
-            snap_outer_gap: non_negative(
-                raw.snap.outer_gap.unwrap_or(12.0),
+            snap_gap: finite_non_negative(raw.snap.gap, "snap.gap", 12.0, &mut errors),
+            snap_outer_gap: finite_non_negative(
+                raw.snap.outer_gap,
                 "snap.outer_gap",
+                12.0,
                 &mut errors,
             ),
-            snap_distance: non_negative(
-                raw.snap.distance.unwrap_or(24.0),
+            snap_distance: non_negative_or_inf(
+                raw.snap.distance,
                 "snap.distance",
+                24.0,
                 &mut errors,
             ),
-            snap_break_force: non_negative(
-                raw.snap.break_force.unwrap_or(32.0),
+            snap_break_force: non_negative_or_inf(
+                raw.snap.break_force,
                 "snap.break_force",
+                32.0,
                 &mut errors,
             ),
             snap_corners: raw.snap.corners.unwrap_or(true),
@@ -1244,6 +1298,16 @@ impl Config {
                 .anchors
                 .unwrap_or_default()
                 .into_iter()
+                .filter(|[x, y]| {
+                    let ok = x.is_finite() && y.is_finite();
+                    if !ok {
+                        warn_and_collect!(
+                            "config: [navigation] anchors entry [{x}, {y}] has a non-finite \
+                             coordinate, ignoring"
+                        );
+                    }
+                    ok
+                })
                 .map(|[x, y]| Point::from((x, -y)))
                 .collect(),
             navigation_bookmarks,
@@ -1446,1329 +1510,4 @@ impl Default for Config {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// #1 of the reference-config contract (#2/#3 live in
-    /// `tests/config_reference_test.rs`): every config field the code defines is
-    /// documented in `config.reference.toml`. Serializing a defaulted
-    /// `ConfigFile` to JSON honors serde renames (`type`, `on-window`), and each
-    /// leaf's full dotted path (`cursor.theme`, `input.keyboard.repeat_rate`) is
-    /// matched under its section, so a field documented under the wrong section
-    /// is still caught.
-    ///
-    /// Not covered: the inner fields of `[[window_rules]]` / `[[outputs]]` —
-    /// those are documented in prose (`field — description`), not `key =` lines,
-    /// so there is nothing to match a dotted path against.
-    #[test]
-    fn every_config_field_is_documented() {
-        use std::collections::BTreeSet;
-
-        const REFERENCE: &str = include_str!("../../config.reference.toml");
-        // Deprecated, migration-only — intentionally undocumented.
-        const ALLOWLIST: &[&str] = &[
-            "navigation.animation_speed",
-            "navigation.friction",
-            "snap.same_edge",
-            "snap.edge_center",
-            "effects.animate_blur",
-        ];
-
-        // Each `[a.b]` header is itself a documented path and sets the section
-        // for the `key = …` lines under it (→ `a.b.key`).
-        fn documented_paths(reference: &str) -> BTreeSet<String> {
-            let mut paths = BTreeSet::new();
-            let mut section = String::new();
-            for raw in reference.lines() {
-                let line = raw.trim_start();
-                let line = line.strip_prefix("# ").unwrap_or(line);
-                let line = line.strip_prefix("# ").unwrap_or(line).trim();
-                // A real header is a bracketed token with nothing trailing, so
-                // prose that merely opens with `[` isn't mistaken for a section
-                // (mirrors the single-token key guard below).
-                if line.starts_with('[') && line.ends_with(']') {
-                    section = line
-                        .trim_matches(|c: char| c == '[' || c == ']')
-                        .trim()
-                        .to_string();
-                    paths.insert(section.clone());
-                } else if let Some((key, _)) = line.split_once('=') {
-                    // A real config key is a single token; skip illustrative prose
-                    // with `=` (shell `export FOO=1`, GLSL `vec2 c = ...`).
-                    let key = key.trim().trim_matches('"');
-                    if !key.is_empty() && !key.contains(char::is_whitespace) {
-                        paths.insert(if section.is_empty() {
-                            key.to_string()
-                        } else {
-                            format!("{section}.{key}")
-                        });
-                    }
-                }
-            }
-            paths
-        }
-
-        // Dotted path of every leaf; an empty object counts as a leaf, not a
-        // section to recurse into.
-        fn collect_paths(value: &serde_json::Value, prefix: &str, out: &mut BTreeSet<String>) {
-            if let serde_json::Value::Object(map) = value {
-                for (key, child) in map {
-                    let path = if prefix.is_empty() {
-                        key.clone()
-                    } else {
-                        format!("{prefix}.{key}")
-                    };
-                    match child {
-                        serde_json::Value::Object(inner) if !inner.is_empty() => {
-                            collect_paths(child, &path, out)
-                        }
-                        _ => {
-                            out.insert(path);
-                        }
-                    }
-                }
-            }
-        }
-
-        // The one Option<table> that defaults to None — populate it so its
-        // fields are walked individually, not hidden behind a null.
-        let mut raw = ConfigFile::default();
-        raw.output.outline = Some(Default::default());
-        let default_json = serde_json::to_value(&raw).expect("ConfigFile should serialize");
-        let mut code_paths = BTreeSet::new();
-        collect_paths(&default_json, "", &mut code_paths);
-
-        let documented = documented_paths(REFERENCE);
-        let undocumented: Vec<&str> = code_paths
-            .iter()
-            .map(String::as_str)
-            .filter(|p| !documented.contains(*p) && !ALLOWLIST.contains(p))
-            .collect();
-
-        assert!(
-            undocumented.is_empty(),
-            "config fields defined in code but undocumented in config.reference.toml: {undocumented:?}"
-        );
-    }
-
-    #[test]
-    fn rejections_sort_before_clamps_for_error_bar() {
-        // accel_speed is parsed before [decorations], so without severity
-        // ordering the auto-clamped value would occupy the bar's first slot.
-        let toml_str = r#"
-            [input.trackpad]
-            accel_speed = 5.0
-
-            [decorations]
-            font_weight = "bogus"
-        "#;
-        let (_config, warnings) = Config::from_toml_collect(toml_str).unwrap();
-        assert!(warnings[0].contains("font_weight"), "got: {warnings:?}");
-        assert!(warnings.iter().any(|w| w.contains("accel_speed")));
-    }
-
-    #[test]
-    fn out_of_range_navigation_values_warn_and_clamp() {
-        let toml_str = r#"
-            [navigation]
-            drift = 5.0
-            trackpad_speed = -2.0
-        "#;
-        let (config, warnings) = Config::from_toml_collect(toml_str).unwrap();
-        assert_eq!(config.drift, 1.0);
-        assert_eq!(config.trackpad_speed, 0.0);
-        assert!(warnings.iter().any(|w| w.contains("navigation.drift")));
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("navigation.trackpad_speed"))
-        );
-    }
-
-    #[test]
-    fn camera_speed_zero_falls_back_to_default() {
-        let toml_str = r#"
-            [navigation]
-            camera_speed = 0.0
-        "#;
-        let (config, warnings) = Config::from_toml_collect(toml_str).unwrap();
-        assert_eq!(config.camera_speed, 0.3);
-        assert!(warnings.iter().any(|w| w.contains("camera_speed")));
-    }
-
-    #[test]
-    fn outer_frame_inset_goes_negative_at_zero_outer_gap_with_a_border() {
-        let (config, _) = Config::from_toml_collect("[snap]\nouter_gap = 0.0\n").unwrap();
-        assert_eq!(config.outer_frame_inset(4), -4.0);
-    }
-
-    #[test]
-    fn effects_animation_speed_out_of_range_rejects_and_clamps() {
-        let (zero, warnings) = Config::from_toml_collect(
-            r#"
-            [effects]
-            animation_speed = 0.0
-        "#,
-        )
-        .unwrap();
-        assert_eq!(zero.effects.animation_speed, 0.5);
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("effects.animation_speed"))
-        );
-
-        let (high, warnings) = Config::from_toml_collect(
-            r#"
-            [effects]
-            animation_speed = 5.0
-        "#,
-        )
-        .unwrap();
-        assert_eq!(high.effects.animation_speed, 1.0);
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("effects.animation_speed"))
-        );
-    }
-
-    #[test]
-    fn effects_animation_scale_out_of_range_rejects_and_clamps() {
-        let (zero, warnings) = Config::from_toml_collect(
-            r#"
-            [effects]
-            animation_scale = 0.0
-        "#,
-        )
-        .unwrap();
-        assert_eq!(zero.effects.animation_scale, 0.95);
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("effects.animation_scale"))
-        );
-
-        let (high, warnings) = Config::from_toml_collect(
-            r#"
-            [effects]
-            animation_scale = 2.0
-        "#,
-        )
-        .unwrap();
-        assert_eq!(high.effects.animation_scale, 1.0);
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("effects.animation_scale"))
-        );
-    }
-
-    #[test]
-    fn bookmarks_table_parses_y_up_and_spaces_in_names() {
-        let toml_str = r#"
-            [navigation.bookmarks]
-            "home" = [0, 0]
-            "my desk" = [100, -200]
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        // Y-up values are kept verbatim (not negated like anchors).
-        assert_eq!(config.navigation_bookmarks["home"], [0.0, 0.0]);
-        assert_eq!(config.navigation_bookmarks["my desk"], [100.0, -200.0]);
-    }
-
-    #[test]
-    fn bookmarks_absent_section_seeds_four_corners() {
-        let config = Config::from_toml("").unwrap();
-        assert_eq!(config.navigation_bookmarks.len(), 4);
-        assert_eq!(config.navigation_bookmarks["1"], [-1750.0, 1750.0]);
-        assert_eq!(config.navigation_bookmarks["2"], [1750.0, 1750.0]);
-        assert_eq!(config.navigation_bookmarks["3"], [1750.0, -1750.0]);
-        assert_eq!(config.navigation_bookmarks["4"], [-1750.0, -1750.0]);
-    }
-
-    #[test]
-    fn bookmarks_empty_section_disables_seeds() {
-        // A present-but-empty table is the explicit-empty escape hatch.
-        let config = Config::from_toml("[navigation.bookmarks]\n").unwrap();
-        assert!(config.navigation_bookmarks.is_empty());
-    }
-
-    #[test]
-    fn anchors_default_is_empty() {
-        let config = Config::from_toml("").unwrap();
-        assert!(config.nav_anchors.is_empty());
-    }
-
-    /// Each binding table wraps errors differently, so check the migration
-    /// message survives all of them, not just one.
-    #[test]
-    fn removed_go_to_errors_in_every_binding_table() {
-        let removal = parse_action("go-to 100 200").unwrap_err();
-        for toml_str in [
-            "[keybindings]\n\"mod+5\" = \"go-to 100 200\"\n",
-            "[gestures.anywhere]\n\"4-finger-swipe-up\" = \"go-to 0 0\"\n",
-            "[mouse.on-canvas]\n\"middle\" = \"go-to 50 50\"\n",
-            "[[outputs]]\nname = \"eDP-1\"\n[outputs.hot_corners]\ntop_left = \"go-to 0 0\"\n",
-        ] {
-            let (_config, warnings) = Config::from_toml_collect(toml_str).unwrap();
-            assert!(
-                warnings.iter().any(|w| w.contains(&removal)),
-                "got: {warnings:?} for {toml_str}"
-            );
-        }
-    }
-
-    #[test]
-    fn removed_go_to_binding_is_dropped_and_bookmarks_still_bind() {
-        let (config, _) = Config::from_toml_collect(
-            "[keybindings]\n\"mod+5\" = \"go-to 100 200\"\n\"mod+9\" = \"go-to-bookmark home\"\n",
-        )
-        .unwrap();
-        let combo = |s| {
-            let mut c = parse::parse_key_combo(s, ModKey::Super).unwrap();
-            c.normalize();
-            c
-        };
-        assert!(!config.bindings.contains_key(&combo("mod+5")));
-        assert_eq!(
-            config.bindings.get(&combo("mod+9")),
-            Some(&Action::GoToBookmark("home".into()))
-        );
-    }
-
-    #[test]
-    fn a_bad_hot_corner_action_drops_only_that_corner() {
-        let toml_str = r#"
-            [[outputs]]
-            name = "eDP-1"
-            scale = 2.0
-            [outputs.hot_corners]
-            top_left = "go-to 0 0"
-            top_right = "center-window"
-        "#;
-        let (config, _) = Config::from_toml_collect(toml_str).unwrap();
-        let output = &config.output_configs[0];
-        // The monitor keeps its scale/mode/position and its working corners.
-        assert_eq!(output.scale, Some(2.0));
-        assert_eq!(
-            output.hot_corners.bindings.get(&HotCorner::TopRight),
-            Some(&Action::CenterWindow)
-        );
-        assert!(
-            !output
-                .hot_corners
-                .bindings
-                .contains_key(&HotCorner::TopLeft)
-        );
-    }
-
-    #[test]
-    fn non_finite_bookmark_seed_is_dropped_with_warning() {
-        let toml_str = r#"
-            [navigation.bookmarks]
-            "good" = [1.0, 2.0]
-            "bad" = [nan, 0.0]
-        "#;
-        let (config, warnings) = Config::from_toml_collect(toml_str).unwrap();
-        assert!(config.navigation_bookmarks.contains_key("good"));
-        assert!(
-            !config.navigation_bookmarks.contains_key("bad"),
-            "a non-finite seed must be dropped, not stored"
-        );
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("non-finite") && w.contains("bad")),
-            "got: {warnings:?}"
-        );
-    }
-
-    #[test]
-    fn deprecated_animate_blur_warns() {
-        let toml_str = r#"
-            [effects]
-            animate_blur = true
-        "#;
-        let (_config, warnings) = Config::from_toml_collect(toml_str).unwrap();
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("animate_blur is deprecated")),
-            "got: {warnings:?}"
-        );
-    }
-
-    #[test]
-    fn animate_blur_fps_zero_is_preserved() {
-        let toml_str = r#"
-            [effects]
-            animate_blur_fps = 0
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        assert_eq!(config.effects.animate_blur_fps, 0);
-    }
-
-    #[test]
-    fn parse_output_rule_negative_scale() {
-        let toml_str = r#"
-            [[outputs]]
-            name = "eDP-1"
-            scale = -1.0
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        assert!(config.output_configs.is_empty());
-    }
-
-    #[test]
-    fn parse_output_rule_zero_scale() {
-        let toml_str = r#"
-            [[outputs]]
-            name = "eDP-1"
-            scale = 0.0
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        assert!(config.output_configs.is_empty());
-    }
-
-    #[test]
-    fn parse_output_rule_valid() {
-        let toml_str = r#"
-            [[outputs]]
-            name = "eDP-1"
-            scale = 1.5
-            transform = "90"
-            mode = "2560x1440@144"
-            position = [1920, 0]
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        assert_eq!(config.output_configs.len(), 1);
-        let oc = &config.output_configs[0];
-        assert_eq!(oc.name, "eDP-1");
-        assert_eq!(oc.scale, Some(1.5));
-        assert_eq!(oc.transform, Some(Transform::_90));
-        assert_eq!(oc.mode, OutputMode::SizeRefresh(2560, 1440, 144));
-        assert_eq!(oc.position, OutputPosition::Fixed(1920, 0));
-    }
-
-    #[test]
-    fn parse_output_rule_defaults() {
-        let toml_str = r#"
-            [[outputs]]
-            name = "HDMI-A-1"
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        assert_eq!(config.output_configs.len(), 1);
-        let oc = &config.output_configs[0];
-        assert_eq!(oc.scale, None);
-        assert_eq!(oc.transform, None);
-        assert_eq!(oc.mode, OutputMode::Preferred);
-        assert_eq!(oc.position, OutputPosition::Auto);
-    }
-
-    #[test]
-    fn duplicate_output_names_keeps_first() {
-        let toml_str = r#"
-            [[outputs]]
-            name = "eDP-1"
-            scale = 1.5
-
-            [[outputs]]
-            name = "eDP-1"
-            scale = 2.0
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        assert_eq!(config.output_configs.len(), 1);
-        assert_eq!(config.output_configs[0].scale, Some(1.5));
-    }
-
-    #[test]
-    fn output_config_lookup() {
-        let toml_str = r#"
-            [[outputs]]
-            name = "eDP-1"
-            scale = 1.5
-
-            [[outputs]]
-            name = "HDMI-A-1"
-            scale = 1.0
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        assert!(config.output_config("eDP-1").is_some());
-        assert!(config.output_config("HDMI-A-1").is_some());
-        assert!(config.output_config("DP-2").is_none());
-    }
-
-    #[test]
-    fn output_config_wildcard_is_fallback_exact_wins() {
-        let toml_str = r#"
-            [[outputs]]
-            name = "eDP-1"
-            scale = 1.5
-
-            [[outputs]]
-            name = "*"
-            scale = 2.0
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        assert_eq!(config.output_config("eDP-1").unwrap().scale, Some(1.5));
-        assert_eq!(config.output_config("HDMI-A-1").unwrap().scale, Some(2.0));
-        assert_eq!(config.output_config("DP-3").unwrap().scale, Some(2.0));
-    }
-
-    #[test]
-    fn wildcard_fixed_position_warns_and_falls_back_to_auto() {
-        let toml_str = r#"
-            [[outputs]]
-            name = "*"
-            position = [100, 200]
-        "#;
-        let (config, warnings) = Config::from_toml_collect(toml_str).unwrap();
-        assert_eq!(config.output_configs[0].position, OutputPosition::Auto);
-        assert!(warnings.iter().any(|w| w.contains("wildcard")));
-    }
-
-    #[test]
-    fn no_outputs_section_produces_empty_vec() {
-        let config = Config::from_toml("").unwrap();
-        assert!(config.output_configs.is_empty());
-    }
-
-    #[test]
-    fn focus_placement_absent_defaults_to_center() {
-        let config = Config::from_toml("").unwrap();
-        assert_eq!(config.focus_placement, FocusPlacement::Center);
-    }
-
-    #[test]
-    fn focus_placement_top_level_all_variants_parse() {
-        let cases = [
-            ("center", FocusPlacement::Center),
-            ("top", FocusPlacement::Top),
-            ("bottom", FocusPlacement::Bottom),
-            ("left", FocusPlacement::Left),
-            ("right", FocusPlacement::Right),
-            ("top-left", FocusPlacement::TopLeft),
-            ("top-right", FocusPlacement::TopRight),
-            ("bottom-left", FocusPlacement::BottomLeft),
-            ("bottom-right", FocusPlacement::BottomRight),
-        ];
-        for (input, expected) in cases {
-            let toml_str = format!(r#"focus_placement = "{input}""#);
-            let config = Config::from_toml(&toml_str).unwrap();
-            assert_eq!(config.focus_placement, expected, "input: {input}");
-        }
-    }
-
-    #[test]
-    fn unknown_top_level_focus_placement_warns_and_falls_back_to_center() {
-        let toml_str = r#"focus_placement = "diagonal""#;
-        let (config, warnings) = Config::from_toml_collect(toml_str).unwrap();
-        assert_eq!(config.focus_placement, FocusPlacement::Center);
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("focus_placement") && w.contains("diagonal")),
-            "got: {warnings:?}"
-        );
-    }
-
-    #[test]
-    fn output_focus_placement_center_overrides_non_center_top_level() {
-        let toml_str = r#"
-            focus_placement = "top"
-
-            [[outputs]]
-            name = "eDP-1"
-            focus_placement = "center"
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        assert_eq!(config.focus_placement, FocusPlacement::Top);
-        assert_eq!(
-            config.output_configs[0].focus_placement,
-            Some(FocusPlacement::Center)
-        );
-    }
-
-    #[test]
-    fn output_focus_placement_absent_inherits_top_level() {
-        let toml_str = r#"
-            [[outputs]]
-            name = "eDP-1"
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        assert_eq!(config.output_configs[0].focus_placement, None);
-    }
-
-    #[test]
-    fn invalid_output_focus_placement_keeps_other_fields_and_warns() {
-        let toml_str = r#"
-            [[outputs]]
-            name = "eDP-1"
-            scale = 2.0
-            mode = "1920x1080"
-            focus_placement = "diagonal"
-        "#;
-        let (config, warnings) = Config::from_toml_collect(toml_str).unwrap();
-        assert_eq!(config.output_configs.len(), 1);
-        let oc = &config.output_configs[0];
-        assert_eq!(oc.scale, Some(2.0));
-        assert_eq!(oc.mode, OutputMode::Size(1920, 1080));
-        assert_eq!(oc.focus_placement, None);
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("focus_placement") && w.contains("diagonal")),
-            "got: {warnings:?}"
-        );
-    }
-
-    #[test]
-    fn remember_layout_per_window_parses_from_toml() {
-        let toml_str = r#"
-            [input.keyboard]
-            remember_layout_per_window = true
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        assert!(config.remember_layout_per_window);
-    }
-
-    #[test]
-    fn remember_layout_per_window_omitted_in_toml_defaults_false() {
-        let config = Config::from_toml("").unwrap();
-        assert!(!config.remember_layout_per_window);
-    }
-
-    #[test]
-    fn modifier_only_keybinding_parses_as_tap() {
-        let toml_str = r#"
-            [keybindings]
-            "alt+shift" = "switch-layout next"
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        let mods = Modifiers {
-            alt: true,
-            shift: true,
-            ..Modifiers::EMPTY
-        };
-        assert!(matches!(
-            config.tap_lookup(&mods),
-            Some(Action::SwitchLayout(LayoutSwitch::Next))
-        ));
-    }
-
-    #[test]
-    fn normal_keybinding_is_not_a_tap() {
-        let toml_str = r#"
-            [keybindings]
-            "mod+q" = "close-window"
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        assert!(config.tap_bindings.is_empty());
-    }
-
-    #[test]
-    fn bare_mod3_shift_keybinding_parses_as_tap() {
-        let toml_str = r#"
-            [keybindings]
-            "mod3+shift" = "switch-layout next"
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        let mods = Modifiers {
-            mod3: true,
-            shift: true,
-            ..Modifiers::EMPTY
-        };
-        assert!(matches!(
-            config.tap_lookup(&mods),
-            Some(Action::SwitchLayout(LayoutSwitch::Next))
-        ));
-    }
-
-    #[test]
-    fn mod_key_mod3_resolves_mod_bindings_without_setting_logo_or_alt() {
-        let toml_str = r#"
-            mod_key = "mod3"
-            [keybindings]
-            "mod+q" = "close-window"
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        let sym = parse::parse_key_combo("q", ModKey::Super).unwrap().sym;
-
-        assert_eq!(
-            config.lookup(
-                &ModifiersState {
-                    iso_level5_shift: true,
-                    ..Default::default()
-                },
-                sym
-            ),
-            Some(&Action::CloseWindow)
-        );
-        assert_eq!(
-            config.lookup(
-                &ModifiersState {
-                    logo: true,
-                    ..Default::default()
-                },
-                sym
-            ),
-            None,
-            "mod_key = mod3 must not also satisfy super/logo bindings"
-        );
-        assert_eq!(
-            config.lookup(
-                &ModifiersState {
-                    alt: true,
-                    ..Default::default()
-                },
-                sym
-            ),
-            None,
-            "mod_key = mod3 must not also satisfy alt bindings"
-        );
-    }
-
-    #[test]
-    fn send_to_output_defaults_present_for_mod3_and_super_but_not_alt() {
-        for (mod_key_str, mod_key) in [("mod3", ModKey::Mod3), ("super", ModKey::Super)] {
-            let toml_str = format!("mod_key = \"{mod_key_str}\"");
-            let config = Config::from_toml(&toml_str).unwrap();
-            let mut combo = parse::parse_key_combo("mod+alt+up", mod_key).unwrap();
-            combo.normalize();
-            assert!(
-                config.bindings.contains_key(&combo),
-                "mod_key = {mod_key_str} should keep the send-to-output defaults"
-            );
-        }
-
-        let config = Config::from_toml("mod_key = \"alt\"").unwrap();
-        assert!(
-            !config
-                .bindings
-                .values()
-                .any(|a| matches!(a, Action::SendToOutput(_))),
-            "mod_key = alt should drop the send-to-output defaults, \
-             which would collapse into the plain alt bindings"
-        );
-    }
-
-    #[test]
-    fn mod3_keybinding_does_not_fire_when_mod3_is_not_held() {
-        let toml_str = r#"
-            [keybindings]
-            "mod3+q" = "close-window"
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        let sym = parse::parse_key_combo("q", ModKey::Super).unwrap().sym;
-
-        assert_eq!(config.lookup(&ModifiersState::default(), sym), None);
-        assert_eq!(
-            config.lookup(
-                &ModifiersState {
-                    iso_level5_shift: true,
-                    ..Default::default()
-                },
-                sym
-            ),
-            Some(&Action::CloseWindow)
-        );
-    }
-
-    #[test]
-    fn plain_keybinding_does_not_fire_when_mod3_is_also_held() {
-        let toml_str = r#"
-            [keybindings]
-            "shift+q" = "close-window"
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        let sym = parse::parse_key_combo("q", ModKey::Super).unwrap().sym;
-
-        assert_eq!(
-            config.lookup(
-                &ModifiersState {
-                    shift: true,
-                    ..Default::default()
-                },
-                sym
-            ),
-            Some(&Action::CloseWindow)
-        );
-        assert_eq!(
-            config.lookup(
-                &ModifiersState {
-                    shift: true,
-                    iso_level5_shift: true,
-                    ..Default::default()
-                },
-                sym
-            ),
-            None,
-            "an extra held modifier (mod3) must break the exact-match lookup"
-        );
-    }
-
-    #[test]
-    fn tap_binding_conflicting_with_xkb_option_warns() {
-        let toml_str = r#"
-            [keybindings]
-            "alt+shift" = "switch-layout next"
-
-            [input.keyboard]
-            options = "grp:alt_shift_toggle"
-        "#;
-        let (_config, warnings) = Config::from_toml_collect(toml_str).unwrap();
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("grp:alt_shift_toggle") && w.contains("tap binding")),
-            "got: {warnings:?}"
-        );
-    }
-
-    #[test]
-    fn tap_binding_conflict_warns_for_side_specific_toggle() {
-        // grp:lalt_lshift_toggle still consumes alt+shift — the warning names the
-        // actual option token, not a hard-coded one.
-        let toml_str = r#"
-            [keybindings]
-            "alt+shift" = "switch-layout next"
-
-            [input.keyboard]
-            options = "grp:lalt_lshift_toggle,compose:ralt"
-        "#;
-        let (_config, warnings) = Config::from_toml_collect(toml_str).unwrap();
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("grp:lalt_lshift_toggle")),
-            "got: {warnings:?}"
-        );
-    }
-
-    #[test]
-    fn tap_binding_with_nonconflicting_xkb_option_does_not_warn() {
-        let toml_str = r#"
-            [keybindings]
-            "alt+shift" = "switch-layout next"
-
-            [input.keyboard]
-            options = "grp:caps_toggle"
-        "#;
-        let (_config, warnings) = Config::from_toml_collect(toml_str).unwrap();
-        assert!(
-            !warnings.iter().any(|w| w.contains("tap binding")),
-            "got: {warnings:?}"
-        );
-    }
-
-    #[test]
-    fn touch_trigger_allows_one_finger() {
-        assert_eq!(
-            parse_touch_trigger("1-finger-swipe"),
-            Ok(GestureTrigger::Swipe { fingers: 1 })
-        );
-    }
-
-    #[test]
-    fn touch_trigger_allows_five_fingers() {
-        assert!(parse_touch_trigger("5-finger-swipe").is_ok());
-    }
-
-    #[test]
-    fn touch_trigger_rejects_zero_fingers() {
-        assert!(parse_touch_trigger("0-finger-swipe").is_err());
-    }
-
-    #[test]
-    fn touch_trigger_rejects_six_fingers() {
-        assert!(parse_touch_trigger("6-finger-swipe").is_err());
-    }
-
-    #[test]
-    fn touch_trigger_parses_tap() {
-        assert_eq!(
-            parse_touch_trigger("3-finger-tap"),
-            Ok(GestureTrigger::Tap { fingers: 3 })
-        );
-    }
-
-    #[test]
-    fn touch_trigger_parses_doubletap() {
-        assert_eq!(
-            parse_touch_trigger("3-finger-doubletap"),
-            Ok(GestureTrigger::Doubletap { fingers: 3 })
-        );
-    }
-
-    #[test]
-    fn touch_trigger_parses_doubletap_swipe() {
-        assert_eq!(
-            parse_touch_trigger("3-finger-doubletap-swipe"),
-            Ok(GestureTrigger::DoubletapSwipe { fingers: 3 })
-        );
-    }
-
-    #[test]
-    fn touch_trigger_parses_hold_swipe() {
-        assert_eq!(
-            parse_touch_trigger("3-finger-hold-swipe"),
-            Ok(GestureTrigger::HoldSwipe { fingers: 3 })
-        );
-    }
-
-    #[test]
-    fn touch_trigger_rejects_plain_hold() {
-        assert!(parse_touch_trigger("3-finger-hold").is_err());
-    }
-
-    #[test]
-    fn touch_trigger_rejects_unknown_type() {
-        assert!(parse_touch_trigger("3-finger-bogus").is_err());
-    }
-
-    #[test]
-    fn touch_tap_accepts_center_window() {
-        let trigger = GestureTrigger::Tap { fingers: 3 };
-        assert_eq!(
-            parse_touch_config_entry(&trigger, "center-window"),
-            Ok(GestureConfigEntry::Threshold(ThresholdAction::Fixed(
-                Action::CenterWindow
-            )))
-        );
-    }
-
-    #[test]
-    fn touch_doubletap_accepts_fit_window() {
-        let trigger = GestureTrigger::Doubletap { fingers: 3 };
-        assert_eq!(
-            parse_touch_config_entry(&trigger, "fit-window"),
-            Ok(GestureConfigEntry::Threshold(ThresholdAction::Fixed(
-                Action::FitWindow
-            )))
-        );
-    }
-
-    #[test]
-    fn touch_tap_rejects_continuous_action() {
-        let trigger = GestureTrigger::Tap { fingers: 3 };
-        assert!(parse_touch_config_entry(&trigger, "pan-viewport").is_err());
-    }
-
-    #[test]
-    fn touch_tap_rejects_center_nearest() {
-        // center-nearest needs a swipe direction, which a tap doesn't carry.
-        let trigger = GestureTrigger::Tap { fingers: 3 };
-        assert!(parse_touch_config_entry(&trigger, "center-nearest").is_err());
-    }
-
-    #[test]
-    fn touch_swipe_accepts_pan_viewport() {
-        let trigger = GestureTrigger::Swipe { fingers: 3 };
-        assert_eq!(
-            parse_touch_config_entry(&trigger, "pan-viewport"),
-            Ok(GestureConfigEntry::Continuous(
-                ContinuousAction::PanViewport
-            ))
-        );
-    }
-
-    #[test]
-    fn touch_swipe_accepts_threshold_action() {
-        let trigger = GestureTrigger::Swipe { fingers: 3 };
-        assert_eq!(
-            parse_touch_config_entry(&trigger, "center-nearest"),
-            Ok(GestureConfigEntry::Threshold(
-                ThresholdAction::CenterNearest
-            ))
-        );
-    }
-
-    #[test]
-    fn touch_swipe_accepts_move_window() {
-        let trigger = GestureTrigger::Swipe { fingers: 3 };
-        assert_eq!(
-            parse_touch_config_entry(&trigger, "move-window"),
-            Ok(GestureConfigEntry::Continuous(ContinuousAction::MoveWindow))
-        );
-    }
-
-    #[test]
-    fn touch_swipe_rejects_zoom() {
-        let trigger = GestureTrigger::Swipe { fingers: 3 };
-        assert!(parse_touch_config_entry(&trigger, "zoom").is_err());
-    }
-
-    #[test]
-    fn touch_hold_swipe_accepts_resize_window() {
-        let trigger = GestureTrigger::HoldSwipe { fingers: 3 };
-        assert_eq!(
-            parse_touch_config_entry(&trigger, "resize-window"),
-            Ok(GestureConfigEntry::Continuous(
-                ContinuousAction::ResizeWindow
-            ))
-        );
-    }
-
-    #[test]
-    fn touch_hold_swipe_accepts_move_window() {
-        let trigger = GestureTrigger::HoldSwipe { fingers: 3 };
-        assert_eq!(
-            parse_touch_config_entry(&trigger, "move-window"),
-            Ok(GestureConfigEntry::Continuous(ContinuousAction::MoveWindow))
-        );
-    }
-
-    #[test]
-    fn touch_hold_swipe_accepts_snapped_window_grabs() {
-        // Touch shares the trackpad's window-grab action set, snapped included.
-        let trigger = GestureTrigger::HoldSwipe { fingers: 3 };
-        assert_eq!(
-            parse_touch_config_entry(&trigger, "resize-window-snapped"),
-            Ok(GestureConfigEntry::Continuous(
-                ContinuousAction::ResizeWindowSnapped
-            ))
-        );
-        assert_eq!(
-            parse_touch_config_entry(&trigger, "move-snapped-windows"),
-            Ok(GestureConfigEntry::Continuous(
-                ContinuousAction::MoveSnappedWindows
-            ))
-        );
-    }
-
-    #[test]
-    fn touch_doubletap_swipe_accepts_snapped_window_grabs() {
-        let trigger = GestureTrigger::DoubletapSwipe { fingers: 3 };
-        assert_eq!(
-            parse_touch_config_entry(&trigger, "move-snapped-windows"),
-            Ok(GestureConfigEntry::Continuous(
-                ContinuousAction::MoveSnappedWindows
-            ))
-        );
-        assert_eq!(
-            parse_touch_config_entry(&trigger, "resize-window-snapped"),
-            Ok(GestureConfigEntry::Continuous(
-                ContinuousAction::ResizeWindowSnapped
-            ))
-        );
-    }
-
-    #[test]
-    fn gesture_doubletap_swipe_accepts_move_snapped_windows() {
-        // The trackpad path shares the same window-grab action set.
-        let trigger = GestureTrigger::DoubletapSwipe { fingers: 3 };
-        assert_eq!(
-            parse_gesture_config_entry(&trigger, "move-snapped-windows"),
-            Ok(GestureConfigEntry::Continuous(
-                ContinuousAction::MoveSnappedWindows
-            ))
-        );
-    }
-
-    #[test]
-    fn touch_hold_swipe_rejects_pan_viewport() {
-        let trigger = GestureTrigger::HoldSwipe { fingers: 3 };
-        assert!(parse_touch_config_entry(&trigger, "pan-viewport").is_err());
-    }
-
-    #[test]
-    fn default_touch_bindings_on_canvas_one_finger_swipe_pans() {
-        let bindings = default_touch_bindings();
-        assert_eq!(
-            bindings
-                .on_canvas
-                .get(&GestureTrigger::Swipe { fingers: 1 }),
-            Some(&GestureConfigEntry::Continuous(
-                ContinuousAction::PanViewport
-            ))
-        );
-    }
-
-    #[test]
-    fn default_touch_bindings_anywhere_three_finger_tap_centers_window() {
-        let bindings = default_touch_bindings();
-        assert_eq!(
-            bindings.anywhere.get(&GestureTrigger::Tap { fingers: 3 }),
-            Some(&GestureConfigEntry::Threshold(ThresholdAction::Fixed(
-                Action::CenterWindow
-            )))
-        );
-    }
-
-    #[test]
-    fn default_touch_bindings_window_targeted_gestures_bind_on_window() {
-        let bindings = default_touch_bindings();
-        assert_eq!(
-            bindings
-                .on_window
-                .get(&GestureTrigger::Doubletap { fingers: 3 }),
-            Some(&GestureConfigEntry::Threshold(ThresholdAction::Fixed(
-                Action::FitWindowSnapped
-            )))
-        );
-        assert_eq!(
-            bindings
-                .on_window
-                .get(&GestureTrigger::DoubletapSwipe { fingers: 3 }),
-            Some(&GestureConfigEntry::Continuous(
-                ContinuousAction::MoveWindow
-            ))
-        );
-        assert_eq!(
-            bindings
-                .on_window
-                .get(&GestureTrigger::HoldSwipe { fingers: 3 }),
-            Some(&GestureConfigEntry::Continuous(
-                ContinuousAction::ResizeWindowSnapped
-            ))
-        );
-        // Forwarding tiers (1-2 fingers on a window) stay unbound.
-        assert!(
-            !bindings
-                .on_window
-                .contains_key(&GestureTrigger::Swipe { fingers: 2 })
-        );
-    }
-
-    #[test]
-    fn touch_anywhere_override_replaces_default_action() {
-        let toml_str = r#"
-            [touch.anywhere]
-            "3-finger-swipe" = "center-nearest"
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        assert_eq!(
-            config.touch_lookup(
-                &GestureTrigger::Swipe { fingers: 3 },
-                BindingContext::Anywhere
-            ),
-            Some(&GestureConfigEntry::Threshold(
-                ThresholdAction::CenterNearest
-            ))
-        );
-    }
-
-    #[test]
-    fn touch_none_removes_default_binding() {
-        let toml_str = r#"
-            [touch.on-canvas]
-            "2-finger-pinch" = "none"
-        "#;
-        let config = Config::from_toml(toml_str).unwrap();
-        assert_eq!(
-            config.touch_lookup(
-                &GestureTrigger::Pinch { fingers: 2 },
-                BindingContext::OnCanvas
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn touch_lookup_on_window_falls_back_to_anywhere_default() {
-        let config = Config::from_toml("").unwrap();
-        assert_eq!(
-            config.touch_lookup(
-                &GestureTrigger::Swipe { fingers: 3 },
-                BindingContext::OnWindow
-            ),
-            Some(&GestureConfigEntry::Continuous(
-                ContinuousAction::PanViewport
-            ))
-        );
-    }
-
-    #[test]
-    fn touch_lookup_on_canvas_falls_back_to_anywhere_default() {
-        let config = Config::from_toml("").unwrap();
-        assert_eq!(
-            config.touch_lookup(
-                &GestureTrigger::Swipe { fingers: 3 },
-                BindingContext::OnCanvas
-            ),
-            Some(&GestureConfigEntry::Continuous(
-                ContinuousAction::PanViewport
-            ))
-        );
-    }
-
-    #[test]
-    fn invalid_touch_binding_is_skipped_and_default_remains() {
-        let toml_str = r#"
-            [touch.anywhere]
-            "3-finger-tap" = "pan-viewport"
-        "#;
-        let (config, warnings) = Config::from_toml_collect(toml_str).unwrap();
-        assert_eq!(
-            config.touch_lookup(
-                &GestureTrigger::Tap { fingers: 3 },
-                BindingContext::Anywhere
-            ),
-            Some(&GestureConfigEntry::Threshold(ThresholdAction::Fixed(
-                Action::CenterWindow
-            )))
-        );
-        assert!(
-            warnings.iter().any(|w| w.contains("invalid touch binding")),
-            "got: {warnings:?}"
-        );
-    }
-
-    fn has_shadow_warning(warnings: &[String], section_table: &str, combo: &str) -> bool {
-        warnings.iter().any(|w| {
-            w.contains("will never fire") && w.contains(section_table) && w.contains(combo)
-        })
-    }
-
-    #[test]
-    fn shadowed_direction_binding_same_context_warns() {
-        let toml_str = r#"
-            [gestures.on-canvas]
-            "3-finger-swipe" = "pan-viewport"
-            "3-finger-swipe-up" = "home-toggle"
-        "#;
-        let (_, warnings) = Config::from_toml_collect(toml_str).unwrap();
-        assert!(
-            has_shadow_warning(&warnings, "[gestures.on-canvas]", "3-finger-swipe-up"),
-            "got: {warnings:?}"
-        );
-    }
-
-    #[test]
-    fn shadowed_direction_binding_cross_context_fallback_warns() {
-        // Direction on-window, continuous base in anywhere: the on-window
-        // resolution falls back to the anywhere continuous swipe.
-        let toml_str = r#"
-            [gestures.anywhere]
-            "mod+3-finger-swipe" = "pan-viewport"
-            [gestures.on-window]
-            "mod+3-finger-swipe-right" = "home-toggle"
-        "#;
-        let (_, warnings) = Config::from_toml_collect(toml_str).unwrap();
-        assert!(
-            has_shadow_warning(&warnings, "[gestures.on-window]", "3-finger-swipe-right"),
-            "got: {warnings:?}"
-        );
-    }
-
-    #[test]
-    fn direction_binding_over_non_continuous_base_does_not_warn() {
-        // Base 4-finger swipe is the default focus-nearest (threshold); an
-        // unbound base (5-finger, unbound here) never shadows — neither warns.
-        let toml_str = r#"
-            [gestures.anywhere]
-            "4-finger-swipe-up" = "home-toggle"
-            "5-finger-swipe" = "none"
-            "5-finger-swipe-down" = "home-toggle"
-        "#;
-        let (_, warnings) = Config::from_toml_collect(toml_str).unwrap();
-        assert!(
-            !warnings.iter().any(|w| w.contains("will never fire")),
-            "got: {warnings:?}"
-        );
-    }
-
-    #[test]
-    fn shadowed_touch_direction_binding_warns() {
-        let toml_str = r#"
-            [touch.anywhere]
-            "3-finger-swipe" = "pan-viewport"
-            "3-finger-swipe-up" = "home-toggle"
-        "#;
-        let (_, warnings) = Config::from_toml_collect(toml_str).unwrap();
-        assert!(
-            has_shadow_warning(&warnings, "[touch.anywhere]", "3-finger-swipe-up"),
-            "got: {warnings:?}"
-        );
-    }
-
-    #[test]
-    fn default_config_has_no_shadow_warnings() {
-        let (_, warnings) = Config::from_toml_collect("").unwrap();
-        assert!(
-            !warnings.iter().any(|w| w.contains("will never fire")),
-            "got: {warnings:?}"
-        );
-    }
-
-    /// Self-cleaning unique temp directory (mirrors the helpers in
-    /// `desktop_entry` and `session`, which this module can't reach).
-    struct TempDir {
-        path: std::path::PathBuf,
-    }
-
-    impl TempDir {
-        fn new() -> Self {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static COUNTER: AtomicUsize = AtomicUsize::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "driftwm-config-check-test-{}-{n}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-
-    #[test]
-    fn check_from_missing_file_is_ok_with_no_warnings() {
-        let tmp = TempDir::new();
-        let path = tmp.path.join("does-not-exist.lua");
-        let warnings = Config::check_from(&path).unwrap();
-        assert!(warnings.is_empty());
-    }
-
-    #[test]
-    fn check_from_malformed_lua_is_err() {
-        let tmp = TempDir::new();
-        let path = tmp.path.join("driftly.lua");
-        std::fs::write(&path, "dl.config({ this is not lua").unwrap();
-        assert!(Config::check_from(&path).is_err());
-    }
-
-    #[test]
-    fn check_from_unknown_top_level_key_is_err() {
-        let tmp = TempDir::new();
-        let path = tmp.path.join("driftly.lua");
-        // There is no `general` section; `deny_unknown_fields` rejects it.
-        std::fs::write(&path, "dl.config({ general = {} })\n").unwrap();
-        assert!(Config::check_from(&path).is_err());
-    }
-
-    #[test]
-    fn check_from_valid_config_is_ok_with_no_warnings() {
-        let tmp = TempDir::new();
-        let path = tmp.path.join("driftly.lua");
-        std::fs::write(
-            &path,
-            "dl.config({ mod_key = \"alt\", focus_follows_mouse = true })\n",
-        )
-        .unwrap();
-        let warnings = Config::check_from(&path).unwrap();
-        assert!(warnings.is_empty());
-    }
-
-    #[test]
-    fn check_from_unreadable_path_is_err() {
-        let tmp = TempDir::new();
-        // A directory reads as EISDIR, not NotFound — that is a hard failure.
-        assert!(Config::check_from(&tmp.path).is_err());
-    }
-
-    #[test]
-    fn check_from_bad_value_is_ok_with_warnings() {
-        let tmp = TempDir::new();
-        let path = tmp.path.join("driftly.lua");
-        std::fs::write(&path, "dl.config({ mod_key = \"bogus\" })\n").unwrap();
-        let warnings = Config::check_from(&path).unwrap();
-        assert!(!warnings.is_empty());
-    }
-}
+mod tests;

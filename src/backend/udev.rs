@@ -20,6 +20,7 @@ use smithay::{
             exporter::gbm::GbmFramebufferExporter,
         },
         egl::{EGLContext, EGLDevice, EGLDisplay, context::ContextPriority, fence::EGLFence},
+        input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
             ImportDma, RendererSuper,
@@ -33,12 +34,16 @@ use smithay::{
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::{
-            Dispatcher, EventLoop, RegistrationToken,
+            self, Dispatcher, EventLoop, EventSource, Poll, PostAction, Readiness,
+            RegistrationToken, Token, TokenFactory,
             channel::{Event as ChannelEvent, Sender, channel},
             timer::{TimeoutAction, Timer},
         },
         drm::control::{self, connector, crtc},
-        input::Libinput,
+        input::{
+            Device, DeviceCapability, Event as LibinputEvent, Libinput,
+            event::{DeviceEvent, EventTrait},
+        },
         rustix::fs::OFlags,
     },
     utils::{DeviceFd, Transform},
@@ -51,6 +56,7 @@ use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 use crate::backend::Backend;
 use crate::backend::cvt;
 use crate::backend::gamma::{GammaProps, set_gamma_for_crtc_legacy};
+use crate::input::{PointerDevices, PointerMotionKind, pointer_motion_kind};
 use crate::state::{CrtcKey, DriftWm};
 use driftwm::config::{GpuScope, OutputMode as ConfigOutputMode};
 
@@ -145,6 +151,13 @@ struct DeviceData {
     /// Calloop token for this device's DRM (VBlank) event source; removed
     /// when the GPU is unplugged.
     drm_token: Option<RegistrationToken>,
+    /// A connector scan of this device (a change event, a retry, a finished
+    /// graphics bring-up) came while the session was paused, or the resume
+    /// found a surface's connector gone. logind re-triggers a
+    /// change event at every session switch, and the one for the switch back
+    /// lands just before activation, so an ordinary return sets this too, not
+    /// only a hotplug.
+    rescan_on_resume: bool,
 }
 
 struct DeviceGfx {
@@ -351,16 +364,18 @@ impl UdevDevice {
 /// iterate every device.
 pub(crate) fn render_if_needed(data: &mut DriftWm) {
     // Fast path: nothing needs attention — skip all work when idle
-    let any_chunked_pending = data
-        .render
-        .cached_tile_chunks
-        .values()
-        .any(|c| c.has_pending_loads())
-        || data
+    // A lock frame composes no background, so its chunks never resolve under it.
+    let any_chunked_pending = !data.session_lock.renders_lock_frame()
+        && (data
             .render
-            .cached_shader_chunks
+            .cached_tile_chunks
             .values()
-            .any(|c| c.has_pending_bakes());
+            .any(|c| c.has_pending_loads())
+            || data
+                .render
+                .cached_shader_chunks
+                .values()
+                .any(|c| c.has_pending_bakes()));
     if data.redraws_needed.is_empty()
         && !data.has_active_animations()
         && !data.background_animation_due_any()
@@ -453,10 +468,11 @@ pub(crate) fn render_if_needed(data: &mut DriftWm) {
                     match cleared {
                         Ok(()) => {
                             // Only now is the panel dark and idle: smithay drops its
-                            // `pending_frame` inside a successful `clear`, so no flip
-                            // is outstanding and nothing will render here again while
-                            // the output is off. Forgetting a flight that is still in
-                            // the air would let the render gate re-enter
+                            // `pending_frame` inside a successful `clear`, so it holds
+                            // no flip in flight. The kernel can still deliver the
+                            // completion of one it forgot; the VBlank handler's DPMS
+                            // gate keeps that from rendering. Forgetting a flight that
+                            // is still in the air would let the render gate re-enter
                             // `render_frame` inside the in-flight window and credit
                             // the next VBlank to the wrong frame.
                             data.redraws_needed.remove(output);
@@ -518,6 +534,7 @@ pub(crate) fn render_if_needed(data: &mut DriftWm) {
 
     // 3. Mark outputs dirty for per-output animations / pending chunk uploads,
     //    across every active device.
+    let renders_lock_frame = data.session_lock.renders_lock_frame();
     for device in &devices {
         let dev = device.0.borrow();
         if !dev.drm.is_active() {
@@ -534,13 +551,15 @@ pub(crate) fn render_if_needed(data: &mut DriftWm) {
             // visible set fully resolves. Otherwise the loop idles after pan
             // stops and blurry chunks stay covered by the fallback plane until
             // unrelated damage (cursor, animation, client commit) wakes us.
-            if let Some(cache) = data.render.cached_tile_chunks.get(&surface.output.name())
+            if !renders_lock_frame
+                && let Some(cache) = data.render.cached_tile_chunks.get(&surface.output.name())
                 && cache.has_pending_loads()
             {
                 data.redraws_needed.insert(surface.output.clone());
             }
             // Same for chunked shader-bake: refine sharp chunks after pan stops.
-            if let Some(cache) = data.render.cached_shader_chunks.get(&surface.output.name())
+            if !renders_lock_frame
+                && let Some(cache) = data.render.cached_shader_chunks.get(&surface.output.name())
                 && cache.has_pending_bakes()
             {
                 data.redraws_needed.insert(surface.output.clone());
@@ -629,6 +648,165 @@ pub(crate) fn render_if_needed(data: &mut DriftWm) {
             }
         }
     }
+}
+
+/// Passes per `process_events` call: the drain, plus one for what handling it
+/// queued.
+const MAX_PASSES: usize = 2;
+
+// The wrapper's own `before_sleep` stands in for the inner source's lifecycle
+// hooks, which it never forwards.
+const _: () = assert!(
+    !<LibinputInputBackend as EventSource>::NEEDS_EXTRA_LIFECYCLE_EVENTS,
+    "LibinputBatches does not forward lifecycle hooks to the inner source"
+);
+
+/// Hands over each libinput drain whole, so a consumer sees a device's removal
+/// behind the releases libinput posts as it lets go of the device. The inner
+/// source must answer `PostAction::Continue` (a pass that found events drops its
+/// answer) and act on its own token whatever the readiness, since a resumed turn
+/// carries none.
+struct LibinputBatches<S> {
+    source: S,
+    /// Set when a call used up its passes, for `before_sleep` to resume it.
+    resume: Option<Token>,
+}
+
+impl<S: EventSource<Ret = ()>> EventSource for LibinputBatches<S> {
+    type Event = Vec<S::Event>;
+    type Metadata = ();
+    type Ret = ();
+    type Error = S::Error;
+
+    fn process_events<F>(
+        &mut self,
+        readiness: Readiness,
+        token: Token,
+        mut callback: F,
+    ) -> Result<PostAction, S::Error>
+    where
+        F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+    {
+        // Handling a batch can queue events (a send-events toggle) that no fd
+        // readiness announces, so a non-empty pass is followed by another. The
+        // cap keeps a chatty device from starving rendering and clients.
+        for _ in 0..MAX_PASSES {
+            let mut batch = Vec::new();
+            let action = self
+                .source
+                .process_events(readiness, token, |event, _| batch.push(event))?;
+            if batch.is_empty() {
+                return Ok(action);
+            }
+            callback(batch, &mut ());
+        }
+        self.resume = Some(token);
+        Ok(PostAction::Continue)
+    }
+
+    fn register(
+        &mut self,
+        poll: &mut Poll,
+        token_factory: &mut TokenFactory,
+    ) -> calloop::Result<()> {
+        self.source.register(poll, token_factory)
+    }
+
+    fn reregister(
+        &mut self,
+        poll: &mut Poll,
+        token_factory: &mut TokenFactory,
+    ) -> calloop::Result<()> {
+        self.source.reregister(poll, token_factory)
+    }
+
+    fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
+        self.source.unregister(poll)
+    }
+
+    const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
+
+    fn before_sleep(&mut self) -> calloop::Result<Option<(Readiness, Token)>> {
+        Ok(self.resume.take().map(|token| (Readiness::EMPTY, token)))
+    }
+}
+
+/// Keeps `input_devices` and the pointer-device counts in step with libinput.
+/// Lives here rather than in the generic device-added path: the nested backend
+/// posts a virtual pointer there that cannot be told relative from absolute.
+fn track_libinput_device(data: &mut DriftWm, event: &mut InputEvent<LibinputInputBackend>) {
+    match event {
+        InputEvent::DeviceAdded { device } => {
+            data.configure_libinput_device(device);
+            data.input_devices.push(device.clone());
+            if device.has_capability(DeviceCapability::Pointer) {
+                let kind = libinput_pointer_kind(device);
+                tracing::info!(
+                    "Pointer device {}: {}",
+                    device.name(),
+                    match kind {
+                        Some(PointerMotionKind::Relative) => "relative",
+                        Some(PointerMotionKind::Absolute) => "absolute",
+                        None => "moves nothing, not counted",
+                    }
+                );
+            }
+        }
+        InputEvent::DeviceRemoved { device } => {
+            data.input_devices.retain(|d| d != device);
+        }
+        _ => return,
+    }
+    data.pointer_devices = count_pointer_devices(&data.input_devices);
+}
+
+fn libinput_pointer_kind(device: &Device) -> Option<PointerMotionKind> {
+    pointer_motion_kind(
+        device.has_capability(DeviceCapability::Pointer),
+        device.config_accel_is_available(),
+        device.config_calibration_has_matrix(),
+    )
+}
+
+/// Recounted from the whole list rather than adjusted per event, so the counts
+/// always agree with `input_devices`: a removal of a device the list does not
+/// hold changes nothing.
+fn count_pointer_devices(devices: &[Device]) -> PointerDevices {
+    let mut counts = PointerDevices::default();
+    for device in devices {
+        match libinput_pointer_kind(device) {
+            Some(PointerMotionKind::Relative) => counts.relative += 1,
+            Some(PointerMotionKind::Absolute) => counts.absolute += 1,
+            None => {}
+        }
+    }
+    counts
+}
+
+/// Pops the devices libinput queued at seat assignment. Its fd turns readable
+/// only with fd activity, and smithay's source acts only on its own
+/// registration token, so until then no device would be handled. Pop only:
+/// `dispatch` would read device fds and pull in real input this drops. The
+/// rest of the queue is dropped: the initial lid/tablet-mode toggles are not
+/// handled, and a tool already in proximity loses its initial proximity and
+/// tip. Its motion still drives the pointer, but tablet-protocol clients learn
+/// of the tool only once it leaves hover range and comes back. That loss is
+/// accepted: this runs before the connector scan, so no output exists yet to
+/// map the tool to. Collected before handling, since
+/// configuring a device can queue events that belong to the source's first
+/// readiness.
+fn take_startup_devices(libinput: &mut Libinput) -> Vec<InputEvent<LibinputInputBackend>> {
+    libinput
+        .filter_map(|event| match event {
+            LibinputEvent::Device(DeviceEvent::Added(added)) => {
+                let device = added.device();
+                // These bypass smithay's source and so its log line.
+                tracing::info!("New device {:?}", device.sysname());
+                Some(InputEvent::DeviceAdded { device })
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 pub fn init_udev(
@@ -769,21 +947,11 @@ pub fn init_udev(
         .create_global_with_default_feedback::<DriftWm>(&data.display_handle, &default_feedback);
     data.dmabuf_global = Some(dmabuf_global);
 
-    // Compile background/effect shaders on the primary renderer before any
-    // frame renders (attach_gpu below queues the first frames).
+    // Compile the chrome and blur shaders on the primary renderer before any
+    // frame renders (attach_gpu below queues the first frames); the background
+    // builds lazily per output on its first frame.
     backend
-        .with_renderer(|r| {
-            data.render.shadow_shader = crate::render::compile_shadow_shader(r);
-            data.render.border_shader = crate::render::compile_border_shader(r);
-            data.render.corner_clip_shader = crate::render::compile_corner_clip_shader(r);
-            let (blur_down, blur_up, blur_mask) = crate::render::compile_blur_shaders(r);
-            data.render.blur_down_shader = blur_down;
-            data.render.blur_up_shader = blur_up;
-            data.render.blur_mask_shader = blur_mask;
-            // The blur's wrap mode is a property of the GL context, and this is a
-            // new one.
-            data.render.blur_wrap_mode = None;
-        })
+        .with_renderer(|r| data.render.compile_shaders(r))
         .ok_or("Primary GPU renderer unavailable")?;
     data.backend = Some(backend);
 
@@ -793,23 +961,17 @@ pub fn init_udev(
     libinput
         .udev_assign_seat(&seat_name)
         .map_err(|_| "Failed to assign libinput seat")?;
-    let libinput_backend = LibinputInputBackend::new(libinput.clone());
+    let startup_devices = take_startup_devices(&mut libinput);
+    data.process_input_batch(startup_devices, track_libinput_device);
+    let libinput_backend = LibinputBatches {
+        source: LibinputInputBackend::new(libinput.clone()),
+        resume: None,
+    };
 
     event_loop
         .handle()
-        .insert_source(libinput_backend, |mut event, _, data| {
-            use smithay::backend::input::InputEvent;
-            match &mut event {
-                InputEvent::DeviceAdded { device } => {
-                    data.configure_libinput_device(device);
-                    data.input_devices.push(device.clone());
-                }
-                InputEvent::DeviceRemoved { device } => {
-                    data.input_devices.retain(|d| d != device);
-                }
-                _ => {}
-            }
-            data.process_input_event(event);
+        .insert_source(libinput_backend, |batch, _, data| {
+            data.process_input_batch(batch, track_libinput_device);
         })?;
 
     // Store session on state so keyboard handler can call change_vt()
@@ -870,7 +1032,40 @@ pub fn init_udev(
                         }
                         let kms_node = dev.kms_node;
                         let render_node = dev.gfx.as_ref().map(|g| g.render_node);
-                        let DeviceData { drm, surfaces, .. } = &mut *dev;
+                        let DeviceData {
+                            drm,
+                            surfaces,
+                            rescan_on_resume,
+                            ..
+                        } = &mut *dev;
+                        // The kernel refuses a per-surface commit while the other VT still
+                        // routes its connector or CRTC elsewhere; only a device-wide reset
+                        // clears that. A legacy modeset moves the connector by itself.
+                        if drm.is_atomic() {
+                            let ours: Vec<_> = surfaces
+                                .iter()
+                                .map(|(&crtc, s)| (s.connector, crtc))
+                                .collect();
+                            let changes = match kernel_routes(drm) {
+                                Ok(routes) => {
+                                    routing_changes(&ours, &routes, |c| connector_name(drm, c))
+                                }
+                                Err(e) => vec![format!("connectors unreadable ({e})")],
+                            };
+                            if !changes.is_empty() {
+                                tracing::info!(
+                                    "{kms_node}: display routing changed while away: {}; \
+                                     resetting all its outputs",
+                                    changes.join(", ")
+                                );
+                                if let Err(e) = drm.reset_state() {
+                                    tracing::warn!(
+                                        "{kms_node}: failed to reset DRM device state: {e}"
+                                    );
+                                }
+                            }
+                        }
+                        use smithay::reexports::drm::control::Device as _;
                         for (&crtc, surface) in surfaces.iter_mut() {
                             if let Err(e) = surface.compositor.reset_state() {
                                 tracing::warn!("Failed to reset DRM surface state: {e}");
@@ -896,9 +1091,29 @@ pub fn init_udev(
                                     );
                                 }
                             }
-                            if let Some(render_node) = render_node {
+                            // A monitor unplugged while away gets no frame: its flip event
+                            // could reach a new surface the scan below puts on the same CRTC.
+                            // The status is the kernel's last known one, read without
+                            // probing. A stale "connected" takes the ordinary path; a stale
+                            // "disconnected" is corrected by the scan below and the redraw
+                            // mark.
+                            if drm
+                                .get_connector(surface.connector, false)
+                                .map_or(true, |info| info.state() == connector::State::Disconnected)
+                            {
+                                *rescan_on_resume = true;
+                                data.redraws_needed.insert(surface.output.clone());
+                            } else if let Some(render_node) = render_node {
                                 render_frame(data, surface, (kms_node, crtc), render_node);
                             }
+                        }
+                        // After the loop: a new surface's first commit has to follow the
+                        // routing reset, and the loop's `frame_submitted` would retire the
+                        // frame it has just queued.
+                        let rescan = std::mem::take(&mut dev.rescan_on_resume);
+                        drop(dev);
+                        if rescan {
+                            scan_device_connectors(data, device);
                         }
                     }
                 }
@@ -1228,6 +1443,7 @@ fn attach_gpu(data: &mut DriftWm, gpu: OpenedGpu) {
         scan_retries: 0,
         surfaces: HashMap::new(),
         drm_token: None,
+        rescan_on_resume: false,
     })));
 
     let device_for_drm = device.clone();
@@ -1273,8 +1489,12 @@ fn attach_gpu(data: &mut DriftWm, gpu: OpenedGpu) {
                         if let Some(token) = data.estimated_vblank_timers.remove(&key) {
                             data.loop_handle.remove(token);
                         }
-                        if data.redraws_needed.contains(&surface.output) {
-                            render_frame(data, surface, (kms_node, crtc), render_node);
+                        // A flip `clear` forgot still completes here, and so does an
+                        // ordinary one landing between a DPMS-off request and its drain.
+                        if data.dpms_off_outputs.contains(&surface.output) {
+                            data.redraws_needed.remove(&surface.output);
+                        } else if data.redraws_needed.contains(&surface.output) {
+                            render_frame(data, surface, key, render_node);
                         }
                     }
                     DrmEvent::Error(err) => {
@@ -1291,12 +1511,26 @@ fn attach_gpu(data: &mut DriftWm, gpu: OpenedGpu) {
     scan_device_connectors(data, &device);
 }
 
-/// Rescan a device's connectors, creating surfaces for newly connected ones
-/// and tearing down disconnected ones. Shared between initial attach and
-/// udev change events.
+/// Lights a device's connectors that appeared since the last scan, and an
+/// unlit one whose mode list changed (a lit one keeps its mode, with a warning
+/// if the new list lacks it), tears down the ones that left, then tells
+/// output-management clients. Shared between initial attach, udev change
+/// events, the session resume and the secondary-GPU bring-up. While the
+/// session is paused it only marks the device for a scan on resume.
 fn scan_device_connectors(data: &mut DriftWm, device: &UdevDevice) {
     {
         let mut dev = device.0.borrow_mut();
+        if !dev.drm.is_active() {
+            // A scan now would record a new connector but create no surface
+            // for it, and the scanner reports a connector only when its state
+            // changes: it would stay dark until replugged.
+            tracing::debug!(
+                "{}: connector scan while the session is paused; scanning when it resumes",
+                dev.kms_node
+            );
+            dev.rescan_on_resume = true;
+            return;
+        }
         let DeviceData {
             kms_node,
             ref mut drm_scanner,
@@ -1316,18 +1550,53 @@ fn scan_device_connectors(data: &mut DriftWm, device: &UdevDevice) {
         };
         let mut retry = false;
         for scan_event in scan_result {
+            let modes_changed = matches!(scan_event, DrmScanEvent::Changed { .. });
             match scan_event {
+                // A connector can report connected before its modes are
+                // readable, so a changed mode list can be the first chance to
+                // light it.
                 DrmScanEvent::Connected {
                     connector,
                     crtc: Some(crtc),
+                }
+                | DrmScanEvent::Changed {
+                    connector,
+                    crtc: Some(crtc),
                 } => {
-                    if surfaces.contains_key(&crtc) {
+                    if let Some(surface) = surfaces.get(&crtc) {
+                        let mode = surface.compositor.pending_mode();
+                        // An empty list has nothing to compare against. A mode marked
+                        // user-defined may be one this compositor made, never in the
+                        // list, so its absence there says nothing.
+                        if modes_changed
+                            && !mode.mode_type().contains(control::ModeTypeFlags::USERDEF)
+                            && !connector.modes().is_empty()
+                            && !connector
+                                .modes()
+                                .iter()
+                                .any(|m| m.size() == mode.size() && m.vrefresh() == mode.vrefresh())
+                        {
+                            tracing::warn!(
+                                "Output {}-{}: its mode list changed and does not offer the \
+                                 mode in use ({}x{}@{}Hz)",
+                                connector.interface().as_str(),
+                                connector.interface_id(),
+                                mode.size().0,
+                                mode.size().1,
+                                mode.vrefresh(),
+                            );
+                        }
                         continue;
                     }
                     tracing::info!(
-                        "{kms_node}: connector connected: {}-{} (CRTC {:?})",
+                        "{kms_node}: connector {}-{} {} (CRTC {:?})",
                         connector.interface().as_str(),
                         connector.interface_id(),
+                        if modes_changed {
+                            "modes changed"
+                        } else {
+                            "connected"
+                        },
                         crtc,
                     );
                     if gfx.is_none() {
@@ -1618,6 +1887,73 @@ fn gpu_removed(data: &mut DriftWm, node: DrmNode) {
     );
 }
 
+/// A connector's kernel routing: `Ok(None)` when unrouted, `Err` when unreadable.
+struct KernelRoute {
+    connector: connector::Handle,
+    crtc: io::Result<Option<crtc::Handle>>,
+}
+
+fn kernel_routes(drm: &DrmDevice) -> io::Result<Vec<KernelRoute>> {
+    use smithay::reexports::drm::control::Device as ControlDevice;
+    let res = ControlDevice::resource_handles(drm)?;
+    Ok(res
+        .connectors()
+        .iter()
+        .map(|&connector| KernelRoute {
+            connector,
+            crtc: connector_crtc(drm, connector),
+        })
+        .collect())
+}
+
+/// A connector's atomic `CRTC_ID`. Unlike `get_connector`, reading a property
+/// never makes the kernel probe a connector that reports no modes.
+fn connector_crtc(
+    drm: &DrmDevice,
+    connector: connector::Handle,
+) -> io::Result<Option<crtc::Handle>> {
+    use smithay::reexports::drm::control::Device as ControlDevice;
+    for (&prop, &raw) in &ControlDevice::get_properties(drm, connector)? {
+        let info = ControlDevice::get_property(drm, prop)?;
+        if info.name() == c"CRTC_ID" {
+            if let control::property::Value::CRTC(crtc) = info.value_type().convert_value(raw) {
+                return Ok(crtc);
+            }
+            break;
+        }
+    }
+    Err(io::Error::other("no CRTC_ID property"))
+}
+
+fn connector_name(drm: &DrmDevice, connector: connector::Handle) -> String {
+    use smithay::reexports::drm::control::Device as ControlDevice;
+    match ControlDevice::get_connector(drm, connector, false) {
+        Ok(info) => format!("{}-{}", info.interface().as_str(), info.interface_id()),
+        Err(_) => format!("{connector:?}"),
+    }
+}
+
+/// Describes each connector routed somewhere our surfaces won't leave it; empty
+/// when the kernel's routing is ours or a subset of it.
+fn routing_changes(
+    ours: &[(connector::Handle, crtc::Handle)],
+    kernel: &[KernelRoute],
+    name: impl Fn(connector::Handle) -> String,
+) -> Vec<String> {
+    kernel
+        .iter()
+        .filter_map(|route| match &route.crtc {
+            Err(e) => Some(format!("{} unreadable ({e})", name(route.connector))),
+            Ok(None) => None,
+            Ok(Some(c)) => match ours.iter().find(|(conn, _)| *conn == route.connector) {
+                Some((_, x)) if x == c => None,
+                Some((_, x)) => Some(format!("{} on {c:?}, ours on {x:?}", name(route.connector))),
+                None => Some(format!("{} on {c:?}, not ours", name(route.connector))),
+            },
+        })
+        .collect()
+}
+
 /// Log all connectors of one GPU and their states.
 fn log_drm_connectors(node: DrmNode, drm: &DrmDevice) {
     use smithay::reexports::drm::control::Device as ControlDevice;
@@ -1791,8 +2127,12 @@ fn create_surface(
     let config_mode = output_cfg
         .map(|c| &c.mode)
         .unwrap_or(&ConfigOutputMode::Preferred);
-    let (mode, mode_source) =
-        pick_mode_for_config(connector.modes(), config_mode, &connector_name)?;
+    let Some((mode, mode_source)) =
+        pick_mode_for_config(connector.modes(), config_mode, &connector_name)
+    else {
+        tracing::warn!("Output {connector_name}: reports no modes");
+        return None;
+    };
     tracing::info!(
         "Output {connector_name}: mode {}x{}@{}Hz ({:?})",
         mode.size().0,
@@ -1807,7 +2147,10 @@ fn create_surface(
             tracing::error!(
                 "Output {connector_name}: synthesized CVT mode rejected by kernel ({e}), falling back to preferred"
             );
-            let fallback = pick_preferred_mode(connector.modes())?;
+            let Some(fallback) = pick_preferred_mode(connector.modes()) else {
+                tracing::warn!("Output {connector_name}: reports no modes to fall back to");
+                return None;
+            };
             match drm.create_surface(crtc, fallback, &[connector.handle()]) {
                 Ok(s) => (s, fallback),
                 Err(e2) => {
@@ -1865,7 +2208,6 @@ fn create_surface(
     // returns.
     output.change_current_state(Some(output_mode), Some(transform), Some(scale), None);
     output.set_preferred(output_mode);
-    let global = output.create_global::<DriftWm>(dh);
 
     let allocator = GbmAllocator::new(
         gbm.clone(),
@@ -1970,7 +2312,11 @@ fn create_surface(
         }
     }
 
-    Some(SurfaceData {
+    // Created only after every fallible step: a late failure returns no
+    // `SurfaceData`, so no teardown would ever disable the global, and clients
+    // would see a phantom monitor until restart, one more per retry scan.
+    let global = output.create_global::<DriftWm>(dh);
+    let mut surface = SurfaceData {
         compositor,
         output,
         connector: connector.handle(),
@@ -1982,7 +2328,17 @@ fn create_surface(
         pending_gamma_change: None,
         dmabuf_feedback,
         first_frame: FirstFrame::Pending,
-    })
+    };
+    // A CRTC keeps the ramp of the monitor that used it last, which would tint
+    // this one until a gamma client sets its own. A CRTC with no LUT has nothing
+    // to reset, and the helper would warn about it.
+    use smithay::reexports::drm::control::Device as _;
+    let has_lut = surface.gamma_props.is_some()
+        || drm.get_crtc(crtc).is_ok_and(|info| info.gamma_length() > 0);
+    if has_lut && apply_gamma(&mut surface, drm, crtc, None).is_none() {
+        tracing::debug!("Output {connector_name}: could not reset gamma");
+    }
+    Some(surface)
 }
 
 /// Say how frames reach an output on a secondary GPU. smithay allocates the
@@ -2223,17 +2579,8 @@ fn render_frame_inner(
     // Flush Wayland clients
     data.display_handle.flush_clients().ok();
 
-    // Read per-output state for this frame
-    let (cur_camera, cur_zoom) = data.world_view(output);
-    let (last_cam, last_zoom) = {
-        let os = crate::state::output_state(output);
-        (os.last_rendered_camera, os.last_rendered_zoom)
-    };
-
-    // Update background element
-    let (camera_moved, zoom_changed, bg_animated) = crate::render::update_background_element(
-        data, output, cur_camera, cur_zoom, last_cam, last_zoom,
-    );
+    let (camera_moved, zoom_changed, bg_animated) =
+        crate::render::prepare_background_frame(data, output, std::time::Instant::now());
 
     // Force full redraw when viewport shifts — DrmCompositor's damage tracker
     // doesn't know all elements moved, so without this we get partial-update artifacts.
@@ -2249,7 +2596,7 @@ fn render_frame_inner(
     // Fix: reset buffer ages so every pixel is redrawn from scratch this frame.
     // Only on frames where the animation actually advanced — between capped
     // ticks the composited result is intentionally reused.
-    if bg_animated {
+    if bg_animated && !data.session_lock.renders_lock_frame() {
         let focused = data.focus_root_window();
         let has_transparent = data
             .stage
@@ -2318,6 +2665,7 @@ fn render_frame_inner(
     let cursor_elements = crate::render::build_cursor_elements(
         data,
         &mut renderer,
+        output,
         cursor_camera,
         cursor_zoom,
         output.current_scale().fractional_scale(),
@@ -2489,6 +2837,7 @@ fn render_frame_inner(
                     let cursor = crate::render::build_cursor_elements(
                         data,
                         &mut primary,
+                        output,
                         cursor_camera,
                         cursor_zoom,
                         output.current_scale().fractional_scale(),
@@ -2637,15 +2986,7 @@ fn queue_estimated_vblank_timer(data: &mut DriftWm, output: &Output, key: CrtcKe
     if data.estimated_vblank_timers.contains_key(&key) {
         return;
     }
-    // Clamp refresh mHz before the cast: negative i32 would wrap to a huge u64 and
-    // produce a near-zero-duration timer, spinning the loop.
-    let duration = output
-        .current_mode()
-        .map(|m| m.refresh.max(1_000) as u64)
-        .map(|mhz| Duration::from_nanos(1_000_000_000_000 / mhz))
-        .unwrap_or_else(|| Duration::from_micros(16_667));
-
-    let timer = Timer::from_duration(duration);
+    let timer = Timer::from_duration(crate::state::output_refresh_interval(output));
     match data
         .loop_handle
         .insert_source(timer, move |_, _, data: &mut DriftWm| {
@@ -2727,8 +3068,7 @@ fn apply_pending_mode_changes(
                     map.arrange();
                 }
                 // Resize fullscreen window (if any) to the new viewport.
-                let new_size =
-                    smithay::utils::Size::from((mode.size().0 as i32, mode.size().1 as i32));
+                let new_size = crate::state::output_logical_size(&surface.output);
                 data.resize_fullscreen_for_output(&surface.output, new_size);
                 data.render.remove_output(&name);
                 data.redraws_needed.insert(surface.output.clone());
@@ -2843,7 +3183,12 @@ fn convert_subpixel(sp: connector::SubPixel) -> Subpixel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smithay::reexports::calloop::generic::Generic;
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::io::Write;
     use std::num::NonZeroU32;
+    use std::os::unix::net::UnixStream;
 
     #[test]
     fn every_intel_ccs_modifier_is_filtered_and_the_uncompressed_ones_are_kept() {
@@ -2876,5 +3221,280 @@ mod tests {
         assert!(rejected(&FrameError::DrmError(DrmError::TestFailed(crtc))));
         assert!(!rejected(&FrameError::EmptyFrame));
         assert!(!rejected(&FrameError::DrmError(DrmError::DeviceInactive)));
+    }
+
+    fn conn(n: u32) -> connector::Handle {
+        connector::Handle::from(NonZeroU32::new(n).unwrap())
+    }
+
+    fn crtc_h(n: u32) -> crtc::Handle {
+        crtc::Handle::from(NonZeroU32::new(n).unwrap())
+    }
+
+    fn route(connector: u32, crtc: Option<u32>) -> KernelRoute {
+        KernelRoute {
+            connector: conn(connector),
+            crtc: Ok(crtc.map(crtc_h)),
+        }
+    }
+
+    fn ours_ab() -> Vec<(connector::Handle, crtc::Handle)> {
+        vec![(conn(1), crtc_h(1)), (conn(2), crtc_h(2))]
+    }
+
+    fn should_reset(ours: &[(connector::Handle, crtc::Handle)], kernel: &[KernelRoute]) -> bool {
+        !routing_changes(ours, kernel, |c| format!("{c:?}")).is_empty()
+    }
+
+    #[test]
+    fn an_identical_routing_needs_no_reset() {
+        let kernel = [route(1, Some(1)), route(2, Some(2))];
+        assert!(!should_reset(&ours_ab(), &kernel));
+    }
+
+    #[test]
+    fn a_swapped_routing_needs_a_reset() {
+        let kernel = [route(1, Some(2)), route(2, Some(1))];
+        assert!(should_reset(&ours_ab(), &kernel));
+    }
+
+    #[test]
+    fn an_output_moved_to_a_third_crtc_needs_a_reset() {
+        let kernel = [route(1, Some(3)), route(2, Some(2))];
+        assert!(should_reset(&ours_ab(), &kernel));
+    }
+
+    #[test]
+    fn two_connectors_cloned_on_one_crtc_need_a_reset() {
+        let kernel = [route(1, Some(1)), route(2, Some(1))];
+        assert!(should_reset(&ours_ab(), &kernel));
+    }
+
+    #[test]
+    fn a_routed_connector_we_do_not_drive_resets() {
+        let kernel = [route(1, Some(1)), route(2, Some(2)), route(3, Some(3))];
+        assert!(should_reset(&ours_ab(), &kernel));
+    }
+
+    #[test]
+    fn an_all_unrouted_kernel_needs_no_reset() {
+        let kernel = [route(1, None), route(2, None), route(3, None)];
+        assert!(!should_reset(&ours_ab(), &kernel));
+    }
+
+    #[test]
+    fn a_kernel_routing_that_is_a_subset_of_ours_needs_no_reset() {
+        let kernel = [route(1, Some(1)), route(2, None)];
+        assert!(!should_reset(&ours_ab(), &kernel));
+    }
+
+    #[test]
+    fn without_surfaces_any_routed_connector_needs_a_reset() {
+        assert!(should_reset(&[], &[route(1, Some(1))]));
+    }
+
+    #[test]
+    fn without_surfaces_an_unrouted_kernel_needs_no_reset() {
+        assert!(!should_reset(&[], &[route(1, None), route(2, None)]));
+    }
+
+    #[test]
+    fn an_unreadable_connector_needs_a_reset() {
+        let unreadable = KernelRoute {
+            connector: conn(2),
+            crtc: Err(io::Error::from_raw_os_error(libc::EIO)),
+        };
+        let kernel = [route(1, Some(1)), unreadable];
+        assert!(should_reset(&ours_ab(), &kernel));
+    }
+
+    #[test]
+    fn a_reset_description_names_the_offending_connector() {
+        let kernel = [route(1, Some(1)), route(2, Some(1))];
+        let changes = routing_changes(&ours_ab(), &kernel, |c| format!("DP-{}", u32::from(c)));
+        assert!(changes.iter().any(|c| c.contains("DP-2")));
+        assert!(!changes.iter().any(|c| c.contains("DP-1")));
+    }
+
+    /// Stands in for libinput: a byte on the socket is a readiness, and each pass
+    /// on its own token drains the queue whole.
+    struct FakeLibinput {
+        fd: Generic<UnixStream>,
+        queue: Rc<RefCell<VecDeque<u32>>>,
+        /// Yields a fresh event on every pass: a device faster than handling.
+        chatty: Rc<Cell<bool>>,
+        passes: Rc<Cell<usize>>,
+    }
+
+    impl EventSource for FakeLibinput {
+        type Event = u32;
+        type Metadata = ();
+        type Ret = ();
+        type Error = io::Error;
+
+        fn process_events<F>(
+            &mut self,
+            readiness: Readiness,
+            token: Token,
+            mut callback: F,
+        ) -> io::Result<PostAction>
+        where
+            F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+        {
+            let mut ours = false;
+            self.fd.process_events(readiness, token, |_, _| {
+                ours = true;
+                Ok(PostAction::Continue)
+            })?;
+            if !ours {
+                return Ok(PostAction::Continue);
+            }
+            self.passes.set(self.passes.get() + 1);
+            if self.chatty.get() {
+                self.queue.borrow_mut().push_back(0);
+            }
+            for event in self.queue.take() {
+                callback(event, &mut ());
+            }
+            Ok(PostAction::Continue)
+        }
+
+        fn register(
+            &mut self,
+            poll: &mut Poll,
+            token_factory: &mut TokenFactory,
+        ) -> calloop::Result<()> {
+            self.fd.register(poll, token_factory)
+        }
+
+        fn reregister(
+            &mut self,
+            poll: &mut Poll,
+            token_factory: &mut TokenFactory,
+        ) -> calloop::Result<()> {
+            self.fd.reregister(poll, token_factory)
+        }
+
+        fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
+            self.fd.unregister(poll)
+        }
+    }
+
+    struct Harness {
+        event_loop: EventLoop<'static, Vec<Vec<u32>>>,
+        /// Kept open: a closed peer reads as a readiness.
+        tx: UnixStream,
+        queue: Rc<RefCell<VecDeque<u32>>>,
+        chatty: Rc<Cell<bool>>,
+        passes: Rc<Cell<usize>>,
+        batches: Vec<Vec<u32>>,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            Self::replying(|_| None)
+        }
+
+        /// The loop callback queues `reply(event)` for each event it handles.
+        fn replying(reply: impl Fn(u32) -> Option<u32> + 'static) -> Self {
+            let (rx, tx) = UnixStream::pair().unwrap();
+            let queue: Rc<RefCell<VecDeque<u32>>> = Rc::default();
+            let chatty: Rc<Cell<bool>> = Rc::default();
+            let passes: Rc<Cell<usize>> = Rc::default();
+            let source = LibinputBatches {
+                source: FakeLibinput {
+                    // Edge: the byte is never read, so a later dispatch sees no
+                    // readiness, as after libinput's dispatch drains its fd.
+                    fd: Generic::new(rx, calloop::Interest::READ, calloop::Mode::Edge),
+                    queue: queue.clone(),
+                    chatty: chatty.clone(),
+                    passes: passes.clone(),
+                },
+                resume: None,
+            };
+            let event_loop = EventLoop::try_new().unwrap();
+            let replies = queue.clone();
+            event_loop
+                .handle()
+                .insert_source(source, move |batch, _, batches: &mut Vec<Vec<u32>>| {
+                    replies
+                        .borrow_mut()
+                        .extend(batch.iter().filter_map(|&event| reply(event)));
+                    batches.push(batch);
+                })
+                .unwrap();
+            Self {
+                event_loop,
+                tx,
+                queue,
+                chatty,
+                passes,
+                batches: Vec::new(),
+            }
+        }
+
+        fn wake(&mut self) {
+            self.tx.write_all(&[0]).unwrap();
+        }
+
+        /// Returns how many passes the stand-in made.
+        fn dispatch(&mut self) -> usize {
+            self.passes.set(0);
+            self.event_loop
+                .dispatch(Some(Duration::ZERO), &mut self.batches)
+                .unwrap();
+            self.passes.get()
+        }
+    }
+
+    #[test]
+    fn one_drain_arrives_as_one_batch_in_order() {
+        let mut harness = Harness::new();
+        harness.queue.borrow_mut().extend([1, 2, 3]);
+        harness.wake();
+        harness.dispatch();
+        assert_eq!(harness.batches, [vec![1, 2, 3]]);
+    }
+
+    #[test]
+    fn events_queued_while_handling_a_batch_arrive_in_the_same_dispatch() {
+        let mut harness = Harness::replying(|event| (event == 1).then_some(2));
+        harness.queue.borrow_mut().push_back(1);
+        harness.wake();
+        harness.dispatch();
+        assert_eq!(harness.batches, [vec![1], vec![2]]);
+    }
+
+    #[test]
+    fn a_chatty_source_gets_two_passes_per_readiness() {
+        let mut harness = Harness::new();
+        harness.chatty.set(true);
+        harness.wake();
+        assert_eq!(harness.dispatch(), 2, "passes in the dispatch");
+    }
+
+    #[test]
+    fn a_chatty_source_gets_another_turn_without_a_new_readiness() {
+        let mut harness = Harness::new();
+        harness.chatty.set(true);
+        harness.wake();
+        harness.dispatch();
+        assert_ne!(harness.dispatch(), 0, "passes in the next dispatch");
+    }
+
+    #[test]
+    fn the_turns_stop_after_an_empty_pass() {
+        let mut harness = Harness::new();
+        harness.chatty.set(true);
+        harness.wake();
+        harness.dispatch();
+        harness.chatty.set(false);
+        let quieted = harness.dispatch();
+        let idle = harness.dispatch();
+        assert_eq!(
+            (quieted, idle),
+            (1, 0),
+            "passes once the source goes quiet, then in the next dispatch"
+        );
     }
 }

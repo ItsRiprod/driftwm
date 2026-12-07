@@ -151,6 +151,18 @@ impl TouchGestureGrab {
         (os.camera, os.zoom)
     }
 
+    /// Camera and zoom of the output `slot`'s touchscreen maps to: its canvas
+    /// location was produced through that output's camera, which can differ
+    /// from this grab's.
+    fn slot_camera_zoom(&self, data: &DriftWm, slot: TouchSlot) -> (Point<f64, Logical>, f64) {
+        let output = data
+            .touch_state
+            .output_of_seat_slot(slot)
+            .unwrap_or(&self.output);
+        let os = output_state(output);
+        (os.camera, os.zoom)
+    }
+
     /// Hand a translation drag to a window move/resize grab per the resolved
     /// continuous action. Returns false (keep panning) if it isn't a window-grab
     /// action or there's no canvas window under the finger.
@@ -183,12 +195,12 @@ impl TouchGestureGrab {
         cluster: bool,
     ) -> bool {
         // Pinned windows sit above canvas content and drag in screen space;
-        // cluster doesn't apply (they don't participate in snap), and widgets
-        // stay grab-proof like on the canvas.
+        // cluster doesn't apply (they don't participate in snap), and an
+        // immovable widget stays grab-proof like on the canvas.
         let (camera, zoom) = self.camera_zoom();
         let finger_screen = canvas_to_screen(CanvasPos(event.location), camera, zoom).0;
         if let Some(window) = data.pinned_owner_under(finger_screen) {
-            if window.is_widget() {
+            if window.widget_is_immovable() {
                 return false;
             }
             let start = TouchGrabStartData {
@@ -248,7 +260,7 @@ impl TouchGestureGrab {
         // Pinned windows resize in screen space; `build_touch_resize_grab`
         // resolves the pinned anchor itself (snapped is moot — no cluster).
         if let Some(window) = data.pinned_owner_under(screen_centroid) {
-            if window.is_widget() {
+            if window.widget_is_immovable() {
                 return false;
             }
             let Some(site) = data.stage.pin_of(&window).cloned() else {
@@ -319,6 +331,7 @@ impl TouchGestureGrab {
                     slot,
                     focus,
                     location,
+                    serial,
                     time,
                 } => handle.down(
                     data,
@@ -326,7 +339,7 @@ impl TouchGestureGrab {
                     &DownEvent {
                         slot,
                         location,
-                        serial: SERIAL_COUNTER.next_serial(),
+                        serial,
                         time,
                     },
                 ),
@@ -416,8 +429,9 @@ impl TouchGestureGrab {
         // `focus_at` is screen space against `self.output`, captured at grab
         // start, while `pinned_owner_under` filters pins by the *active*
         // output. They agree because touch-down sets the active output to the
-        // one under the finger; a pointer motion to another output between the
-        // finger's down and up would break that.
+        // one under the finger; a pointer motion to another output, or a finger
+        // landing on another touchscreen, between the finger's down and up
+        // would break that.
         let under = data
             .pinned_owner_under(focus_at)
             .or_else(|| data.element_under_raw(canvas).map(|(w, _)| w.clone()));
@@ -452,13 +466,14 @@ impl TouchGrab<DriftWm> for TouchGestureGrab {
             handle.down(data, focus, event);
             return;
         }
-        let (camera, zoom) = self.camera_zoom();
-        let screen = canvas_to_screen(CanvasPos(event.location), camera, zoom).0;
-        // The hit-test that produced `focus` ran in this same dispatch, so the
-        // flag still reflects this touch's target. Capture (canvas - screen) now
-        // to rewrite later motion into the screen basis smithay freezes at down.
-        let screen_delta =
-            (focus.is_some() && data.pointer_over_screen_space).then(|| event.location - screen);
+        let (slot_camera, slot_zoom) = self.slot_camera_zoom(data, event.slot);
+        let screen = canvas_to_screen(CanvasPos(event.location), slot_camera, slot_zoom).0;
+        // The hit-test that produced `focus` ran in this same dispatch, so
+        // `pointer_over` still reflects this touch's target. Capture
+        // (canvas - screen) now to rewrite later motion into the screen basis
+        // smithay freezes at down.
+        let screen_delta = (focus.is_some() && data.pointer_over.is_screen_space())
+            .then(|| event.location - screen);
         self.focus.insert(
             event.slot,
             SlotDown {
@@ -491,9 +506,15 @@ impl TouchGrab<DriftWm> for TouchGestureGrab {
                     slot: event.slot,
                     focus: focus.clone(),
                     location: event.location,
+                    serial: event.serial,
                     time: event.time,
                 }),
-                Decision::Discard => data.discard_touch_holdback(),
+                // Every claim discards first. Claimed fingers belong to the
+                // gesture and may not start a drag.
+                Decision::Discard => {
+                    data.discard_touch_holdback();
+                    data.touch_state.forget_down_serials();
+                }
                 // Escalation from app-forwarding to a system gesture: revoke the app's
                 // in-flight touch sequence so it sees no dangling points. smithay's touch
                 // cancel skips any slot already framed (current >= pending) — i.e. every
@@ -509,7 +530,10 @@ impl TouchGrab<DriftWm> for TouchGestureGrab {
                             self.core.screen_pos(*slot).map(|sp| {
                                 let location = match state.screen_delta {
                                     Some(delta) => sp + delta,
-                                    None => screen_to_canvas(ScreenPos(sp), camera, zoom).0,
+                                    None => {
+                                        let (camera, zoom) = self.slot_camera_zoom(data, *slot);
+                                        screen_to_canvas(ScreenPos(sp), camera, zoom).0
+                                    }
                                 };
                                 (*slot, location)
                             })
@@ -599,7 +623,7 @@ impl TouchGrab<DriftWm> for TouchGestureGrab {
             handle.motion(data, None, event);
             return;
         }
-        let (camera, zoom) = self.camera_zoom();
+        let (camera, zoom) = self.slot_camera_zoom(data, event.slot);
         let screen = canvas_to_screen(CanvasPos(event.location), camera, zoom).0;
         let slot_down = self.focus.get(&event.slot);
         let stored_focus = slot_down.and_then(|s| s.focus.clone());
@@ -618,9 +642,10 @@ impl TouchGrab<DriftWm> for TouchGestureGrab {
             data.touch_state.holdback.is_some(),
         );
 
-        // smithay froze this slot's focus offset at down and ignores the focus
-        // passed to motion, so a screen-space target only gets correct coords if
-        // the delivered location is shifted into that same screen basis.
+        // smithay froze this slot's focus offset at down, and the inner
+        // handle's motion ignores the focus it is passed, so a screen-space
+        // target only gets correct coords if the delivered location is shifted
+        // into that same screen basis.
         let forward_location = match screen_delta {
             Some(delta) => screen + delta,
             None => event.location,

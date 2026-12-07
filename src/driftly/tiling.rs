@@ -197,6 +197,7 @@ impl DriftWm {
         window: &Window,
         root: &WlSurface,
         rule: Option<&AppliedWindowRule>,
+        anchor: Option<&StageWindow>,
     ) -> Option<Rect> {
         if !self.tiling.auto
             || is_dialog(window)
@@ -205,7 +206,7 @@ impl DriftWm {
             || self.pending_fullscreen.contains_key(root)
             || self.pending_fit.contains(root)
             || rule.is_some_and(|rule| {
-                rule.widget
+                rule.widget.is_some()
                     || rule.pinned_to_screen
                     || rule.position.is_some()
                     || rule.fullscreen == Some(true)
@@ -213,13 +214,13 @@ impl DriftWm {
         {
             return None;
         }
-        let anchor = self.auto_anchor_snapshot.get(root).cloned().flatten()?;
-        if !self.tiles(&anchor) {
+        let anchor = anchor?;
+        if !self.tiles(anchor) {
             return None;
         }
-        let slot = self.tile_rect(&anchor)?;
+        let slot = self.tile_rect(anchor)?;
         self.tile_frame_of(&slot)?;
-        let anchor = self.stage.id_of(&anchor)?.0;
+        let anchor = self.stage.id_of(anchor)?.0;
         let id = self.stage.id_of(window)?.0;
         Some(self.tile_pair(anchor, &slot, id))
     }
@@ -229,6 +230,7 @@ impl DriftWm {
         window: &Window,
         root: &WlSurface,
         rule: Option<AppliedWindowRule>,
+        anchor: Option<&StageWindow>,
         placing: bool,
     ) -> (Option<AppliedWindowRule>, bool) {
         let slot = match self.tiling.opening.remove(&root.id()) {
@@ -240,7 +242,7 @@ impl DriftWm {
                 return (rule, false);
             }
             None if placing => {
-                let Some(slot) = self.tile_claim(window, root, rule.as_ref()) else {
+                let Some(slot) = self.tile_claim(window, root, rule.as_ref(), anchor) else {
                     return (rule, false);
                 };
                 self.tiling.opening.insert(root.id(), slot);

@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::{Kind, utils::RescaleRenderElement};
 use smithay::backend::renderer::gles::{
@@ -24,6 +26,10 @@ pub struct BackgroundElement {
     /// Composite with alpha so whatever sits below shows through. Sourced from
     /// the image's alpha channel (textures) or `transparent_shader` (shaders).
     transparent: bool,
+    /// The view velocity this element last pushed; `None` until its first push.
+    /// Per element, not per output: a re-created element starts at zero
+    /// whatever the output's reading is.
+    pushed_velocity: Option<(Point<f64, Logical>, f64)>,
 }
 
 enum BgKind {
@@ -85,6 +91,14 @@ struct BgFrame {
     zoom_changed: bool,
     uniforms_stale: bool,
     time_secs: f32,
+    camera_velocity: Point<f64, Logical>,
+    zoom_velocity: f64,
+}
+
+impl BgFrame {
+    fn camera_velocity_f32(&self) -> (f32, f32) {
+        (self.camera_velocity.x as f32, self.camera_velocity.y as f32)
+    }
 }
 
 impl BackgroundElement {
@@ -128,7 +142,10 @@ impl BackgroundElement {
                         Uniform::new("u_camera", (f.camera.x as f32, f.camera.y as f32)),
                         Uniform::new("u_time", f.time_secs),
                         Uniform::new("u_zoom", f.zoom as f32),
+                        Uniform::new("u_camera_velocity", f.camera_velocity_f32()),
+                        Uniform::new("u_zoom_velocity", f.zoom_velocity as f32),
                     ]);
+                    self.pushed_velocity = Some((f.camera_velocity, f.zoom_velocity));
                 }
             }
             BgKind::Tile(e) => {
@@ -164,7 +181,10 @@ impl BackgroundElement {
                         Uniform::new("u_zoom", f.zoom as f32),
                         Uniform::new("u_output_size", (f.canvas_w as f32, f.canvas_h as f32)),
                         Uniform::new("u_texture_size", (e.tex_w as f32, e.tex_h as f32)),
+                        Uniform::new("u_camera_velocity", f.camera_velocity_f32()),
+                        Uniform::new("u_zoom_velocity", f.zoom_velocity as f32),
                     ]);
+                    self.pushed_velocity = Some((f.camera_velocity, f.zoom_velocity));
                 }
             }
         }
@@ -173,9 +193,12 @@ impl BackgroundElement {
 
 /// Update the cached background element for the current camera/zoom.
 /// Returns (camera_moved, zoom_changed, animated) for the caller's damage
-/// logic. `animated` reports whether this call advanced the animation —
-/// callers can't re-check `background_animation_due` afterwards because the
-/// stamp below has already consumed the tick.
+/// logic. `animated` reports whether this call advanced the animation or
+/// pushed a new view velocity. Callers can't re-check `background_animation_due`
+/// afterwards: the stamp below has already consumed the tick.
+///
+/// Reads `output`'s view velocity but never samples it: this also runs for a
+/// re-created element mid-frame, which must not count as a frame of its own.
 pub fn update_background_element(
     state: &mut crate::state::DriftWm,
     output: &Output,
@@ -205,9 +228,27 @@ pub fn update_background_element(
             .background_last_animate
             .insert(output_name.clone(), std::time::Instant::now());
     }
+    let (camera_velocity, zoom_velocity) = {
+        let os = crate::state::output_state(output);
+        (
+            os.view_velocity.camera_velocity(),
+            os.view_velocity.zoom_velocity(),
+        )
+    };
+    // Judged against what this element last pushed, not the previous frame's
+    // reading: each frame of a falling reading pushes it, the frame that
+    // settles pushes its zeros, and an element re-created mid-pan picks up the
+    // reading at once.
+    let velocity_stale = state.render.background_uses_velocity
+        && state
+            .render
+            .cached_bg
+            .get(&output_name)
+            .is_some_and(|bg| bg.pushed_velocity != Some((camera_velocity, zoom_velocity)));
     let uniforms_stale = (camera_moved && state.render.background_uses_camera)
         || (zoom_changed && state.render.background_uses_zoom)
-        || animate_due;
+        || animate_due
+        || velocity_stale;
 
     let frame = BgFrame {
         canvas_area,
@@ -220,11 +261,36 @@ pub fn update_background_element(
         zoom_changed,
         uniforms_stale,
         time_secs: state.start_time.elapsed().as_secs_f32(),
+        camera_velocity,
+        zoom_velocity,
     };
     if let Some(bg) = state.render.cached_bg.get_mut(&output_name) {
         bg.update(&frame);
     }
-    (camera_moved, zoom_changed, animate_due)
+    (camera_moved, zoom_changed, animate_due || velocity_stale)
+}
+
+/// The background half of a composed screen frame: sample `output`'s view
+/// velocity at the view this frame draws, then [`update_background_element`]
+/// against the view the previous frame drew. Once per composed frame and from
+/// nowhere else — a capture must never move an output's sample.
+pub fn prepare_background_frame(
+    state: &mut crate::state::DriftWm,
+    output: &Output,
+    now: Instant,
+) -> (bool, bool, bool) {
+    let (camera, zoom) = state.world_view(output);
+    let fullscreen_held = crate::state::output_state(output)
+        .fullscreen_return
+        .is_some();
+    let parked = fullscreen_held && state.fullscreen_entry_on(output).is_none();
+    let refresh = crate::state::output_refresh_interval(output);
+    let (last_camera, last_zoom) = {
+        let mut os = crate::state::output_state(output);
+        os.view_velocity.sample(camera, zoom, parked, now, refresh);
+        (os.last_rendered_camera, os.last_rendered_zoom)
+    };
+    update_background_element(state, output, camera, zoom, last_camera, last_zoom)
 }
 
 /// Compile background shader and/or load tile/wallpaper image.
@@ -303,11 +369,13 @@ fn init_none_bg(state: &mut crate::state::DriftWm, output_name: &str) {
     state.render.background_is_animated = false;
     state.render.background_uses_camera = false;
     state.render.background_uses_zoom = false;
+    state.render.background_uses_velocity = false;
     state.render.cached_bg.insert(
         output_name.to_string(),
         BackgroundElement {
             kind: BgKind::None,
             transparent: false,
+            pushed_velocity: None,
         },
     );
 }
@@ -383,6 +451,7 @@ fn init_tile_chunks_bg(
     state.render.background_is_animated = false;
     state.render.background_uses_camera = false;
     state.render.background_uses_zoom = false;
+    state.render.background_uses_velocity = false;
     state
         .render
         .cached_tile_chunks
@@ -430,14 +499,15 @@ fn try_init_shader_chunks(
         Ok(s) => s,
         Err(e) => return ShaderBakeOutcome::Failed(format!("background shader '{path}': {e}")),
     };
-    // Eligible = rigid function of canvas: u_camera present, no u_time/u_zoom.
-    // A no-u_camera shader is screen-fixed (already cheap); baking it into
-    // canvas chunks would make it wrongly scroll. Parallax isn't detectable
-    // here (substring match) and is a documented user footgun — see config docs.
+    // Eligible = rigid function of canvas: u_camera present, no u_time/u_zoom
+    // and no velocity. A no-u_camera shader is screen-fixed (already cheap);
+    // baking it into canvas chunks would make it wrongly scroll. Parallax isn't
+    // detectable here (only declarations are read) and is a documented user
+    // footgun — see config docs.
     let uses_camera = references_uniform(&src, "vec2", "u_camera");
     let animated = references_uniform(&src, "float", "u_time");
     let uses_zoom = references_uniform(&src, "float", "u_zoom");
-    if !uses_camera || animated || uses_zoom {
+    if !uses_camera || animated || uses_zoom || references_velocity(&src) {
         return ShaderBakeOutcome::Ineligible;
     }
 
@@ -483,6 +553,7 @@ fn try_init_shader_chunks(
     state.render.background_is_animated = false;
     state.render.background_uses_camera = false;
     state.render.background_uses_zoom = false;
+    state.render.background_uses_velocity = false;
     state.render.cached_shader_chunks.insert(
         output_name.to_string(),
         ShaderChunkCache::new(shader, chunk_bg, output_scale, budget_bytes),
@@ -590,7 +661,11 @@ fn try_init_texture_bg(
     };
     state.render.cached_bg.insert(
         output_name.to_string(),
-        BackgroundElement { kind, transparent },
+        BackgroundElement {
+            kind,
+            transparent,
+            pushed_velocity: None,
+        },
     );
     // Clear stale flags from a prior shader-mode bg — otherwise they'd
     // force every-frame redraws or push uniforms into a texture program
@@ -598,6 +673,7 @@ fn try_init_texture_bg(
     state.render.background_is_animated = false;
     state.render.background_uses_camera = false;
     state.render.background_uses_zoom = false;
+    state.render.background_uses_velocity = false;
     Ok(())
 }
 
@@ -649,6 +725,8 @@ fn try_init_textured_shader_bg(
             (initial_size.w as f32, initial_size.h as f32),
         ),
         Uniform::new("u_texture_size", (w as f32, h as f32)),
+        Uniform::new("u_camera_velocity", (0.0f32, 0.0f32)),
+        Uniform::new("u_zoom_velocity", 0.0f32),
     ];
     // A shader's output alpha (not the texture's) decides transparency, and a
     // shader is un-inspectable — so an explicit flag, not autodetect.
@@ -668,11 +746,13 @@ fn try_init_textured_shader_bg(
     state.render.background_is_animated = references_uniform(&src, "float", "u_time");
     state.render.background_uses_camera = references_uniform(&src, "vec2", "u_camera");
     state.render.background_uses_zoom = references_uniform(&src, "float", "u_zoom");
+    state.render.background_uses_velocity = references_velocity(&src);
     state.render.cached_bg.insert(
         output_name.to_string(),
         BackgroundElement {
             kind: BgKind::TexturedShader(elem),
             transparent,
+            pushed_velocity: None,
         },
     );
     Ok(())
@@ -742,21 +822,25 @@ fn init_shader_bg(
             _ => driftwm::config::DEFAULT_SHADER.to_string(),
         };
 
-        let compiled = match renderer.compile_custom_pixel_shader(&shader_source, BG_UNIFORMS) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!("Failed to compile shader: {e}, using default");
-                err.get_or_insert_with(|| format!("background shader: compile error: {e}"));
-                renderer
-                    .compile_custom_pixel_shader(driftwm::config::DEFAULT_SHADER, BG_UNIFORMS)
-                    .expect("Default shader must compile")
-            }
-        };
+        // The flags describe the shader that draws, which after a compile
+        // error is the dot grid, not the broken source.
+        let (compiled, drawn_source) =
+            match renderer.compile_custom_pixel_shader(&shader_source, BG_UNIFORMS) {
+                Ok(s) => (s, shader_source.as_str()),
+                Err(e) => {
+                    tracing::error!("Failed to compile shader: {e}, using default");
+                    err.get_or_insert_with(|| format!("background shader: compile error: {e}"));
+                    let fallback = renderer
+                        .compile_custom_pixel_shader(driftwm::config::DEFAULT_SHADER, BG_UNIFORMS)
+                        .expect("Default shader must compile");
+                    (fallback, driftwm::config::DEFAULT_SHADER)
+                }
+            };
 
-        state.render.background_is_animated = references_uniform(&shader_source, "float", "u_time");
-        state.render.background_uses_camera =
-            references_uniform(&shader_source, "vec2", "u_camera");
-        state.render.background_uses_zoom = references_uniform(&shader_source, "float", "u_zoom");
+        state.render.background_is_animated = references_uniform(drawn_source, "float", "u_time");
+        state.render.background_uses_camera = references_uniform(drawn_source, "vec2", "u_camera");
+        state.render.background_uses_zoom = references_uniform(drawn_source, "float", "u_zoom");
+        state.render.background_uses_velocity = references_velocity(drawn_source);
         state.render.background_shader = Some(compiled.clone());
         outcome = Some(err.map_or(Ok(()), Err));
         compiled
@@ -774,6 +858,8 @@ fn init_shader_bg(
             Uniform::new("u_camera", (0.0f32, 0.0f32)),
             Uniform::new("u_time", time_secs),
             Uniform::new("u_zoom", 1.0f32),
+            Uniform::new("u_camera_velocity", (0.0f32, 0.0f32)),
+            Uniform::new("u_zoom_velocity", 0.0f32),
         ],
         Kind::Unspecified,
     );
@@ -782,6 +868,7 @@ fn init_shader_bg(
         BackgroundElement {
             kind: BgKind::Shader(elem),
             transparent,
+            pushed_velocity: None,
         },
     );
 
@@ -837,6 +924,7 @@ fn init_default_shader_bg(
         state.render.background_is_animated = references_uniform(src, "float", "u_time");
         state.render.background_uses_camera = references_uniform(src, "vec2", "u_camera");
         state.render.background_uses_zoom = references_uniform(src, "float", "u_zoom");
+        state.render.background_uses_velocity = references_velocity(src);
         state.render.background_shader = Some(compiled.clone());
         compiled
     };
@@ -853,6 +941,8 @@ fn init_default_shader_bg(
             Uniform::new("u_camera", (0.0f32, 0.0f32)),
             Uniform::new("u_time", time_secs),
             Uniform::new("u_zoom", 1.0f32),
+            Uniform::new("u_camera_velocity", (0.0f32, 0.0f32)),
+            Uniform::new("u_zoom_velocity", 0.0f32),
         ],
         Kind::Unspecified,
     );
@@ -861,16 +951,93 @@ fn init_default_shader_bg(
         BackgroundElement {
             kind: BgKind::Shader(elem),
             transparent,
+            pushed_velocity: None,
         },
     );
 }
 
-/// True if `src` declares `uniform <type> <name>` (with optional precision
-/// qualifier). Drives the per-uniform damage gating in `update_background_element`.
+/// True if `src` declares either view-velocity uniform.
+fn references_velocity(src: &str) -> bool {
+    references_uniform(src, "vec2", "u_camera_velocity")
+        || references_uniform(src, "float", "u_zoom_velocity")
+}
+
+/// True if `src` declares `uniform [precision] <type> <name>`, alone or in a
+/// declarator list, with any whitespace between the tokens. Drives the
+/// per-uniform damage gating in `update_background_element`.
+///
+/// Every whole-word `uniform` is tried, since the word also turns up in
+/// comments ahead of the real declarations. Comments and preprocessor lines
+/// are not skipped, so a declaration there still counts. For most names that
+/// costs some redraws, but a commented-out `u_camera` makes a shader that
+/// ignores the camera eligible for chunk baking, where it scrolls with the
+/// canvas, and a commented-out `sampler2D tex` refuses a shader that has no
+/// `texture` set.
 fn references_uniform(src: &str, type_: &str, name: &str) -> bool {
-    ["", "lowp ", "mediump ", "highp "]
-        .iter()
-        .any(|prec| src.contains(&format!("uniform {prec}{type_} {name}")))
+    src.match_indices("uniform").any(|(at, word)| {
+        let rest = &src[at + word.len()..];
+        !src[..at].ends_with(is_glsl_ident)
+            && !rest.starts_with(is_glsl_ident)
+            && declares(glsl_tokens(rest), type_, name)
+    })
+}
+
+/// Whether the tokens after one `uniform` declare `name` of type `type_`: an
+/// optional precision qualifier, the type, then declarators up to `;`, each a
+/// name with an optional array suffix. Matched by the whole name: `u_camera`
+/// is a prefix of `u_camera_velocity`.
+fn declares<'a>(mut tokens: impl Iterator<Item = &'a str>, type_: &str, name: &str) -> bool {
+    let mut ty = tokens.next();
+    if matches!(ty, Some("lowp" | "mediump" | "highp")) {
+        ty = tokens.next();
+    }
+    if ty != Some(type_) {
+        return false;
+    }
+    loop {
+        if tokens.next() == Some(name) {
+            return true;
+        }
+        let mut next = tokens.next();
+        if next == Some("[") {
+            // A size left open ends with its declaration, or where the next
+            // one starts; unbounded, a run of open ones would each rescan the
+            // rest of the source.
+            if tokens
+                .by_ref()
+                .find(|&t| matches!(t, "]" | ";" | "uniform"))
+                != Some("]")
+            {
+                return false;
+            }
+            next = tokens.next();
+        }
+        if next != Some(",") {
+            return false;
+        }
+    }
+}
+
+/// GLSL source as identifier tokens and single punctuation characters, with
+/// the whitespace between them dropped.
+fn glsl_tokens(src: &str) -> impl Iterator<Item = &str> {
+    let mut rest = src;
+    std::iter::from_fn(move || {
+        rest = rest.trim_start();
+        let first = rest.chars().next()?;
+        let len = if is_glsl_ident(first) {
+            rest.find(|c: char| !is_glsl_ident(c)).unwrap_or(rest.len())
+        } else {
+            first.len_utf8()
+        };
+        let (token, tail) = rest.split_at(len);
+        rest = tail;
+        Some(token)
+    })
+}
+
+fn is_glsl_ident(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
 }
 
 #[cfg(test)]
@@ -906,6 +1073,190 @@ mod tests {
         assert!(src.size.h < 1000.0);
         assert_eq!(src.loc.x, 0.0);
         assert!((src.loc.y - (1000.0 - src.size.h) / 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_uniform_matches_by_its_whole_name() {
+        let velocity_only = "uniform vec2 u_camera_velocity;\nuniform float u_zoom_velocity;\n";
+        assert!(!references_uniform(velocity_only, "vec2", "u_camera"));
+        assert!(!references_uniform(velocity_only, "float", "u_zoom"));
+        assert!(references_uniform(
+            velocity_only,
+            "vec2",
+            "u_camera_velocity"
+        ));
+        assert!(references_uniform(
+            velocity_only,
+            "float",
+            "u_zoom_velocity"
+        ));
+
+        let velocity_first = "uniform vec2 u_camera_velocity;\nuniform vec2 u_camera;\n";
+        assert!(references_uniform(velocity_first, "vec2", "u_camera"));
+
+        assert!(references_uniform(
+            "uniform float u_zoom",
+            "float",
+            "u_zoom"
+        ));
+    }
+
+    #[test]
+    fn a_uniform_declaration_may_separate_its_tokens_with_any_whitespace() {
+        for src in [
+            "uniform\tfloat\tu_time;",
+            "uniform\nfloat\nu_time\n;",
+            "uniform   float   u_time;",
+            "  uniform float u_time ;",
+            "uniform  highp\tfloat\n u_time;",
+        ] {
+            assert!(references_uniform(src, "float", "u_time"), "{src:?}");
+        }
+    }
+
+    #[test]
+    fn every_name_in_a_declarator_list_is_declared() {
+        let src = "uniform vec2 u_output_size, u_camera ,\n\tu_texture_size;";
+        for name in ["u_output_size", "u_camera", "u_texture_size"] {
+            assert!(references_uniform(src, "vec2", name), "{name}");
+        }
+        assert!(!references_uniform(src, "vec2", "u_camera_velocity"));
+    }
+
+    #[test]
+    fn an_array_uniform_is_declared_by_its_name() {
+        assert!(references_uniform(
+            "uniform float u_time[2];",
+            "float",
+            "u_time"
+        ));
+        assert!(references_uniform(
+            "uniform float u_time [2];",
+            "float",
+            "u_time"
+        ));
+        assert!(references_uniform(
+            "uniform float u_phase[2], u_time;",
+            "float",
+            "u_time"
+        ));
+        assert!(references_uniform(
+            "uniform float u_phase [ 2 ] , u_time;",
+            "float",
+            "u_time"
+        ));
+    }
+
+    #[test]
+    fn a_precision_qualifier_is_skipped_before_the_type() {
+        for precision in ["lowp", "mediump", "highp"] {
+            let src = format!("uniform {precision} float u_zoom;");
+            assert!(references_uniform(&src, "float", "u_zoom"), "{src}");
+        }
+    }
+
+    #[test]
+    fn a_declarator_list_matches_by_the_whole_name() {
+        let longer_first = "uniform vec2 u_camera_velocity, u_camera;";
+        assert!(references_uniform(longer_first, "vec2", "u_camera"));
+        let longer_only = "uniform vec2 u_offset, u_camera_velocity;";
+        assert!(!references_uniform(longer_only, "vec2", "u_camera"));
+        assert!(references_uniform(longer_only, "vec2", "u_camera_velocity"));
+    }
+
+    #[test]
+    fn a_uniform_of_another_type_is_not_the_one_asked_for() {
+        assert!(!references_uniform(
+            "uniform vec3 u_camera;",
+            "vec2",
+            "u_camera"
+        ));
+        assert!(!references_uniform(
+            "uniform vec2 u_offset, u_time;",
+            "float",
+            "u_time"
+        ));
+    }
+
+    /// The word `uniform` turns up in a header comment, ahead of the
+    /// declarations the shader really makes.
+    #[test]
+    fn a_shader_with_uniform_in_a_comment_declares_its_uniforms() {
+        let src = "// `tex` is the image; no alpha uniform is needed.\n\
+                   precision highp float;\n\
+                   uniform sampler2D tex;\n\
+                   uniform vec2 u_camera;\n\
+                   uniform vec2 u_output_size;\n";
+        assert!(references_uniform(src, "sampler2D", "tex"));
+        assert!(references_uniform(src, "vec2", "u_camera"));
+        assert!(references_uniform(src, "vec2", "u_output_size"));
+        assert!(!references_uniform(src, "float", "u_time"));
+    }
+
+    #[test]
+    fn uniform_counts_only_as_a_whole_word() {
+        assert!(!references_uniform(
+            "myuniform float u_time;",
+            "float",
+            "u_time"
+        ));
+        assert!(!references_uniform(
+            "uniformfloat u_time;",
+            "float",
+            "u_time"
+        ));
+    }
+
+    /// `float b[3], u_time;` after the broken declaration is a plain global.
+    #[test]
+    fn an_array_size_left_open_ends_with_its_declaration() {
+        let src = "uniform float a[2;\nfloat b[3], u_time;";
+        assert!(!references_uniform(src, "float", "u_time"));
+    }
+
+    #[test]
+    fn hostile_sources_read_without_panicking() {
+        for src in [
+            "",
+            "uniform",
+            "uniform float u_time[",
+            "uniform float u_time[2",
+            "é uniform ü float u_time;",
+            "uniformé float u_time;",
+            "éuniform float u_time;",
+            "uniform\u{2003}float\u{2003}u_time;",
+            "uniform float 名前, u_time;",
+            "uniform float u_time[名前], u_zoom;",
+        ] {
+            references_uniform(src, "float", "u_time");
+            references_uniform(src, "float", "u_zoom");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn any_source_reads_without_panicking(src in proptest::prelude::any::<String>()) {
+            references_uniform(&src, "float", "u_time");
+            references_velocity(&src);
+        }
+
+        /// Sources built from the parser's own tokens, multi-byte text mixed
+        /// in, reach the declarator and array arms far more often than
+        /// arbitrary strings do.
+        #[test]
+        fn token_soup_reads_without_panicking(
+            parts in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    "uniform", " ", "\t", "\n", "float", "vec2", "highp", "u_time",
+                    "u_camera", "[", "]", ",", ";", "2", "é", "名", "//", "\u{2003}",
+                ]),
+                0..64,
+            )
+        ) {
+            let src = parts.concat();
+            references_uniform(&src, "float", "u_time");
+            references_uniform(&src, "vec2", "u_camera");
+        }
     }
 
     #[test]

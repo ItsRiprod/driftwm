@@ -5,13 +5,12 @@ use crate::decorations::DecorationKey;
 use crate::grabs::{ResizeState, has_left, has_top};
 use crate::handlers::LockRoleMarker;
 use crate::handlers::layer_shell::LayerDestroyedMarker;
-use crate::state::{ClientState, DriftWm, FocusTarget, NavZoom, PendingRecenter, StageWindow};
-use driftwm::window_ext::WindowExt;
+use crate::state::{ClientState, DriftWm, NavZoom, PendingRecenter, StageWindow};
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::desktop::layer_map_for_output;
 use smithay::utils::{Point, Rectangle, SERIAL_COUNTER};
 use smithay::wayland::session_lock::{LockSurfaceConfigure, LockSurfaceData, LockSurfaceState};
-use smithay::wayland::shell::wlr_layer::{Anchor, LayerSurfaceCachedState, LayerSurfaceData};
+use smithay::wayland::shell::wlr_layer::{Anchor, LayerSurfaceCachedState};
 use smithay::{
     reexports::{
         calloop::Interest,
@@ -389,534 +388,7 @@ impl CompositorHandler for DriftWm {
                 // one) resolves an in-flight geometry chase to the live rect.
                 self.resolve_window_animation_commit(&window);
 
-                if self.pending_center.remove(&root) {
-                    let geo = window.geometry();
-                    let has_size = geo.size.w > 0 && geo.size.h > 0;
-                    let is_fullscreen = self.stage.is_fullscreen(&window);
-
-                    // A relaunched app's first sized commit adopts a pending
-                    // suspended window: it takes that window's slot instead of
-                    // being placed fresh. Resolved (and the token stash
-                    // consumed) here so it precedes all placement below.
-                    let mut adopted_sid = if has_size {
-                        self.adoption_target(&root, &window)
-                    } else {
-                        None
-                    };
-                    // Taking a stand-in the user is dragging would destroy it
-                    // under the grab driving it. Place the window normally
-                    // instead — a coherent state it can sit in indefinitely —
-                    // and move it into the slot once the grab lets go.
-                    if let Some(sid) = adopted_sid
-                        && self.adopt_fights_a_grab(&window, sid)
-                    {
-                        self.defer_adoption(&root, sid, crate::state::AdoptOrigin::FirstCommit);
-                        // Asymmetric on purpose: clearing `adopted_sid` lets the
-                        // chain below place the window, while `hidden_for_adopt`
-                        // below keeps the arms that establish a *membership*
-                        // off — pinning it or sending it fullscreen for the
-                        // duration is exactly what the flush's carve-outs would
-                        // then dismiss the stand-in for.
-                        adopted_sid = None;
-                    }
-                    // Read off the stash rather than off the branch above: a
-                    // rule that forces a size configures and runs this whole
-                    // block again on the follow-up commit, and by then the
-                    // token stash is spent and the identity fallback may have
-                    // lapsed. A pass that re-derived the deferral from the
-                    // match would miss it and run the whole non-adopted tail:
-                    // the membership arms, and `navigate_to_window`'s camera
-                    // flight — the exact flight the deferral exists to avoid,
-                    // warping the pointer into the grab that is still live, and
-                    // the focus and activation a window nobody can see must not
-                    // hold. The rest of that route runs on every pass either
-                    // way, since it keys off `adopted_sid` alone: the snap-rect
-                    // refresh at the normal placement (which finds no rect to
-                    // write while the window is hidden, and which the adopt
-                    // clears in any case) and a second open animation, replayed
-                    // at the reveal.
-                    let hidden_for_adopt = self.root_hidden_by_deferred_adopt(&root);
-                    if hidden_for_adopt {
-                        // The client's own startup fullscreen/fit goes too, on
-                        // every pass: `pending_center` is set again between
-                        // passes, so a request arriving there queues rather than
-                        // applying. Unlike the immediate adopt's drop
-                        // (which trades the request for the slot the window does
-                        // end up in), a deferred adopt may never land — a client
-                        // that asked before its first buffer then keeps the plain
-                        // window it was given. The suppressed
-                        // `pinned_to_screen`/`fullscreen` *rules* share that
-                        // fate: this is the last placement pass they get, so a
-                        // deferral the flush discards (relaunch TTL swept under
-                        // the grab) leaves the window plain with nothing left to
-                        // re-apply them. What survives is a request the client
-                        // makes *after* the last pass, once it is a running app
-                        // rather than a starting one: nothing here can reach that
-                        // one, and the reveal hands it over.
-                        self.pending_fullscreen.remove(&root);
-                        self.pending_fit.remove(&root);
-                    }
-
-                    // Capture preferred size once; later updated only on
-                    // user resize-grab completion. Adoption sets its own
-                    // restore size (the body rect).
-                    if has_size
-                        && !self.stage.is_fit(&window)
-                        && !is_fullscreen
-                        && adopted_sid.is_none()
-                    {
-                        self.stage.set_restore_size_if_missing(&window, geo.size);
-                    }
-
-                    let (app_id, title) = with_states(&root, |states| {
-                        states
-                            .data_map
-                            .get::<XdgToplevelSurfaceData>()
-                            .and_then(|d| d.lock().ok())
-                            .map(|guard| (guard.app_id.clone(), guard.title.clone()))
-                            .unwrap_or_default()
-                    });
-
-                    let applied = self.config.resolve_window_rules(
-                        app_id.as_deref().unwrap_or(""),
-                        title.as_deref().unwrap_or(""),
-                    );
-
-                    // Rule side-effects may already have run on a previous
-                    // commit (first commit had zero size; retried).
-                    let already_applied = with_states(&root, |states| {
-                        states
-                            .data_map
-                            .get::<std::sync::Mutex<driftwm::config::AppliedWindowRule>>()
-                            .is_some()
-                    });
-
-                    if let Some(ref a) = applied {
-                        let stored = a.clone();
-                        with_states(&root, |states| {
-                            states.data_map.insert_if_missing_threadsafe(|| {
-                                std::sync::Mutex::new(stored.clone())
-                            });
-                            *states
-                                .data_map
-                                .get::<std::sync::Mutex<driftwm::config::AppliedWindowRule>>()
-                                .unwrap()
-                                .lock()
-                                .unwrap() = stored;
-                        });
-                    }
-                    let (applied, tiled) = self.tile_opening(
-                        &window,
-                        &root,
-                        applied,
-                        has_size && adopted_sid.is_none() && !hidden_for_adopt,
-                    );
-
-                    // Effective decoration mode priority:
-                    //   1. Explicit window rule wins.
-                    //   2. Otherwise honor xdg-decoration negotiation.
-                    //   3. If client never bound xdg-decoration, default_mode.
-                    // Resolved before positioning so centering math accounts
-                    // for the SSD title bar (decorations map gets populated
-                    // later in the same commit).
-                    let rule_explicit = applied
-                        .as_ref()
-                        .and_then(|a| a.decoration.as_ref())
-                        .cloned();
-
-                    let effective = if let Some(ref m) = rule_explicit {
-                        m.clone()
-                    } else if let Some(toplevel) = window.toplevel() {
-                        use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
-                        let negotiated = toplevel.with_pending_state(|s| s.decoration_mode);
-                        let default = &self.config.decorations.default_mode;
-                        let default_wire = crate::handlers::decoration_mode_to_wire(default);
-                        // Client accepted what we advertised: keep full
-                        // DecorationMode (Minimal / None both map to
-                        // ServerSide on the wire and would otherwise be
-                        // lost in a round-trip).
-                        match negotiated {
-                            None => default.clone(),
-                            Some(w) if w == default_wire => default.clone(),
-                            Some(Mode::ServerSide) => driftwm::config::DecorationMode::Server,
-                            Some(Mode::ClientSide) => driftwm::config::DecorationMode::Client,
-                            _ => default.clone(),
-                        }
-                    } else {
-                        self.config.decorations.default_mode.clone()
-                    };
-
-                    // `focus_on_open = false` maps the window without focus or
-                    // camera movement; it still takes focus later through normal
-                    // interaction (hover with focus-follows-mouse, or a click).
-                    let suppress_focus_on_open = applied
-                        .as_ref()
-                        .is_some_and(|a| a.focus_on_open == Some(false));
-
-                    let mut placed_at_cursor = false;
-                    let mut place_in_background = false;
-                    // One-shot: when a rule forces a size, first commit
-                    // arrives at the client's preferred size; configure with
-                    // the rule size and defer positioning/decoration/nav to
-                    // the follow-up commit. `pending_size` gate prevents
-                    // re-forcing later, so the user can still resize.
-                    let mut force_pending = false;
-
-                    if let Some(sid) = adopted_sid {
-                        // The body-size configure rides the decoration tail's
-                        // `send_configure` below; placement, cursor/auto/background
-                        // positioning, and the fullscreen-background check are
-                        // all skipped for an adopted window.
-                        self.adopt_relaunched(&window, &root, sid);
-                        // An adopted window keeps the stand-in's canvas rect;
-                        // drop any fullscreen/fit intent the client queued
-                        // before its first commit so it can't apply against the
-                        // adopted slot later (the rule-driven insert below is
-                        // skipped for the adopted case too).
-                        self.pending_fullscreen.remove(&root);
-                        self.pending_fit.remove(&root);
-                    } else if let Some(ref applied) = applied
-                        && let Some((w, h)) = applied.size
-                        && self.pending_size.insert(root.clone())
-                    {
-                        if let Some(toplevel) = window.toplevel() {
-                            // The rule names a visual frame; configure the content
-                            // inside it. The 1px floor matters: xdg-shell reads a
-                            // zero dimension as "client picks its own", so a frame
-                            // smaller than its own chrome would drop the rule.
-                            let content = self
-                                .mapping_chrome(&root, &effective)
-                                .content_size(smithay::utils::Size::from((w, h)));
-                            toplevel.with_pending_state(|state| {
-                                state.size = Some(content);
-                            });
-                            toplevel.send_configure();
-                            self.pending_center.insert(root.clone());
-                            force_pending = true;
-                        } else {
-                            self.pending_size.remove(&root);
-                        }
-                    } else if !hidden_for_adopt
-                        && applied.as_ref().is_some_and(|a| a.pinned_to_screen)
-                        && has_size
-                        && !is_fullscreen
-                        && let Some(output) = applied
-                            .as_ref()
-                            .and_then(|a| a.output.as_deref())
-                            .and_then(|name| self.output_by_name(name))
-                            .or_else(|| self.active_output())
-                    {
-                        // Screen-pinned: live in the chosen output's screen
-                        // space, not the canvas. A rule `output` picks the
-                        // display (else the active one); `position` (if any) is
-                        // that output's center, Y-up (output center = origin).
-                        let (rx, ry) = applied.as_ref().and_then(|a| a.position).unwrap_or((0, 0));
-                        let out_size = crate::state::output_logical_size(&output);
-                        // Clamp the top-left into the output so an off-screen rule
-                        // `position` (e.g. [1000, 1000] on a 1080p monitor) still
-                        // lands fully visible. The rule's rect is the visual
-                        // frame, so that is what gets clamped — clamping the
-                        // content instead pushes an SSD title bar off the top.
-                        let chrome = self.mapping_chrome(&root, &effective);
-                        let frame_top_left = driftwm::canvas::rule_to_screen_top_left(
-                            rx,
-                            ry,
-                            chrome.frame_size(geo.size),
-                            out_size,
-                        );
-                        let screen_pos = crate::state::clamp_pin_frame(
-                            chrome.content_loc(frame_top_left),
-                            geo.size,
-                            out_size,
-                            chrome,
-                        );
-                        // Seed the Space loc to the canvas point this screen
-                        // position currently maps to; the per-frame loc-sync
-                        // keeps it correct as the camera moves.
-                        let (camera, zoom) = {
-                            let os = crate::state::output_state(&output);
-                            (os.camera, os.zoom)
-                        };
-                        let canvas = driftwm::canvas::screen_to_canvas(
-                            driftwm::canvas::ScreenPos(screen_pos.to_f64()),
-                            camera,
-                            zoom,
-                        )
-                        .0
-                        .to_i32_round();
-                        let activate =
-                            !suppress_focus_on_open && applied.as_ref().is_none_or(|a| !a.widget);
-                        self.map_window(window.clone(), canvas, false);
-                        if activate {
-                            self.activate_riding_batch(&window);
-                        }
-                        self.stage.set_pin(
-                            &window,
-                            driftwm::stage::PinnedSite {
-                                output: output.name(),
-                                screen_pos,
-                            },
-                        );
-                    } else if has_size && !is_fullscreen && !self.stage.is_fit(&window) {
-                        // Fullscreen / fit windows already sit at their final
-                        // location — skip positioning so bar-shifted
-                        // centering doesn't override that.
-                        let chrome = self.mapping_chrome(&root, &effective);
-                        let pos = if let Some(ref applied) = applied
-                            && let Some((x, y)) = applied.position
-                        {
-                            let p = driftwm::canvas::rule_to_content(x, y, geo.size, chrome);
-                            (p.x, p.y)
-                        } else if let Some(parent_surface) = window.parent_surface()
-                            && let Some(parent_win) = self.window_for_surface(&parent_surface)
-                            && let Some(parent_loc) = self.stage.position_of(&parent_win)
-                        {
-                            let parent_size = parent_win.geometry().size;
-                            (
-                                parent_loc.x + parent_size.w / 2 - geo.size.w / 2,
-                                parent_loc.y + parent_size.h / 2 - geo.size.h / 2,
-                            )
-                        } else {
-                            // Fullscreen takes precedence over the auto/cursor/
-                            // center placement handled here: a new window must
-                            // never land on top of a fullscreen window on its own
-                            // output.
-                            let bg_pos = self.fullscreen_background_pos(&window, geo.size, chrome);
-                            place_in_background = bg_pos.is_some();
-                            let cursor_pos = if bg_pos.is_none()
-                                && matches!(
-                                    self.config.window_placement,
-                                    driftwm::config::WindowPlacement::Cursor
-                                ) {
-                                self.cursor_placement_pos(geo.size, chrome)
-                            } else {
-                                None
-                            };
-                            placed_at_cursor = cursor_pos.is_some();
-                            let auto_pos = if bg_pos.is_none()
-                                && cursor_pos.is_none()
-                                && matches!(
-                                    self.config.window_placement,
-                                    driftwm::config::WindowPlacement::Auto
-                                ) {
-                                self.auto_placement_pos(&window, geo.size, chrome)
-                            } else {
-                                None
-                            };
-                            let placed = bg_pos.or(cursor_pos).or(auto_pos).unwrap_or_else(|| {
-                                let output = self
-                                    .active_output()
-                                    .filter(|o| self.space.output_geometry(o).is_some());
-                                if let Some(output) = output {
-                                    // Seed under the align point, not the usable
-                                    // center, so the spawn doesn't visibly slide
-                                    // to the edge. The align point takes the zoom
-                                    // the navigate lands at while the canvas
-                                    // conversion keeps the current one: that makes
-                                    // the two agree exactly when they already
-                                    // match (the common case, and the only one
-                                    // where no-pan is reachable — a zoom change
-                                    // animates the camera regardless), and leaves
-                                    // the `Center` default untouched at every zoom.
-                                    let target_zoom = self.navigation_target_zoom(
-                                        &output,
-                                        self.config
-                                            .zoom_reset_on_new_window
-                                            .then_some((chrome, geo.size)),
-                                    );
-                                    let align =
-                                        self.align_point_on(&output, chrome, geo.size, target_zoom);
-                                    // A border is symmetric and cancels out of a
-                                    // center; only the bar shifts it.
-                                    let bar_f = chrome.bar as f64;
-                                    let cam = self.camera();
-                                    let z = self.zoom();
-                                    let cx = (cam.x + align.x / z).round() as i32 - geo.size.w / 2;
-                                    let cy = (cam.y + bar_f / 2.0 + align.y / z).round() as i32
-                                        - geo.size.h / 2;
-                                    (cx, cy)
-                                } else {
-                                    (0, 0)
-                                }
-                            });
-                            if place_in_background {
-                                // Already anchored to the fullscreen window's
-                                // saved home; cascade would only fight that.
-                                placed
-                            } else {
-                                self.cascade_position(placed, &window)
-                            }
-                        };
-                        // Background-placed windows never activate: keep the
-                        // fullscreen window focused and on top. Activation rides
-                        // the batched configure below instead of a standalone hint.
-                        // A deferred adopt is not on screen yet, so it takes the
-                        // hint at its reveal instead — same shape as
-                        // `focus_on_open = false`.
-                        let activate = !place_in_background
-                            && !suppress_focus_on_open
-                            && !hidden_for_adopt
-                            && applied.as_ref().is_none_or(|a| !a.widget);
-                        self.map_window(window.clone(), pos.into(), false);
-                        if activate {
-                            self.activate_riding_batch(&window);
-                        }
-                    }
-
-                    if let Some(toplevel) = window.toplevel() {
-                        // Only overwrite wire mode when a rule forces it;
-                        // otherwise the client's negotiated choice stands.
-                        if rule_explicit.is_some() {
-                            let wire = crate::handlers::decoration_mode_to_wire(&effective);
-                            toplevel.with_pending_state(|state| {
-                                state.decoration_mode = Some(wire);
-                            });
-                        }
-
-                        // Sync Tiled hint. Skip for widgets (explicit
-                        // pos/size) and `None` mode (truly bare); otherwise
-                        // Tiled tells GTK et al. to drop their own shadow /
-                        // rounded corners since we draw uniform chrome.
-                        let skip_tiled = applied.as_ref().is_some_and(|a| a.widget)
-                            || matches!(effective, driftwm::config::DecorationMode::None);
-                        if skip_tiled {
-                            crate::handlers::unset_tiled_states(toplevel);
-                        } else {
-                            crate::handlers::set_tiled_states(toplevel);
-                            // Send size alongside Tiled. SCTK (Alacritty)
-                            // reads "Tiled + size=None" as "stay at current
-                            // tile size" rather than "pick preferred";
-                            // libadwaita can desync geometry from buffer size
-                            // across the flip. Skip if already sized to
-                            // avoid clobbering a rule-forced size or an
-                            // ack'd configure.
-                            let already_sized = toplevel.with_pending_state(|s| s.size.is_some());
-                            if !already_sized {
-                                let current_size = geo.size;
-                                toplevel.with_pending_state(|state| {
-                                    state.size = Some(current_size);
-                                });
-                            }
-                        }
-
-                        toplevel.send_configure();
-                    }
-                    if effective != driftwm::config::DecorationMode::Client {
-                        self.pending_ssd.insert(root.id());
-                    }
-
-                    // Widget side-effects fire only on first apply.
-                    if let Some(ref applied) = applied
-                        && !already_applied
-                    {
-                        if applied.widget {
-                            self.enforce_below_windows();
-                        }
-
-                        if applied.widget {
-                            self.stage.drop_from_focus_history(&window);
-                            if let Some(prev) = self.stage.focus_history().first().cloned() {
-                                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-                                let focus = prev.wl_surface().map(|s| FocusTarget(s.into_owned()));
-                                self.set_window_focus(focus, serial);
-                            }
-                        }
-                    }
-
-                    if has_size && !force_pending {
-                        // Create the title bar widget BEFORE navigate_to_window
-                        // so window_ssd_bar() returns the right height;
-                        // otherwise camera target drifts by bar/2.
-                        // Minimal gets shadow + corner clip in the render path;
-                        // None gets nothing; Client never has a widget.
-                        if effective == driftwm::config::DecorationMode::Server
-                            && !self
-                                .decorations
-                                .contains_key(&DecorationKey::Surface(root.id()))
-                        {
-                            let deco = crate::decorations::WindowDecoration::new(
-                                geo.size.w,
-                                true,
-                                &self.config.decorations,
-                            );
-                            self.decorations
-                                .insert(DecorationKey::Surface(root.id()), deco);
-                        }
-                        if adopted_sid.is_none()
-                            && !hidden_for_adopt
-                            && applied.as_ref().is_some_and(|a| a.fullscreen == Some(true))
-                        {
-                            self.pending_fullscreen.entry(root.clone()).or_insert(None);
-                        }
-
-                        let is_widget = applied.as_ref().is_some_and(|a| a.widget);
-                        // Deferred fit/fullscreen will override camera/zoom/raise
-                        // /focus — skip navigate_to_window then. Pinned windows
-                        // have no canvas position to navigate the camera to.
-                        let deferred_fit_or_fs = self.pending_fit.contains(&root)
-                            || self.pending_fullscreen.contains_key(&root);
-                        // Adopted windows keep the suspended rect and z-slot —
-                        // never navigate the camera or raise on adopt. A window
-                        // still waiting on a deferred adopt needs no term of its
-                        // own: the primitives below refuse to pan, raise or
-                        // focus one whatever route reaches them.
-                        if !is_widget
-                            && !suppress_focus_on_open
-                            && !is_fullscreen
-                            && !place_in_background
-                            && !deferred_fit_or_fs
-                            && adopted_sid.is_none()
-                        {
-                            let reset = self.config.zoom_reset_on_new_window;
-                            // Cursor mode is "stay put" by default; only
-                            // override in the overview-rescue case (user is
-                            // zoomed out and asked for reset).
-                            let cursor_overview_rescue =
-                                placed_at_cursor && reset && self.zoom() < 1.0 - 1e-9;
-                            if self.stage.is_pinned(&window)
-                                || placed_at_cursor && !cursor_overview_rescue
-                                || tiled
-                            {
-                                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-                                self.raise_and_focus(&window, serial);
-                            } else {
-                                self.navigate_to_window(&window, NavZoom::from_reset(reset));
-                            }
-                        }
-
-                        // Clear loading cursor on new window arrival.
-                        if self.cursor.exec_cursor_deadline.take().is_some() {
-                            self.cursor.exec_cursor_show_at = None;
-                            self.cursor.cursor_status =
-                                smithay::input::pointer::CursorImageStatus::default_named();
-                        }
-                        self.pending_size.remove(&root);
-                        // Snapshot is one-shot; later commits use mapped state.
-                        self.auto_anchor_snapshot.remove(&root);
-                        if adopted_sid.is_none() {
-                            // Cache the auto-placed (pre-fit/-fullscreen) rect.
-                            // `fit_window_snapped` overwrites with the post-fit
-                            // rect; non-snapped fit and fullscreen keep this.
-                            // Skipped for an adopted window: its settled rect is
-                            // the body size the client hasn't acked yet, so it
-                            // establishes a stable rect on its next settle.
-                            self.refresh_stable_snap_rect(&StageWindow::Client(window.clone()));
-                            // The resize settled: its size — and any top/left reposition above
-                            // — is durable, so persist it on the session-store debounce.
-                            self.session_store_mark_dirty();
-                            // Scale+fade the window in. A window opening straight
-                            // into fullscreen/fit runs both in this same commit,
-                            // so this entry is never drawn: the geometry entry
-                            // below takes its fade over and plays it at the
-                            // destination rect instead.
-                            self.start_window_open_animation(&window);
-
-                            self.apply_queued_geometry_request(&root);
-                        }
-                    } else if !has_size {
-                        self.pending_center.insert(root.clone());
-                    }
-                }
+                self.place_if_pending(&window, &root);
 
                 self.handle_resize_commit(&window, &root);
 
@@ -1107,6 +579,10 @@ impl DriftWm {
             return false;
         };
 
+        // Records the commit for exclusive focus; the result is unused because
+        // a canvas layer claims no on-demand focus at map.
+        crate::state::layer_just_mapped(&self.canvas_layers[idx].surface);
+
         // First commit: resolve position once surface size is known. Through the
         // same converter `layer_inventory` reports with, so a rule's position and
         // the position read back describe one rect.
@@ -1122,7 +598,9 @@ impl DriftWm {
 
         // A 0 in the size request means fill the output; the protocol only
         // allows it with both edges of that axis anchored. A changed request
-        // gets a fresh configure, which is how a self-sizing widget grows.
+        // gets a fresh configure, which is how a self-sizing widget grows. So
+        // does the fresh initial commit after a hide, though it may ask for
+        // the size it had; the hide itself is owed none.
         let requested = with_states(&root, |states| {
             let mut guard = states.cached_state.get::<LayerSurfaceCachedState>();
             guard.current().size
@@ -1133,7 +611,10 @@ impl DriftWm {
             fill(requested.w, output_size.w),
             fill(requested.h, output_size.h),
         ));
-        if self.canvas_layers[idx].configured_size != Some(size) {
+        if !crate::state::layer_awaits_initial_commit(&self.canvas_layers[idx].surface)
+            && (crate::state::layer_owes_initial_configure(&root)
+                || self.canvas_layers[idx].configured_size != Some(size))
+        {
             let layer = self.canvas_layers[idx].surface.layer_surface();
             layer.with_pending_state(|state| state.size = Some(size));
             layer.send_configure();
@@ -1145,6 +626,8 @@ impl DriftWm {
             &self.canvas_layers[idx].output,
         );
 
+        let layer = self.canvas_layers[idx].surface.clone();
+        self.drop_unmapped_layer_claims(&layer);
         self.update_keyboard_focus(smithay::utils::SERIAL_COUNTER.next_serial());
 
         self.popups.commit(surface);
@@ -1181,28 +664,26 @@ impl DriftWm {
         let mut map = layer_map_for_output(&output);
         map.arrange();
 
-        let initial_configure_sent = with_states(&root, |states| {
-            states
-                .data_map
-                .get::<LayerSurfaceData>()
-                .map(|data| data.lock().unwrap().initial_configure_sent)
-                .unwrap_or(true)
-        });
-
         let desktop_layer = map
             .layer_for_surface(&root, smithay::desktop::WindowSurfaceType::ALL)
             .cloned();
         if let Some(desktop_layer) = &desktop_layer {
             crate::handlers::layer_shell::send_layer_preferred_scale(desktop_layer, &output);
         }
-        let layer_surface = desktop_layer.map(|l| l.layer_surface().clone());
 
         // Drop the map guard before set_focus reenters SeatHandler.
         drop(map);
 
-        if let Some(layer_surface) = layer_surface {
-            if !initial_configure_sent {
-                layer_surface.send_configure();
+        if let Some(desktop_layer) = desktop_layer {
+            let just_mapped = crate::state::layer_just_mapped(&desktop_layer);
+            self.drop_unmapped_layer_claims(&desktop_layer);
+            if just_mapped {
+                self.claim_on_demand_layer_at_map(&desktop_layer);
+            }
+            if crate::state::layer_owes_initial_configure(&root)
+                && !crate::state::layer_awaits_initial_commit(&desktop_layer)
+            {
+                desktop_layer.layer_surface().send_configure();
             }
             self.update_keyboard_focus(smithay::utils::SERIAL_COUNTER.next_serial());
         }

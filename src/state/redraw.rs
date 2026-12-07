@@ -5,8 +5,10 @@
 //! Damage resolves against each output's zoom-aware visible canvas rect rather
 //! than `Space`'s cached mode-sized geometry, which undercounts at zoom < 1.
 
+use smithay::desktop::Window;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Point};
 
 use super::{DriftWm, output_logical_size, output_state};
 
@@ -117,21 +119,36 @@ impl DriftWm {
         // Read camera/zoom and drop the guard before any rect math: the window
         // animation scoping below re-reads no output_state, but the guard would
         // otherwise deadlock if it did (output_state panics on re-entrant lock).
-        let (camera_active, camera, zoom) = {
+        let (camera_active, view_moving, camera, zoom) = {
             let os = output_state(output);
             (
                 os.camera_target.is_some()
                     || os.zoom_target.is_some()
                     || os.edge_pan_velocity.is_some()
-                    || os.momentum.velocity.x != 0.0
-                    || os.momentum.velocity.y != 0.0,
+                    // Mirrors what ticks: a coast no pan grab holds back. Any
+                    // other velocity is stale and would never decay.
+                    || (os.momentum.coasting
+                        && !os.panning
+                        && os.momentum.velocity != Point::from((0.0, 0.0))),
+                os.view_velocity.is_moving(),
                 os.camera,
                 os.zoom,
             )
         };
+        // A velocity-reading background owes the frame that draws its reading
+        // settled to zero, and only a composed frame can settle it. A dark
+        // output, or the placeholder kept when the last monitor unplugs,
+        // composes nothing, so it would never settle and would hold the loop
+        // off its idle path.
+        let velocity_settling = view_moving
+            && self.render.background_uses_velocity
+            && !self.dpms_off_outputs.contains(output)
+            && !self.disconnected_outputs.contains(&output.name());
         // No cutoff: a frozen entry draws nothing new, but its deadline can only
         // fire from a tick, so it has to keep the loop awake.
-        camera_active || self.output_shows_window_animations(output, camera, zoom, None)
+        camera_active
+            || velocity_settling
+            || self.output_shows_window_animations(output, camera, zoom, None)
     }
 
     /// True when `output_name`'s animated background is due for its next tick
@@ -155,9 +172,11 @@ impl DriftWm {
     }
 
     /// Outputs whose animated background can actually render: active, canvas not
-    /// concealed by a fullscreen window, not DPMS-off. Concealed and DPMS-off
-    /// outputs stop rendering the background, so their `background_last_animate`
-    /// stamps go stale and would otherwise read as permanently due. A
+    /// concealed by a fullscreen window, not DPMS-off, and no lock frame painted
+    /// in place of the desktop. Concealed and DPMS-off outputs stop rendering the
+    /// background, so their `background_last_animate` stamps go stale and would
+    /// otherwise read as permanently due; a lock frame composes no background,
+    /// so a tick under it would redraw the lock at the refresh rate. A
     /// fullscreen-entry transition keeps its canvas visible until the window
     /// covers it, so its background stays eligible for that short interval —
     /// unless the fullscreen it is growing into is being handed over by a window
@@ -167,9 +186,11 @@ impl DriftWm {
     /// drawn frozen. Shared by the idle due-check, the tick-timer arming wait,
     /// and the per-frame dirty-marking so all three agree on which outputs count.
     pub(crate) fn background_render_eligible_outputs(&self) -> impl Iterator<Item = &Output> {
-        self.active_outputs
-            .iter()
-            .filter(|o| !self.fullscreen_conceals_canvas(o) && !self.dpms_off_outputs.contains(o))
+        self.active_outputs.iter().filter(|o| {
+            !self.fullscreen_conceals_canvas(o)
+                && !self.dpms_off_outputs.contains(o)
+                && !self.session_lock.renders_lock_frame()
+        })
     }
 
     /// Owned-name variant of [`Self::background_render_eligible_outputs`] for
@@ -202,5 +223,18 @@ impl DriftWm {
             || !self.closing_snapshots.is_empty()
             || !self.standin_fades.is_empty()
             || !self.resize_crossfades.is_empty()
+    }
+
+    /// Bounding box of a mapped window in canvas coordinates: `window.bbox_with_popups()`
+    /// (which includes popup/subsurface overhang) placed at the stage position.
+    /// Mirrors `Space::element_bbox`.
+    pub(crate) fn window_bbox_with_popups(
+        &self,
+        window: &Window,
+    ) -> Option<smithay::utils::Rectangle<i32, Logical>> {
+        let pos = self.stage.position_of(window)?;
+        let mut bbox = window.bbox_with_popups();
+        bbox.loc += pos - window.geometry().loc;
+        Some(bbox)
     }
 }

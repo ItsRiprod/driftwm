@@ -169,14 +169,18 @@ impl DriftWm {
         zoom: f64,
         pan: MinimalPan,
     ) -> bool {
-        let target = self.minimal_pan_camera(element, frame, camera, zoom, pan);
+        let Some(output) = self.active_output() else {
+            return false;
+        };
+        let target = self.minimal_pan_camera(&output, element, frame, camera, zoom, pan);
         (target.x - camera.x).abs().max((target.y - camera.y).abs()) * zoom > IN_VIEW_NOISE
     }
 
-    /// Where the active output's camera goes from `camera` at `zoom` when it
-    /// pans the least that keeps `element`'s `frame` in view as `pan` says.
+    /// Where `output`'s camera goes from `camera` at `zoom` when it pans the
+    /// least that keeps `element`'s `frame` in view as `pan` says.
     fn minimal_pan_camera(
         &self,
+        output: &Output,
         element: &StageWindow,
         frame: &SnapRect,
         camera: Point<f64, Logical>,
@@ -186,8 +190,11 @@ impl DriftWm {
         // A border wider than `outer_gap` puts the inset past the usable edge,
         // which would leave the revealed frame clipped.
         let border = self.element_chrome(element).border;
-        let inset = self.config.outer_frame_inset(border).max(0.0);
-        let usable = self.get_usable_area();
+        let inset = self
+            .config
+            .outer_frame_inset(&output.name(), border)
+            .max(0.0);
+        let usable = self.usable_area_on(output);
         match pan {
             MinimalPan::Whole => minimal_reveal_camera(frame, camera, zoom, usable, inset),
             MinimalPan::LeadingEdge {
@@ -220,7 +227,7 @@ impl DriftWm {
         // As in `navigate_to_window_on`.
         self.hover_follows_camera = false;
 
-        let target = self.minimal_pan_camera(element, frame, camera, zoom, pan);
+        let target = self.minimal_pan_camera(&output, element, frame, camera, zoom, pan);
 
         // Through the anchor, not a bare `camera_target`: an anchor still armed
         // by the previous pan would steer the camera back every tick.
@@ -802,7 +809,7 @@ impl DriftWm {
         !window
             .wl_surface()
             .and_then(|s| driftwm::config::applied_rule(&s))
-            .is_some_and(|r| r.widget)
+            .is_some_and(|r| r.is_widget())
             && !self.is_pinned(window)
             && !window.is_modal()
     }
@@ -1072,5 +1079,39 @@ impl DriftWm {
     /// End Alt-Tab cycling: commit the selected window to focus history.
     pub fn end_cycle(&mut self) {
         self.stage.end_cycle();
+    }
+
+    /// True if `window` is a real canvas window — not a widget (wallpaper
+    /// layer, immovable), screen-pinned, fullscreen, or held back for a
+    /// deferred adopt. The eligibility test for canvas operations: navigation,
+    /// centering, fitting, snapping, zoom-to-fit, etc. A fullscreen window fills
+    /// its own output and is parked at that output's camera origin, so it must
+    /// never join another output's snap/cluster/fit geometry; a window awaiting
+    /// its adopt is not drawn at all, so nothing may aim the camera or a
+    /// placement at it.
+    pub fn is_canvas_window<Q>(&self, window: &Q) -> bool
+    where
+        Q: WindowExt + WaylandFocus,
+        StageWindow: PartialEq<Q>,
+    {
+        !window.is_widget()
+            && !self.is_pinned(window)
+            && !self.is_window_fullscreen(window)
+            && !self.hidden_by_deferred_adopt(window)
+    }
+
+    /// [`Self::is_canvas_window`] with the widget immunity lifted where
+    /// `widget = "movable"` says so: a movable widget is still canvas furniture —
+    /// below windows, out of navigation and alt-tab — but its geometry is the
+    /// user's to change, so drags, gestures, nudges and `msg resize` reach it.
+    pub fn is_movable_window<Q>(&self, window: &Q) -> bool
+    where
+        Q: WindowExt + WaylandFocus,
+        StageWindow: PartialEq<Q>,
+    {
+        !window.widget_is_immovable()
+            && !self.is_pinned(window)
+            && !self.is_window_fullscreen(window)
+            && !self.hidden_by_deferred_adopt(window)
     }
 }

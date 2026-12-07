@@ -38,6 +38,53 @@ use crate::ipc::protocol::{
 
 use super::{CameraSeed, DriftWm, StageWindow, output_logical_size, output_state};
 
+/// Change-detection baseline for the state file, and when the throttle last
+/// let a write through.
+pub struct StateFileBaseline {
+    pub cameras: HashMap<String, (Point<f64, Logical>, f64)>,
+    pub last_write: Instant,
+    pub layout: String,
+    pub windows: Vec<WindowInfo>,
+    pub layer_count: usize,
+    /// Sorted `(id, output, position, size)` of screen-pinned windows, as the
+    /// state file reports them: `position` is the frame center in rule
+    /// coordinates. Excluded from the canvas window list, like fullscreen
+    /// windows, so they need their own change detection to keep the state
+    /// file's per-output sections from going stale.
+    pub pinned: Vec<(u64, String, [i32; 2], [i32; 2])>,
+    /// Sorted `(output, id, app_id)` of fullscreen windows, kept for the same
+    /// reason as `pinned`.
+    pub fullscreen: Vec<(String, u64, String)>,
+    /// Sorted `(namespace, position, size)` of canvas-positioned layers, for
+    /// the same staleness detection as the pinned/fullscreen signatures.
+    pub canvas_layers: Vec<(String, [i32; 2], [i32; 2])>,
+    /// Name of the active output at the last state-file write. The file's
+    /// top-level camera and `StateInfo`'s per-output `active` flags follow the
+    /// active output, so switching outputs must dirty them even when no camera
+    /// moved.
+    pub active_output: Option<String>,
+    /// Where the file lives; `None` writes and removes nothing, as in a nested
+    /// instance that must leave its host session's file alone.
+    pub dir: Option<std::path::PathBuf>,
+}
+
+impl StateFileBaseline {
+    pub fn new() -> Self {
+        Self {
+            cameras: HashMap::new(),
+            last_write: Instant::now(),
+            layout: String::new(),
+            windows: Vec::new(),
+            layer_count: 0,
+            pinned: Vec::new(),
+            fullscreen: Vec::new(),
+            canvas_layers: Vec::new(),
+            active_output: None,
+            dir: None,
+        }
+    }
+}
+
 /// Whether an output's viewport moved far enough to count as motion rather than
 /// float jitter. The thresholds live here, inside the one predicate both change
 /// detectors call — this one for the runtime state file, and the durable session
@@ -147,7 +194,7 @@ impl DriftWm {
 
     /// The PID of the process that opened `surface`'s Wayland connection. Every
     /// X11 window reports xwayland-satellite's, its client.
-    fn client_pid(
+    pub(crate) fn client_pid(
         &self,
         surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     ) -> Option<u32> {
@@ -211,8 +258,10 @@ impl DriftWm {
             // A window still held back for a deferred adopt is drawn nowhere,
             // and the stand-in it is bound for is already in this list at the
             // placement it is holding: reported here it doubles the app, and
-            // hands a bar an entry whose focus request is refused.
-            if self.hidden_by_deferred_adopt(window) {
+            // hands a bar an entry whose focus request is refused. One whose
+            // first placement is still to come has only a provisional position
+            // and size; it is listed once it is on screen.
+            if self.queues_geometry_request(&surface) {
                 continue;
             }
             let (app_id, title) = window_app_id_title(&surface);
@@ -376,8 +425,9 @@ impl DriftWm {
         ))
     }
 
-    /// Write viewport center + zoom to `$XDG_RUNTIME_DIR/driftwm/state` if changed.
-    /// Atomic: writes to .tmp then renames.
+    /// Broadcast a changed state to subscribers and write it to `state` in
+    /// `state_file.dir`, atomically: a `.tmp`, then a rename. With no directory
+    /// nothing is written, and the change is recorded as if it had been.
     pub fn write_state_file_if_dirty(&mut self) {
         // Subscribers get an event per rendered frame while something changes —
         // a client animating from snapshots (a minimap) can't work from the
@@ -386,7 +436,7 @@ impl DriftWm {
         // subscribers, keep the old cheap sub-throttle early-out before the
         // allocating window_inventory() + with_states locks.
         let throttle_elapsed =
-            self.state_file_last_write.elapsed() >= std::time::Duration::from_millis(100);
+            self.state_file.last_write.elapsed() >= std::time::Duration::from_millis(100);
         if !throttle_elapsed && self.ipc_subscribers.is_empty() {
             return;
         }
@@ -481,14 +531,14 @@ impl DriftWm {
             .collect();
         fullscreen_sig.sort();
 
-        let layout_dirty = self.state_file_layout != self.active_layout;
+        let layout_dirty = self.state_file.layout != self.active_layout;
         let mut any_output_dirty = false;
         for output in self.space.outputs() {
             let os = output_state(output);
             let name = output.name();
             let (cam, z) = (os.camera, os.zoom);
             drop(os);
-            if let Some(&cached) = self.state_file_cameras.get(&name) {
+            if let Some(&cached) = self.state_file.cameras.get(&name) {
                 if viewport_moved(cached, (cam, z)) {
                     any_output_dirty = true;
                     break;
@@ -498,18 +548,15 @@ impl DriftWm {
                 break;
             }
         }
-        let windows_dirty = window_list_changed(&window_fps, &self.state_file_windows)
-            || layers.len() != self.state_file_layer_count
-            || canvas_sig != self.state_file_canvas_layers;
+        let windows_dirty = window_list_changed(&window_fps, &self.state_file.windows)
+            || layers.len() != self.state_file.layer_count
+            || canvas_sig != self.state_file.canvas_layers;
         let screen_space_dirty =
-            pinned_sig != self.state_file_pinned || fullscreen_sig != self.state_file_fullscreen;
+            pinned_sig != self.state_file.pinned || fullscreen_sig != self.state_file.fullscreen;
 
-        let titles_dirty = window_titles_changed(&window_fps, &self.state_file_windows);
-        // The file's top-level camera and the snapshot's `active` flags follow
-        // the active output, so switching outputs dirties them even when no
-        // camera moved.
+        let titles_dirty = window_titles_changed(&window_fps, &self.state_file.windows);
         let active_name = self.active_output().map(|o| o.name());
-        let active_dirty = active_name != self.state_file_active_output;
+        let active_dirty = active_name != self.state_file.active_output;
         // Broadcast-only, like a title change (see `active_bookmark_dirty`).
         let incumbent_dirty = std::mem::take(&mut self.active_bookmark_dirty);
 
@@ -524,7 +571,7 @@ impl DriftWm {
                 // Cache the new titles or this re-fires every tick; the file
                 // itself deliberately stays stale on title-only changes.
                 if titles_dirty {
-                    self.state_file_windows = window_fps;
+                    self.state_file.windows = window_fps;
                 }
             }
             return;
@@ -532,23 +579,17 @@ impl DriftWm {
         crate::ipc::broadcast_state_event(self);
 
         // The file and the caches that gate the dirty flags wait for the
-        // throttle. Sub-throttle frames where the snapshot didn't actually
+        // throttle. Sub-throttle frames where the `StateInfo` didn't actually
         // change are deduped by the event-bytes hash in the broadcast.
         if !throttle_elapsed {
             return;
         }
-        self.state_file_last_write = Instant::now();
+        self.state_file.last_write = Instant::now();
 
         let z = self.zoom();
         let vp = self.get_viewport_size();
         let (cx, cy) = driftwm::canvas::viewport_center(self.camera(), z, vp);
 
-        let Some(dir) = state_file_dir() else { return };
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-        let path = dir.join("state");
-        let tmp = dir.join("state.tmp");
         // no separate dirty field: layout_short follows the active XKB group, so the
         // layout-dirty check covers it (except two layouts sharing a display name).
         let layout_short = crate::ipc::active_layout_short(self);
@@ -609,20 +650,35 @@ impl DriftWm {
 
         // Update content caches only after a successful atomic rename, so a
         // transient FS error gets retried on the next call instead of being
-        // silently swallowed.
-        if driftwm::session::write_private(&tmp, &path, content.as_bytes(), false).is_ok() {
-            self.state_file_layer_count = layers.len();
+        // silently swallowed. With no directory there is nothing to retry:
+        // the caches advance so the dirty flags settle.
+        let written = match &self.state_file.dir {
+            Some(dir) => {
+                std::fs::create_dir_all(dir).is_ok()
+                    && driftwm::session::write_private(
+                        &dir.join("state.tmp"),
+                        &dir.join("state"),
+                        content.as_bytes(),
+                        false,
+                    )
+                    .is_ok()
+            }
+            None => true,
+        };
+        if written {
+            self.state_file.layer_count = layers.len();
             for output in self.space.outputs() {
                 let os = output_state(output);
-                self.state_file_cameras
+                self.state_file
+                    .cameras
                     .insert(output.name(), (os.camera, os.zoom));
             }
-            self.state_file_layout = self.active_layout.clone();
-            self.state_file_windows = window_fps;
-            self.state_file_pinned = pinned_sig;
-            self.state_file_fullscreen = fullscreen_sig;
-            self.state_file_canvas_layers = canvas_sig;
-            self.state_file_active_output = active_name;
+            self.state_file.layout = self.active_layout.clone();
+            self.state_file.windows = window_fps;
+            self.state_file.pinned = pinned_sig;
+            self.state_file.fullscreen = fullscreen_sig;
+            self.state_file.canvas_layers = canvas_sig;
+            self.state_file.active_output = active_name;
         }
     }
 }
@@ -660,17 +716,32 @@ fn per_output_camera_lines(
     )
 }
 
+/// Where an instance on `backend` keeps its state file, under `runtime_dir`.
+/// Only the udev backend runs a session; a nested instance gets no directory,
+/// or it would overwrite the host session's file and delete it at exit.
+pub fn state_file_dir_for(
+    backend: &str,
+    runtime_dir: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    if backend != "udev" {
+        return None;
+    }
+    runtime_dir.map(|dir| dir.join("driftwm"))
+}
+
 fn state_file_dir() -> Option<std::path::PathBuf> {
     std::env::var("XDG_RUNTIME_DIR")
         .ok()
         .map(|d| std::path::PathBuf::from(d).join("driftwm"))
 }
 
-/// Remove the state file on compositor exit.
-pub fn remove_state_file() {
-    if let Some(dir) = state_file_dir() {
-        let _ = std::fs::remove_file(dir.join("state"));
-        let _ = std::fs::remove_file(dir.join("state.tmp"));
+impl DriftWm {
+    /// Remove the state file on compositor exit.
+    pub fn remove_state_file(&self) {
+        if let Some(dir) = &self.state_file.dir {
+            let _ = std::fs::remove_file(dir.join("state"));
+            let _ = std::fs::remove_file(dir.join("state.tmp"));
+        }
     }
 }
 
@@ -722,6 +793,24 @@ fn parse_per_output_state(content: &str) -> HashMap<String, (CameraSeed, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_udev_backend_keeps_a_state_file() {
+        let runtime = || Some(std::path::PathBuf::from("/run/user/1000"));
+        assert_eq!(
+            state_file_dir_for("udev", runtime()),
+            Some(std::path::PathBuf::from("/run/user/1000/driftwm"))
+        );
+        // The binary runs winit for any backend name but exactly "udev".
+        for nested in ["winit", "x11", "Udev"] {
+            assert_eq!(
+                state_file_dir_for(nested, runtime()),
+                None,
+                "a nested instance ({nested}) must leave the session's file alone"
+            );
+        }
+        assert_eq!(state_file_dir_for("udev", None), None);
+    }
 
     #[test]
     fn layer_namespaces_cannot_forge_or_split_state_file_lines() {

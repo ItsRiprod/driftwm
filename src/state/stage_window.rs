@@ -27,18 +27,13 @@ use driftwm::window_ext::WindowExt;
 pub struct SuspendedId(pub u64);
 
 /// Compositor-drawn body + centered label, cached across frames so the damage
-/// tracker sees stable element ids. Rebuilt only when size, scale, or the
-/// "launching…" flag change. Lives on the `Rc<SuspendedWindow>` (interior
+/// tracker sees stable element ids. Lives on the `Rc<SuspendedWindow>` (interior
 /// mutability) so the render pass can refresh it without a `&mut DriftWm`
 /// borrow while the stage iterator is live.
 #[derive(Debug, Default)]
 pub struct SuspendedChrome {
-    /// Body fill in the SSD background color with rounded bottom corners (the
-    /// title bar covers the top pair), rasterized like the title bar so the
-    /// fill tucks inside the border arc instead of poking past it.
-    pub body: Option<MemoryRenderBuffer>,
-    /// `(body_w, body_h, scale)` the body buffer was built for.
-    pub body_key: Option<(i32, i32, i32)>,
+    /// Body fill in the SSD background color.
+    pub body: Option<crate::render::FillCacheEntry>,
     /// Centered app-name label (transparent background, foreground text).
     pub label: Option<MemoryRenderBuffer>,
     /// `(body_w, body_h, scale, launching, fonts_ready)` the label buffer was
@@ -47,6 +42,16 @@ pub struct SuspendedChrome {
     pub label_key: Option<(i32, i32, i32, bool, bool)>,
     /// Label rect in body-local logical coords, for the `Label` hit region.
     pub label_rect: Option<Rectangle<i32, Logical>>,
+    /// Smaller, fainter line under the label naming what a click relaunches:
+    /// the relaunch command's label, else its words. Absent without a relaunch
+    /// command, and when the body is too short for two lines.
+    pub relaunch_line: Option<MemoryRenderBuffer>,
+    /// The relaunch text both lines were laid out for. Kept beside `label_key`
+    /// because a command set over IPC changes nothing that key sees.
+    pub relaunch_line_key: Option<String>,
+    /// Relaunch line rect in body-local logical coords; part of the `Label` hit
+    /// region too.
+    pub relaunch_line_rect: Option<Rectangle<i32, Logical>>,
 }
 
 /// A window kept on the canvas after its client is gone: size and identity,
@@ -64,7 +69,61 @@ pub struct SuspendedWindow {
     /// the outer footprint still matches the original window), `false` for
     /// SSD-origin. Every stand-in draws the same textless bar regardless.
     pub csd: bool,
+    /// Relaunch command overriding the `.desktop` entry's `Exec=`.
+    pub relaunch_command: RefCell<Option<RelaunchCommand>>,
     pub chrome: RefCell<SuspendedChrome>,
+}
+
+/// The argv a window relaunches with in place of its `.desktop` entry's
+/// `Exec=`, and an optional short name kept with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelaunchCommand {
+    argv: Vec<String>,
+    label: Option<String>,
+}
+
+#[derive(Default)]
+struct WindowRelaunchCommand(RefCell<Option<RelaunchCommand>>);
+
+impl RelaunchCommand {
+    /// `None` when `argv` has no program to spawn: a raw socket client or a
+    /// hand-edited session file can hand over an empty list or an empty first
+    /// word. The label is trimmed, since the stand-in draws it, and one left
+    /// empty is no label.
+    pub fn new(argv: Vec<String>, label: Option<String>) -> Option<Self> {
+        let runnable = argv.first().is_some_and(|program| !program.is_empty());
+        runnable.then(|| Self {
+            argv,
+            label: label
+                .map(|label| label.trim().to_owned())
+                .filter(|label| !label.is_empty()),
+        })
+    }
+
+    pub fn argv(&self) -> &[String] {
+        &self.argv
+    }
+
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
+    pub fn get(window: &Window) -> Option<Self> {
+        window
+            .user_data()
+            .get::<WindowRelaunchCommand>()?
+            .0
+            .borrow()
+            .clone()
+    }
+
+    pub fn set(window: &Window, command: Option<Self>) {
+        *window
+            .user_data()
+            .get_or_insert(WindowRelaunchCommand::default)
+            .0
+            .borrow_mut() = command;
+    }
 }
 
 impl std::fmt::Debug for SuspendedWindow {
@@ -91,6 +150,7 @@ impl SuspendedWindow {
             identity,
             origin,
             csd,
+            relaunch_command: RefCell::new(None),
             chrome: RefCell::new(SuspendedChrome::default()),
         }
     }
@@ -274,6 +334,13 @@ impl WindowExt for StageWindow {
     fn is_widget(&self) -> bool {
         match self {
             Self::Client(w) => WindowExt::is_widget(w),
+            Self::Suspended(_) => false,
+        }
+    }
+
+    fn widget_is_immovable(&self) -> bool {
+        match self {
+            Self::Client(w) => WindowExt::widget_is_immovable(w),
             Self::Suspended(_) => false,
         }
     }

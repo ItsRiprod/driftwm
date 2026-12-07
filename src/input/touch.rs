@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -7,14 +7,20 @@ use crate::decorations::DecorationHit;
 use crate::grabs::{MoveGrab, ResizeGrab, TouchGestureGrab, edge_from_origin};
 use crate::input::{DecoTarget, PinnedChrome};
 use crate::state::{
-    ClusterMember, DriftWm, FocusTarget, NavZoom, StageWindow, SuspendedWindow, output_state,
+    ClusterMember, DriftWm, FocusTarget, NavZoom, PointerOver, StageWindow, SuspendedWindow,
+    output_state,
 };
 use driftwm::canvas::{CanvasPos, ScreenPos, canvas_to_screen, screen_to_canvas};
 use driftwm::window_ext::WindowExt;
 use smithay::{
-    backend::input::{Event, InputBackend, TouchEvent, TouchSlot},
+    backend::input::{Device, Event, InputBackend, TouchEvent, TouchSlot},
     desktop::Window,
-    input::touch::{DownEvent, GrabStartData as TouchGrabStartData, MotionEvent, UpEvent},
+    input::{
+        dnd::DnDGrab,
+        touch::{
+            DownEvent, GrabStartData as TouchGrabStartData, MotionEvent, TouchHandle, UpEvent,
+        },
+    },
     output::Output,
     reexports::{
         calloop::{
@@ -23,8 +29,9 @@ use smithay::{
         },
         input::Device as LibinputDevice,
         wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_server::protocol::{wl_data_source::WlDataSource, wl_surface::WlSurface},
     },
-    utils::{IsAlive, Logical, Point, SERIAL_COUNTER},
+    utils::{IsAlive, Logical, Point, SERIAL_COUNTER, Serial},
     wayland::{compositor::get_parent, seat::WaylandFocus},
 };
 
@@ -43,6 +50,9 @@ pub enum HeldTouchEvent {
         slot: TouchSlot,
         focus: Option<(FocusTarget, Point<f64, Logical>)>,
         location: Point<f64, Logical>,
+        /// Minted at the hardware down and replayed as is: drag admission
+        /// compares against it.
+        serial: Serial,
         time: u32,
     },
     Motion {
@@ -73,7 +83,9 @@ pub struct PendingClose {
     window: Window,
     last_canvas: Point<f64, Logical>,
     last_screen: Point<f64, Logical>,
-    pinned: bool,
+    /// For a pinned window, the output the press landed on: `last_screen` is
+    /// relative to it, whichever output is active by the lift.
+    pinned_on: Option<String>,
 }
 
 /// Active touch window-move that is edge-panning the camera. The animation loop
@@ -100,11 +112,13 @@ pub struct TouchState {
     /// Set by an active touch move grab while the finger sits in an edge zone.
     /// Cleared when the grab ends or the finger leaves the zone.
     pub edge_pan: Option<TouchEdgePan>,
-    /// Output the live touch interaction maps to, resolved once at touch-down
-    /// and reused for the rest of the sequence. Motion reads this instead of
-    /// re-resolving per event, so it can't diverge from the grab's output on a
-    /// mid-gesture hotplug or `map_to_output` reload (and avoids per-event work).
-    pub output: Option<Output>,
+    /// Output each touchscreen's touches map to, keyed by `Device::id()` and
+    /// resolved at each of that device's touch-downs. Motion reads this instead
+    /// of re-resolving per event, so a hotplug or `map_to_output` reload while a
+    /// finger moves can't pull it off the grab's output (and avoids per-event
+    /// work). Per device so a finger landing on a second touchscreen can't
+    /// re-route the first one's motion.
+    pub outputs: HashMap<String, Output>,
     /// Withheld events of the live sequence; lives here rather than in the
     /// gesture grab so the deadline timer can reach it.
     pub holdback: Option<HoldbackBuffer>,
@@ -113,12 +127,13 @@ pub struct TouchState {
     /// re-processing them.
     pub replaying_holdback: bool,
     /// Slots whose `down` landed *after* the session locked — the only ones
-    /// whose motion/up may be forwarded while locked. `TouchHandle` routes by
-    /// its own stored per-slot focus and ignores the focus argument, so a finger
-    /// already down when the lock arrived would keep delivering to the window it
-    /// started on, and `cancel` cannot revoke it (it skips every slot whose last
-    /// event was already framed, which a resting finger's always is). Empty
-    /// outside a lock: the lock and unlock paths each clear it.
+    /// whose motion/up may be forwarded while locked. `TouchHandle` delivers to
+    /// its own stored per-slot focus (the focus argument only picks a drag's
+    /// drop target), so a finger already down when the lock arrived would keep
+    /// delivering to the window it started on, and `cancel` cannot revoke it
+    /// (it skips every slot whose last event was already framed, which a
+    /// resting finger's always is). Empty outside a lock: the lock and unlock
+    /// paths each clear it.
     ///
     /// A pre-lock finger is therefore dropped, not ended: the app never sees its
     /// touch point finish, and the slot keeps its stale focus until a later
@@ -129,6 +144,23 @@ pub struct TouchState {
     /// A touch event reached a surface since the last `frame` went out — see
     /// [`DriftWm::frame_touch_if_owed`].
     pub frame_owed: bool,
+    /// Seat-wide slot for each live finger, keyed by (`Device::id()`, the
+    /// device's own slot). libinput numbers slots per device, so two
+    /// touchscreens' first fingers would both be slot 0 and collide in every
+    /// slot-keyed map here and in smithay's `TouchHandle`.
+    seat_slots: HashMap<(String, TouchSlot), TouchSlot>,
+    /// Each live finger by seat slot.
+    fingers: HashMap<TouchSlot, Finger>,
+}
+
+struct Finger {
+    output: Output,
+    /// As of the finger's last down or motion. Screen, not canvas: the camera
+    /// can move under a finger that holds still.
+    screen: Point<f64, Logical>,
+    /// The serial a client got this finger's down with, until a gesture
+    /// claims the sequence: the one serial a drag from this finger may cite.
+    down_serial: Option<Serial>,
 }
 
 impl TouchState {
@@ -138,26 +170,121 @@ impl TouchState {
             pending_close: None,
             pending_center_timer: None,
             edge_pan: None,
-            output: None,
+            outputs: HashMap::new(),
             holdback: None,
             replaying_holdback: false,
             lock_slots: HashSet::new(),
             frame_owed: false,
+            seat_slots: HashMap::new(),
+            fingers: HashMap::new(),
         }
+    }
+
+    /// Seat slot for a finger going down. A single device always gets its own
+    /// slot back; a clash with another device's finger moves it to the lowest
+    /// free slot.
+    pub fn claim_seat_slot(&mut self, device: String, slot: TouchSlot) -> TouchSlot {
+        let key = (device, slot);
+        if let Some(&seat_slot) = self.seat_slots.get(&key) {
+            return seat_slot;
+        }
+        let taken = |candidate: TouchSlot| self.seat_slots.values().any(|&s| s == candidate);
+        let seat_slot = if !taken(slot) {
+            slot
+        } else {
+            (0..)
+                .map(|n| TouchSlot::from(Some(n)))
+                .find(|&candidate| !taken(candidate))
+                .expect("fewer live fingers than u32 slots")
+        };
+        self.seat_slots.insert(key, seat_slot);
+        seat_slot
+    }
+
+    pub fn seat_slot(&self, device: String, slot: TouchSlot) -> Option<TouchSlot> {
+        self.seat_slots.get(&(device, slot)).copied()
+    }
+
+    pub fn release_seat_slot(&mut self, device: String, slot: TouchSlot) -> Option<TouchSlot> {
+        let seat_slot = self.seat_slots.remove(&(device, slot))?;
+        self.fingers.remove(&seat_slot);
+        Some(seat_slot)
+    }
+
+    pub fn land_finger(&mut self, slot: TouchSlot, output: &Output, screen: Point<f64, Logical>) {
+        let finger = Finger {
+            output: output.clone(),
+            screen,
+            down_serial: None,
+        };
+        self.fingers.insert(slot, finger);
+    }
+
+    pub fn move_finger(&mut self, slot: TouchSlot, output: &Output, screen: Point<f64, Logical>) {
+        if let Some(finger) = self.fingers.get_mut(&slot) {
+            finger.output = output.clone();
+            finger.screen = screen;
+        }
+    }
+
+    /// Where the finger in seat slot `slot` is: its output and screen point.
+    pub fn finger(&self, slot: TouchSlot) -> Option<(&Output, Point<f64, Logical>)> {
+        self.fingers
+            .get(&slot)
+            .map(|finger| (&finger.output, finger.screen))
+    }
+
+    pub fn record_down_serial(&mut self, slot: TouchSlot, serial: Serial) {
+        if let Some(finger) = self.fingers.get_mut(&slot) {
+            finger.down_serial = Some(serial);
+        }
+    }
+
+    pub fn forget_down_serials(&mut self) {
+        for finger in self.fingers.values_mut() {
+            finger.down_serial = None;
+        }
+    }
+
+    /// The serial a client got the down of the finger in `slot` with, unless
+    /// a gesture has claimed it since.
+    pub fn down_serial(&self, slot: TouchSlot) -> Option<Serial> {
+        self.fingers.get(&slot)?.down_serial
+    }
+
+    /// Seat slot of the one finger down, if exactly one is.
+    pub fn only_seat_slot(&self) -> Option<TouchSlot> {
+        let mut live = self.seat_slots.values();
+        match (live.next(), live.next()) {
+            (Some(&slot), None) => Some(slot),
+            _ => None,
+        }
+    }
+
+    /// Output the touchscreen holding `slot` maps to, for code that only has
+    /// the seat slot.
+    pub fn output_of_seat_slot(&self, slot: TouchSlot) -> Option<&Output> {
+        let ((device, _), _) = self.seat_slots.iter().find(|(_, v)| **v == slot)?;
+        self.outputs.get(device)
     }
 }
 
 impl DriftWm {
     /// Output a touch from `device` maps to. Resolved per-device so multiple
-    /// touchscreens each drive their own monitor. Resolution order: explicit
-    /// config first, then libinput's output tag, then a single-output shortcut,
-    /// then physical-size match (a digitizer is the same physical size as the
-    /// panel it overlays), then the internal panel, then the first output.
+    /// touchscreens each drive their own monitor. Resolution order: a matching
+    /// `[[input.touch.devices]]` entry (glob/regex on the device name) claims
+    /// the device outright, then the global `[input.touch] map_to_output`, then
+    /// libinput's output tag, then a single-output shortcut, then
+    /// physical-size match (a digitizer is the same physical size as the panel
+    /// it overlays), then the internal panel, then the first output.
     ///
-    /// The last two steps are best-effort guesses: a device that reports no
-    /// output tag and no physical size on a multi-output system falls back to
-    /// the internal panel even if it's an external touchscreen. Set
-    /// `[touch] map_to_output` to pin such a device explicitly.
+    /// A matched entry whose `map_to_output` is unset (or `"none"`, or names an
+    /// output that isn't connected) skips the global override and runs the
+    /// auto-detect chain, which is how an entry opts one touchscreen out of a
+    /// global pin. The chain's last steps are best-effort guesses: a device
+    /// that reports no output tag and no physical size on a multi-output system
+    /// falls back to the internal panel even if it's an external touchscreen.
+    /// Pin such a device with an entry or the global override.
     pub(crate) fn touch_output_for_device<I: InputBackend>(
         &self,
         device: &I::Device,
@@ -165,13 +292,19 @@ impl DriftWm {
     where
         I::Device: 'static,
     {
-        if let Some(name) = self.config.touch.map_to_output.as_deref()
+        let libinput_device = as_libinput_device::<I>(device);
+
+        if let Some(entry) = self.config.touch.device_mapping_for(&device.name()) {
+            if let Some(name) = entry.map_to_output.as_deref()
+                && let Some(o) = self.output_by_name(name)
+            {
+                return Some(o);
+            }
+        } else if let Some(name) = self.config.touch.map_to_output.as_deref()
             && let Some(o) = self.output_by_name(name)
         {
             return Some(o);
         }
-
-        let libinput_device = as_libinput_device::<I>(device);
 
         if let Some(name) = libinput_device.and_then(LibinputDevice::output_name)
             && let Some(o) = self.output_by_name(&name)
@@ -343,6 +476,7 @@ impl DriftWm {
                     slot,
                     focus,
                     location,
+                    serial,
                     time,
                 } => touch.down(
                     self,
@@ -350,7 +484,7 @@ impl DriftWm {
                     &DownEvent {
                         slot,
                         location,
-                        serial: SERIAL_COUNTER.next_serial(),
+                        serial,
                         time,
                     },
                 ),
@@ -506,8 +640,10 @@ impl DriftWm {
             return;
         };
         // Touch acts on its own output and hides the pointer. Cache the output
-        // for the rest of the sequence so motion reuses it (see `TouchState`).
-        self.touch_state.output = Some(output.clone());
+        // per device for the rest of the sequence (see `TouchState`).
+        self.touch_state
+            .outputs
+            .insert(event.device().id(), output.clone());
         self.focused_output = Some(output.clone());
         self.cursor.hidden_by_touch = true;
 
@@ -517,7 +653,10 @@ impl DriftWm {
             (os.camera, os.zoom)
         };
         let canvas_pos = screen_to_canvas(ScreenPos(screen_pos), camera, zoom).0;
-        let slot = event.slot();
+        let slot = self
+            .touch_state
+            .claim_seat_slot(event.device().id(), event.slot());
+        self.touch_state.land_finger(slot, &output, screen_pos);
         let time = Event::time_msec(&event);
         let serial = SERIAL_COUNTER.next_serial();
 
@@ -527,9 +666,9 @@ impl DriftWm {
                 return;
             };
             let focus = FocusTarget(ls.wl_surface().clone());
-            // No hit-test runs on this path; clear the stale flag so a live
-            // gesture grab can't capture a bogus screen delta for this slot.
-            self.pointer_over_screen_space = false;
+            // No hit test runs on this path, so record what one would: the
+            // lock surface is neither a layer nor a pin.
+            self.pointer_over = PointerOver::Canvas;
             // This `down` is what re-points the slot's stored focus at the lock
             // surface, so from here its motion/up are safe to forward.
             self.touch_state.lock_slots.insert(slot);
@@ -574,8 +713,17 @@ impl DriftWm {
         // Fresh interaction. The first finger hit-tests SSD decorations. Pinned
         // windows render above canvas content and hit-test their SSD in screen
         // space — the canvas-space walk nested below can't see them.
+        let under_layer = self
+            .layer_above_windows_under(screen_pos, canvas_pos)
+            .is_some();
         match self.pinned_decoration_under(screen_pos) {
-            PinnedChrome::Hit(window, DecorationHit::TitleBar) => {
+            // A bar or on-screen keyboard drawn over the chrome takes the touch,
+            // as the pointer cascade gives it the click: the content pick below
+            // forwards it there.
+            _ if under_layer => {}
+            // The pin's bar drags for the same price as the canvas one: a widget
+            // pays it only with `widget = "movable"`.
+            PinnedChrome::Hit(window, DecorationHit::TitleBar) if !window.widget_is_immovable() => {
                 self.start_touch_pinned_move(&window, slot, canvas_pos, serial);
                 return;
             }
@@ -585,7 +733,7 @@ impl DriftWm {
                     window,
                     last_canvas: canvas_pos,
                     last_screen: screen_pos,
-                    pinned: true,
+                    pinned_on: Some(output.name()),
                 });
                 return;
             }
@@ -596,7 +744,12 @@ impl DriftWm {
             // and fall to the canvas-gesture grab below.
             PinnedChrome::Hit(..) | PinnedChrome::Covered => {}
             PinnedChrome::Miss => match self.decoration_under(canvas_pos) {
-                Some((DecoTarget::Client(window), DecorationHit::TitleBar)) => {
+                // `widget = "movable"` is what makes a widget draggable, here as on
+                // the pointer: an immovable one falls past this arm to the focus
+                // below instead of moving.
+                Some((DecoTarget::Client(window), DecorationHit::TitleBar))
+                    if !window.widget_is_immovable() =>
+                {
                     self.start_touch_move(
                         &StageWindow::Client(window),
                         slot,
@@ -612,16 +765,17 @@ impl DriftWm {
                         window,
                         last_canvas: canvas_pos,
                         last_screen: screen_pos,
-                        pinned: false,
+                        pinned_on: None,
                     });
                     return;
                 }
                 // Suspended windows are opaque: a tap focuses + raises, the label
-                // relaunches, the close button dismisses, the bar drags. But an
-                // Overlay/Top layer or pinned window renders above the stand-in;
-                // dispatch its tap only when the stand-in is the real cascade winner
-                // (`pointer_focus_under` returns None over it), matching the pointer
-                // path's layers > pinned > suspended ordering.
+                // relaunches, the close button dismisses, the bar drags. What
+                // renders above takes the tap instead, as for every chrome arm
+                // here: layers are ruled out before this walk, and the guard asks
+                // the pointer cascade itself (`pointer_focus_under` returns None
+                // over a stand-in that wins it), matching its layers > pinned >
+                // suspended ordering.
                 Some((DecoTarget::Suspended(s), hit))
                     if self.pointer_focus_under(screen_pos, canvas_pos).is_none() =>
                 {
@@ -846,18 +1000,19 @@ impl DriftWm {
     }
 
     pub fn on_touch_motion<I: InputBackend>(&mut self, event: I::TouchMotionEvent) {
-        if !self.config.touch.enable {
-            return;
-        }
-        // Reuse the output resolved at touch-down; the down always precedes its
-        // motion, so this is set for any live sequence.
-        let Some(output) = self.touch_state.output.clone() else {
+        // Reuse the output resolved at this device's touch-down; the down always
+        // precedes its motion, so this is set for any live sequence.
+        let device = event.device().id();
+        let Some(output) = self.touch_state.outputs.get(&device).cloned() else {
             return;
         };
         let Some(output_geo) = self.space.output_geometry(&output) else {
             return;
         };
-        let slot = event.slot();
+        // No entry: this finger's down was never accepted.
+        let Some(slot) = self.touch_state.seat_slot(device, event.slot()) else {
+            return;
+        };
         // A finger the lock disowned — still down from the gesture that locked
         // the session — must not hide the pointer on its way out: only physical
         // pointer motion clears this, so a touch-only device would be left with
@@ -867,6 +1022,7 @@ impl DriftWm {
             self.cursor.hidden_by_touch = true;
         }
         let screen_pos = super::event_screen_pos::<I, _>(&output, output_geo.size, &event);
+        self.touch_state.move_finger(slot, &output, screen_pos);
         let (camera, zoom) = {
             let os = output_state(&output);
             (os.camera, os.zoom)
@@ -906,9 +1062,18 @@ impl DriftWm {
 
         let touch = self.seat.get_touch().unwrap();
         if touch.is_grabbed() {
+            // Only a drag's own finger takes its drop target from the focus
+            // passed here; everything else delivers to the focus its down stored.
+            let focus = if touch_drag_slot(&touch) == Some(slot) {
+                // The pick's layer, pin and fullscreen handling key on this.
+                self.focused_output = Some(output.clone());
+                self.pointer_focus_under(screen_pos, canvas_pos)
+            } else {
+                None
+            };
             touch.motion(
                 self,
-                None,
+                focus,
                 &MotionEvent {
                     slot,
                     location: canvas_pos,
@@ -919,10 +1084,15 @@ impl DriftWm {
     }
 
     pub fn on_touch_up<I: InputBackend>(&mut self, event: I::TouchUpEvent) {
-        if !self.config.touch.enable {
+        // `enable = false` refuses downs only. A finger refused at its down
+        // holds no slot and stops here; one already down when a reload disabled
+        // touch still lifts, or a grab counting its fingers never sees it go.
+        let Some(slot) = self
+            .touch_state
+            .release_seat_slot(event.device().id(), event.slot())
+        else {
             return;
-        }
-        let slot = event.slot();
+        };
         let time = Event::time_msec(&event);
         let serial = SERIAL_COUNTER.next_serial();
 
@@ -941,11 +1111,13 @@ impl DriftWm {
 
         if let Some(pc) = self.touch_state.pending_close.take() {
             if pc.slot == slot {
-                let still_inside = if pc.pinned {
-                    matches!(
-                        self.pinned_decoration_under(pc.last_screen),
-                        PinnedChrome::Hit(ref w, DecorationHit::CloseButton) if *w == pc.window
-                    )
+                let still_inside = if let Some(name) = &pc.pinned_on {
+                    self.output_by_name(name).is_some_and(|output| {
+                        matches!(
+                            self.pinned_decoration_under_on(&output, pc.last_screen),
+                            PinnedChrome::Hit(ref w, DecorationHit::CloseButton) if *w == pc.window
+                        )
+                    })
                 } else {
                     matches!(
                         self.decoration_under(pc.last_canvas),
@@ -963,17 +1135,42 @@ impl DriftWm {
 
         let touch = self.seat.get_touch().unwrap();
         if touch.is_grabbed() {
+            let drag_lift = touch_drag_slot(&touch) == Some(slot);
             touch.up(self, &UpEvent { slot, serial, time });
+            // The drop swallows the up, which would leave the source window's
+            // touch point open; with the drag gone, this one reaches it.
+            if drag_lift {
+                let serial = SERIAL_COUNTER.next_serial();
+                touch.up(self, &UpEvent { slot, serial, time });
+            }
         }
     }
 
-    pub fn on_touch_cancel<I: InputBackend>(&mut self, _event: I::TouchCancelEvent) {
+    pub fn on_touch_cancel<I: InputBackend>(&mut self, event: I::TouchCancelEvent) {
+        // The wipe runs even with no entry: the nested backend posts a cancel
+        // after every lift, whose up already released the entry. Release only
+        // the cancelled key, never the whole device (one cancel per slot).
+        self.touch_state
+            .release_seat_slot(event.device().id(), event.slot());
         self.cancel_touch_sequence();
     }
 
     pub fn on_touch_frame<I: InputBackend>(&mut self, _event: I::TouchFrameEvent) {
         self.frame_touch_if_owed();
     }
+}
+
+/// The slot a drag-and-drop holding the touch follows, if one does. Its source
+/// is a client's data source, or the origin surface for a drag that carries
+/// none.
+fn touch_drag_slot(touch: &TouchHandle<DriftWm>) -> Option<TouchSlot> {
+    touch
+        .with_grab(|_, grab| {
+            (grab.is::<DnDGrab<DriftWm, WlDataSource, FocusTarget>>()
+                || grab.is::<DnDGrab<DriftWm, WlSurface, FocusTarget>>())
+            .then(|| grab.start_data().slot)
+        })
+        .flatten()
 }
 
 /// Downcast a backend input device to the libinput device behind it, if any (the
@@ -1050,5 +1247,114 @@ mod tests {
         assert!(is_internal_output("DSI-1"));
         assert!(!is_internal_output("DP-2"));
         assert!(!is_internal_output("HDMI-A-1"));
+    }
+
+    fn slot(n: u32) -> TouchSlot {
+        TouchSlot::from(Some(n))
+    }
+
+    fn claim(state: &mut TouchState, device: &str, n: u32) -> TouchSlot {
+        state.claim_seat_slot(device.to_string(), slot(n))
+    }
+
+    #[test]
+    fn a_lone_device_keeps_its_own_slots_across_lifts() {
+        let mut state = TouchState::new();
+        let mut seen = vec![claim(&mut state, "panel", 0), claim(&mut state, "panel", 1)];
+        state.release_seat_slot("panel".into(), slot(0));
+        state.release_seat_slot("panel".into(), slot(1));
+        seen.push(claim(&mut state, "panel", 1));
+        seen.push(claim(&mut state, "panel", 0));
+
+        assert_eq!(seen, [slot(0), slot(1), slot(1), slot(0)]);
+    }
+
+    /// The lowest free slot is 0 here, and must not be what the finger gets.
+    #[test]
+    fn a_lone_device_keeps_its_own_slot_above_a_free_lower_one() {
+        let mut state = TouchState::new();
+        claim(&mut state, "panel", 0);
+        claim(&mut state, "panel", 1);
+        state.release_seat_slot("panel".into(), slot(0));
+
+        assert_eq!(claim(&mut state, "panel", 2), slot(2));
+    }
+
+    #[test]
+    fn a_lone_device_keeps_a_large_slot_number() {
+        let mut state = TouchState::new();
+
+        assert_eq!(
+            claim(&mut state, "panel", 4_000_000_000),
+            slot(4_000_000_000)
+        );
+    }
+
+    #[test]
+    fn a_lone_device_without_slot_numbers_keeps_its_slotless_id() {
+        let mut state = TouchState::new();
+
+        assert_eq!(
+            state.claim_seat_slot("panel".into(), TouchSlot::from(None)),
+            TouchSlot::from(None)
+        );
+    }
+
+    #[test]
+    fn a_second_device_on_a_taken_slot_gets_another_one() {
+        let mut state = TouchState::new();
+        let first = claim(&mut state, "left", 0);
+        let second = claim(&mut state, "right", 0);
+
+        assert_ne!(second, first);
+    }
+
+    #[test]
+    fn a_second_device_on_a_taken_slot_leaves_the_first_its_own() {
+        let mut state = TouchState::new();
+        claim(&mut state, "left", 0);
+        claim(&mut state, "right", 0);
+
+        assert_eq!(state.seat_slot("left".into(), slot(0)), Some(slot(0)));
+    }
+
+    /// The right panel's second finger can't have its own slot 1, which its
+    /// first finger already moved to; the slot the left finger released is
+    /// free again.
+    #[test]
+    fn a_released_slot_is_handed_out_again() {
+        let mut state = TouchState::new();
+        claim(&mut state, "left", 0);
+        let moved = claim(&mut state, "right", 0);
+        assert_eq!(moved, slot(1), "precondition: the clash moved to slot 1");
+        state.release_seat_slot("left".into(), slot(0));
+
+        assert_eq!(claim(&mut state, "right", 1), slot(0));
+    }
+
+    #[test]
+    fn a_second_down_on_a_live_finger_keeps_its_slot() {
+        let mut state = TouchState::new();
+        claim(&mut state, "left", 0);
+        let first = claim(&mut state, "right", 0);
+
+        assert_eq!(claim(&mut state, "right", 0), first);
+    }
+
+    /// A cancel names one finger; its device's other fingers stay down.
+    #[test]
+    fn releasing_one_finger_keeps_its_devices_others() {
+        let mut state = TouchState::new();
+        claim(&mut state, "panel", 0);
+        claim(&mut state, "panel", 1);
+        state.release_seat_slot("panel".into(), slot(0));
+
+        assert_eq!(
+            (
+                state.seat_slot("panel".into(), slot(0)),
+                state.seat_slot("panel".into(), slot(1))
+            ),
+            (None, Some(slot(1)))
+        );
     }
 }

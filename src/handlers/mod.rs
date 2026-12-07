@@ -162,28 +162,47 @@ impl WaylandDndGrabHandler for DriftWm {
         serial: Serial,
         type_: dnd::GrabType,
     ) {
-        let dnd_icon = icon.map(|surface| crate::state::DndIcon {
-            surface,
-            offset: (0, 0).into(),
-        });
-        match type_ {
+        let touch_slot = match type_ {
             dnd::GrabType::Pointer => {
                 let pointer = seat.get_pointer().unwrap();
                 let start_data = pointer.grab_start_data().unwrap();
                 let grab = DnDGrab::new_pointer(&self.display_handle, start_data, source, seat);
                 pointer.set_grab(self, grab, serial, Focus::Keep);
+                None
             }
             dnd::GrabType::Touch => {
                 let touch = seat.get_touch().unwrap();
                 let start_data = touch.grab_start_data().unwrap();
+                let slot = start_data.slot;
+                // smithay admits a touch drag on the serial alone, but a touch
+                // grab keeps its serial after its finger is gone, its slot
+                // reused or its sequence claimed by a gesture. So the grab's
+                // own start finger must be the one finger down, and that
+                // finger's down must have reached a client under this serial.
+                // The serial alone does not name the finger: an xdg move takes
+                // whatever serial its client cites but keeps the start finger
+                // of the grab it replaces. A locked session passes both but
+                // must not look for drop targets.
+                if self.session_lock.is_locked()
+                    || self.touch_state.only_seat_slot() != Some(slot)
+                    || self.touch_state.down_serial(slot) != Some(serial)
+                {
+                    source.cancel();
+                    return;
+                }
                 let grab = DnDGrab::new_touch(&self.display_handle, start_data, source, seat);
                 touch.set_grab(self, grab, serial);
+                Some(slot)
             }
-        }
+        };
         // set_grab tears down any grab already in place, and a DnD grab going
         // down that way reports cancelled() — which clears dnd_icon. Publish
         // the new icon after that, or a restarted drag drops its own icon.
-        self.dnd_icon = dnd_icon;
+        self.dnd_icon = icon.map(|surface| crate::state::DndIcon {
+            surface,
+            offset: (0, 0).into(),
+            touch_slot,
+        });
     }
 }
 impl dnd::DndGrabHandler for DriftWm {
@@ -346,9 +365,9 @@ impl XdgActivationHandler for DriftWm {
                 .as_ref()
                 .and_then(|w| w.wl_surface().map(|s| s.into_owned()))
                 .unwrap_or_else(|| surface.clone());
-            if self.pending_center.contains(&root) {
+            if let Some(pending) = self.map_pending.get_mut(&root) {
                 // Not yet placed: the first-commit placement arm adopts it.
-                self.pending_adoptions.insert(root, sid);
+                pending.adoption = Some(sid);
                 return;
             }
             // Already placed. Any window presenting our token is the app's own
@@ -602,6 +621,25 @@ impl IdleInhibitHandler for DriftWm {
     }
 }
 
+impl DriftWm {
+    /// Drop dead inhibitors and tell idle-notifier whether any *visible*
+    /// inhibitor surface is scanning out. Hidden inhibitors don't count —
+    /// otherwise a backgrounded browser tab would keep the screen awake.
+    pub fn refresh_idle_inhibit(&mut self) {
+        use smithay::desktop::utils::surface_primary_scanout_output;
+        use smithay::wayland::compositor::with_states;
+
+        self.idle_inhibiting_surfaces.retain(|s| s.is_alive());
+
+        let is_inhibited = self.idle_inhibiting_surfaces.iter().any(|surface| {
+            with_states(surface, |states| {
+                surface_primary_scanout_output(surface, states).is_some()
+            })
+        });
+        self.idle_notifier_state.set_is_inhibited(is_inhibited);
+    }
+}
+
 use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
 
 impl IdleNotifierHandler for DriftWm {
@@ -659,9 +697,7 @@ impl XdgDialogHandler for DriftWm {
 use smithay::wayland::shell::xdg::ToplevelSurface;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 
-pub use driftwm::window_ext::{
-    decoration_mode_to_kde, decoration_mode_to_wire, set_tiled_states, unset_tiled_states,
-};
+use driftwm::window_ext::{decoration_mode_to_kde, decoration_mode_to_wire};
 
 impl XdgDecorationHandler for DriftWm {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
@@ -1358,6 +1394,15 @@ impl SessionLockHandler for DriftWm {
         if let Some(pending) = self.pending_middle_click.take() {
             self.loop_handle.remove(pending.timer_token);
         }
+        // The client never saw the press, so its release must not reach it.
+        if let Some(held) = self.held_back_press.take()
+            && self.held_buttons.contains(&held.button)
+        {
+            self.unsent_buttons.insert(held.button);
+        }
+        // Ending the pointer grab leaves a menu's grab chain live, and that
+        // would refuse every other root's popup grab until the menu closed.
+        self.tear_down_popup_grab();
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         let pointer = self.seat.get_pointer().unwrap();
         pointer.unset_grab(self, serial, 0);

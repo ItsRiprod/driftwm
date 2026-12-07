@@ -9,14 +9,14 @@ here. Line numbers drift; re-verify on pickup. Profiling tooling:
 ## Pointer focus
 
 - **One hit test, not two.** `focus_under` (`src/state/viewport_animation.rs`)
-  is a second cascade that forks on the cached `pointer_over_layer` flag, omits
+  is a second cascade that forks on the cached `pointer_over.is_layer()`, omits
   `pinned_window_under`, and omits the fullscreen cull of Top/Bottom. It feeds
   `warp_pointer`'s grabbed branch and `cursor_over_surface`, which
   `new_constraint` uses to decide whether to refresh — for a pinned window it
   always answers "not over", and only the lock guard in the pull saves it. Make
-  `focus_cascade` return a `PointerPick { under, over_layer, over_screen_space }`
-  so the classification travels with the result, have `pointer_focus_under_pick`
-  assign the fields, and delete `focus_under`.
+  `focus_cascade` return a `PointerPick { under, over: PointerOver }` so the
+  classification travels with the result, have `pointer_focus_under_pick`
+  assign `pointer_over`, and delete `focus_under`.
 - **The pull refreshes `wl_pointer`, not the tablet tool's own focus.** A window
   closing or moving under a *resting* pen leaves `tool.down` aimed at the tool's
   cached surface until the pen moves. Low; the pen's next event corrects it.
@@ -96,7 +96,45 @@ Everything below is worth doing only if that bump is far off.
   Ending it properly means a synthetic `up` (or `cancel`) on that slot alone
   before the grab installs; smithay has no per-slot cancel, so the `up` is the
   candidate. Toolkits tolerate the stale point; a canvas app mid-stroke may
-  not.
+  not. A drag-and-drop gets that `up` once its finger lifts and the drag is
+  gone (`on_touch_up`); one cancelled while the finger stays down (a lock, a
+  hardware cancel) still leaves the point open.
+- **Only libinput's cancels release a removed touchscreen's fingers.**
+  `DeviceRemoved` does nothing for touch: the seat slots of fingers still down
+  when a touchscreen goes are released by the `TOUCH_CANCEL` libinput posts for
+  each of them first (see `smithay-api.md`), on unplug and suspend alike. A
+  slot leaked any other way stays claimed for good, and the one-finger gate on
+  touch drags then refuses every later drag.
+- **The hold-back's no-timer fallback never returns.** When the event loop
+  refuses the flush deadline's timer, `hold_touch_event` flushes at once
+  through the public touch handle, but it runs inside the gesture grab's
+  `down`, which holds that handle's mutex. Reachable only if inserting a timer
+  fails; a flush through the grab's inner handle, as a lift does, would close
+  it.
+- **Upstream: a refused `start_drag` leaves its source waiting.** smithay
+  denies a drag whose serial names no grab
+  (`wayland/selection/data_device/device.rs`) without telling the source, so
+  the toolkit waits for a `cancelled` that never comes (GTK4 keeps the dragged
+  item faded). A touch drag is refused that way when a finger already rests on
+  another client, so the grab holds that finger's serial, and a second finger
+  drags in the app; and when the request arrives after the last finger's lift
+  has ended the grab. The denial calls no handler, so driftwm cannot answer it;
+  smithay should cancel the source.
+- **Upstream: a drag with no data source sends another client motion, drop and
+  leave without enter.** `DnDGrab::update_focus` (`input/dnd/grab.rs`) records
+  the surface under the drag as its focus whatever `enter` did, and
+  `WlSurface`'s `enter` sends nothing to another client's surface when there is
+  no source to offer; the later `motion`, `drop` and `leave` reach that client
+  all the same. Pointer drags do it too; a touch drag reaches it because the
+  drag is offered to the surface under its finger.
+- **Upstream: `wl_seat.get_touch` panics on a slot focused with no stored
+  serial.** A new `wl_touch` replays a `down` for every slot focused on its
+  client, indexing `last_down` by the slot (`wayland/seat/touch.rs`,
+  `new_touch`), but a touch `cancel` clears all of `last_down` while leaving
+  settled slots focused. A client binding `wl_touch` again after a cancel
+  that left one of its points open (a finger down before a lock, a compositor
+  move) takes the compositor down. Worth an upstream issue: the replay wants a
+  `get` that skips a slot with no serial.
 - **Upstream: a client binding tablet-v2 while the pen is already in proximity
   gets `proximity_in` and `frame` but no position** — smithay's late-bind path
   carries a literal TODO for axis, motion and button. The client knows it is in
@@ -140,7 +178,8 @@ shipped. What remains is opportunistic — do only if a profile flags it.
   callback send on the `EmptyFrame` path. The VBlank handler's direct
   `render_frame` is *not* worth routing through the `render_if_needed` gate: it
   clears `frames_pending` and the estimated timer just above, so the gate's
-  conditions already hold there.
+  waiting conditions already hold there, and it carries its own copy of the
+  gate's DPMS-off check.
 - **Animations sampled at `Instant::now()`** rather than predicted presentation
   time — a small judder source.
 - **VRR.** driftwm has none; `src/protocols/output_management.rs` carries a

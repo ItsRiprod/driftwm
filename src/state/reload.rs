@@ -51,7 +51,12 @@ impl DriftWm {
             };
             let keyboard = self.seat.get_keyboard().unwrap();
             let num_lock = keyboard.modifier_state().num_lock;
-            if let Err(err) = keyboard.set_xkb_config(self, xkb) {
+            let applied = if kb.contains_nul() {
+                Err(smithay::input::keyboard::Error::BadKeymap)
+            } else {
+                keyboard.set_xkb_config(self, xkb)
+            };
+            if let Err(err) = applied {
                 tracing::warn!("Config reload: error updating keyboard layout: {err:?}");
                 self.set_error(
                     ErrorSource::Keyboard,
@@ -93,6 +98,7 @@ impl DriftWm {
         self.render.background_is_animated = false;
         self.render.background_uses_camera = false;
         self.render.background_uses_zoom = false;
+        self.render.background_uses_velocity = false;
         self.render.cached_bg.clear();
         // The shared backdrop is a blur of the background that just changed, at
         // radius/strength settings that may have changed with it.
@@ -215,7 +221,13 @@ impl DriftWm {
             self.session_store_mark_dirty();
         }
 
+        let cursor_pan_changed = new_config.edge_pan_cursor != self.config.edge_pan_cursor;
+
         self.config = new_config;
+
+        if cursor_pan_changed {
+            self.set_cursor_edge_pan(self.config.edge_pan_cursor);
+        }
 
         let kde_mode = driftwm::window_ext::decoration_mode_to_kde_manager(
             &self.config.decorations.default_mode,
@@ -239,16 +251,13 @@ impl DriftWm {
             deco.width = -1;
         }
 
-        // A suspended stand-in's centered label and rounded body fill live on
-        // its `Rc`, outside the decoration map, and cache on size/scale — reset
-        // both keys so a font/size/weight/color edit (label) or a
-        // bg_color/corner_radius edit (body) re-rasters them like every other
-        // decoration.
+        // A suspended stand-in's centered label lives on its `Rc`, outside the
+        // decoration map, and caches on size/scale — reset its key so a
+        // font/size/weight/color edit re-rasters it like every other
+        // decoration. (Its body keys on the colour and radius it is drawn with.)
         for element in self.stage.windows() {
             if let Some(s) = element.suspended() {
-                let mut chrome = s.chrome.borrow_mut();
-                chrome.label_key = None;
-                chrome.body_key = None;
+                s.chrome.borrow_mut().label_key = None;
             }
         }
 

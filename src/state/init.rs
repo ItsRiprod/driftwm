@@ -1,6 +1,7 @@
 //! Compositor state constructor. Wires every smithay protocol state,
 //! creates the seat, and initializes all runtime bookkeeping fields.
 
+use crate::input::PointerDevices;
 use driftwm::protocols::virtual_keyboard::VirtualKeyboardManagerState;
 use smithay::{
     desktop::{PopupManager, Space},
@@ -51,7 +52,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use super::{
-    CursorState, DriftWm, ErrorSource, RenderCache, SessionLock, TapTracker, client_is_unrestricted,
+    CursorState, DriftWm, ErrorSource, PointerOver, RenderCache, SessionLock, StateFileBaseline,
+    TapTracker, client_is_unrestricted,
 };
 
 impl DriftWm {
@@ -229,7 +231,12 @@ impl DriftWm {
             model: &kb.model,
             ..Default::default()
         };
-        let keyboard = match seat.add_keyboard(xkb, config.repeat_delay, config.repeat_rate) {
+        let added = if kb.contains_nul() {
+            Err(smithay::input::keyboard::Error::BadKeymap)
+        } else {
+            seat.add_keyboard(xkb, config.repeat_delay, config.repeat_rate)
+        };
+        let keyboard = match added {
             Ok(keyboard) => keyboard,
             Err(err) => {
                 tracing::error!(
@@ -353,16 +360,13 @@ impl DriftWm {
             gamma_control_manager_state,
             session_lock: SessionLock::Unlocked,
             lock_surfaces: HashMap::new(),
-            pointer_over_layer: false,
-            pointer_over_screen_space: false,
+            pointer_over: PointerOver::Canvas,
             pointer_pen: None,
             canvas_layers: Vec::new(),
             config,
-            pending_center: HashSet::new(),
-            pending_size: HashSet::new(),
+            map_pending: HashMap::new(),
             pending_fit: HashSet::new(),
             pending_fullscreen: HashMap::new(),
-            auto_anchor_snapshot: HashMap::new(),
             suppress_auto_anchor: false,
             pending_recenter: HashMap::new(),
             stable_snap_rects: HashMap::new(),
@@ -374,7 +378,6 @@ impl DriftWm {
             desktop_entry_cache: None,
             next_suspended_id: 0,
             pending_relaunches: BTreeMap::new(),
-            pending_adoptions: HashMap::new(),
             deferred_adoptions: Vec::new(),
             session_store: super::SessionStore::default(),
             bookmarks,
@@ -400,16 +403,8 @@ impl DriftWm {
             session: None,
             input_devices: Vec::new(),
             trackpad_send_events: None,
-            state_file_cameras: HashMap::new(),
-            state_file_last_write: Instant::now(),
+            state_file: StateFileBaseline::new(),
             active_layout: String::new(),
-            state_file_layout: String::new(),
-            state_file_windows: Vec::new(),
-            state_file_layer_count: 0,
-            state_file_pinned: Vec::new(),
-            state_file_canvas_layers: Vec::new(),
-            state_file_fullscreen: Vec::new(),
-            state_file_active_output: None,
             active_bookmark_dirty: false,
             autostart,
             active_outputs: HashSet::new(),
@@ -424,6 +419,8 @@ impl DriftWm {
             last_animation_tick: Instant::now(),
             last_pointer_delivery: None,
             last_pointer_under: None,
+            last_device_motion: None,
+            pointer_devices: PointerDevices::default(),
             armed_constraint: None,
             hover_viewport: None,
             hover_follows_camera: true,
@@ -436,6 +433,7 @@ impl DriftWm {
             pre_exited_fullscreen: None,
             cycle_navigating: false,
             disconnected_outputs: HashSet::new(),
+            unplugged_cameras: HashMap::new(),
             output_config_dirty: false,
             pending_mode_changes: HashMap::new(),
             satellite: None,
@@ -444,6 +442,9 @@ impl DriftWm {
             hot_corner_latch: None,
             pending_click_navigate: None,
             pending_pick: None,
+            held_back_press: None,
+            replaying_press: false,
+            unsent_buttons: HashSet::new(),
             click_navigate_timer: None,
             errors: init_errors,
             cursor_edge_pan: edge_pan_cursor,

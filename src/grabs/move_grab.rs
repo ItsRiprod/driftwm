@@ -10,10 +10,12 @@ use smithay::{
         },
     },
     output::Output,
-    utils::{Logical, Point},
+    utils::{Logical, Point, Rectangle},
 };
 
-use crate::state::{ClusterMember, DriftWm, StageWindow, output_logical_size, output_state};
+use crate::state::{
+    ClusterMember, DriftWm, StageWindow, edge_pan_velocity, output_logical_size, output_state,
+};
 use driftwm::canvas::{CanvasPos, ScreenPos, canvas_to_screen, screen_to_canvas};
 use driftwm::layout::snap::SnapState;
 
@@ -38,7 +40,7 @@ enum Edge {
 }
 
 pub struct MoveGrab {
-    pub start_data: GrabStartData<DriftWm>,
+    start_data: GrabStartData<DriftWm>,
     /// Touch grab start data, present only for touch-initiated moves. The
     /// shared move logic reads `start_canvas` instead of either start_data, so
     /// pointer and touch follow the same path.
@@ -56,10 +58,10 @@ pub struct MoveGrab {
     /// / adopted by its relaunched app mid-drag) degrades the drag to a
     /// pass-through (see `motion`).
     target: ClusterMember,
-    pub initial_window_location: Point<i32, Logical>,
-    pub snap: SnapState,
+    initial_window_location: Point<i32, Logical>,
+    snap: SnapState,
     /// Output this grab is pinned to (uses its camera/zoom throughout).
-    pub output: Output,
+    output: Output,
     /// After teleport, suppress edge-pan on the entry edge until cursor moves inward.
     inhibited_edge: Option<Edge>,
     /// Other elements in the primary's cluster, with offsets from the primary
@@ -108,9 +110,9 @@ impl MoveGrab {
 
     /// Touch-initiated move. `slots` is the number of fingers already down at
     /// grab start. Cluster members may be supplied for a hold-extended cluster
-    /// move (the touch analogue of `Shift`-drag); pass empty collections for a
-    /// single-window move. No screen-pinned path; reuses the same snap/map core
-    /// as the pointer move.
+    /// move (the touch analogue of `Shift`-drag); pass an empty
+    /// `cluster_members` for a single-window move. For a pin, use
+    /// [`Self::new_pinned_touch`].
     pub fn new_touch(
         touch_start: TouchGrabStartData<DriftWm>,
         target: impl Into<ClusterMember>,
@@ -119,23 +121,21 @@ impl MoveGrab {
         slots: usize,
         cluster_members: Vec<(StageWindow, Point<i32, Logical>)>,
     ) -> Self {
+        let start_data = GrabStartData {
+            focus: None,
+            button: 0,
+            location: touch_start.location,
+        };
         Self {
-            start_canvas: touch_start.location,
-            start_data: GrabStartData {
-                focus: None,
-                button: 0,
-                location: touch_start.location,
-            },
             touch_start: Some(touch_start),
             touch_slots: slots,
-            target: target.into(),
-            initial_window_location,
-            snap: SnapState::default(),
-            output,
-            inhibited_edge: None,
-            cluster_members: to_cluster_members(cluster_members),
-            last_mapped_loc: None,
-            pinned_grab_offset: None,
+            ..Self::new(
+                start_data,
+                target,
+                initial_window_location,
+                output,
+                cluster_members,
+            )
         }
     }
 
@@ -148,22 +148,15 @@ impl MoveGrab {
         slots: usize,
     ) -> Self {
         Self {
-            start_canvas: touch_start.location,
-            start_data: GrabStartData {
-                focus: None,
-                button: 0,
-                location: touch_start.location,
-            },
-            touch_start: Some(touch_start),
-            touch_slots: slots,
-            target: target.into(),
-            initial_window_location: Point::from((0, 0)),
-            snap: SnapState::default(),
-            output,
-            inhibited_edge: None,
-            cluster_members: Vec::new(),
-            last_mapped_loc: None,
             pinned_grab_offset: Some(grab_offset),
+            ..Self::new_touch(
+                touch_start,
+                target,
+                Point::from((0, 0)),
+                output,
+                slots,
+                Vec::new(),
+            )
         }
     }
 
@@ -176,70 +169,14 @@ impl MoveGrab {
         grab_offset: Point<f64, Logical>,
     ) -> Self {
         Self {
-            start_canvas: start_data.location,
-            start_data,
-            touch_start: None,
-            touch_slots: 0,
-            target: target.into(),
-            initial_window_location: Point::from((0, 0)),
-            snap: SnapState::default(),
-            output,
-            inhibited_edge: None,
-            cluster_members: Vec::new(),
-            last_mapped_loc: None,
             pinned_grab_offset: Some(grab_offset),
+            ..Self::new(start_data, target, Point::from((0, 0)), output, Vec::new())
         }
     }
 
-    /// Compute edge-pan velocity based on how deep the cursor is into the edge zone.
-    /// Deeper = faster (like a joystick). Returns None when cursor is outside the zone.
-    pub(crate) fn edge_pan_velocity(
-        screen_pos: Point<f64, Logical>,
-        output_w: f64,
-        output_h: f64,
-        edge_zone: f64,
-        pan_min: f64,
-        pan_max: f64,
-    ) -> Option<Point<f64, Logical>> {
-        let dist_left = screen_pos.x;
-        let dist_right = output_w - screen_pos.x;
-        let dist_top = screen_pos.y;
-        let dist_bottom = output_h - screen_pos.y;
-        let min_dist = dist_left.min(dist_right).min(dist_top).min(dist_bottom);
-
-        if min_dist >= edge_zone {
-            return None;
-        }
-
-        // Depth into the zone: 0.0 at boundary, 1.0 at viewport edge
-        let t = ((edge_zone - min_dist) / edge_zone).clamp(0.0, 1.0);
-        // Quadratic ramp — gentle start, fast finish
-        let speed = pan_min + (pan_max - pan_min) * t * t;
-
-        // Direction: push away from the nearest edge(s)
-        let mut vx = 0.0;
-        let mut vy = 0.0;
-        if dist_left < edge_zone {
-            vx -= speed * ((edge_zone - dist_left) / edge_zone);
-        }
-        if dist_right < edge_zone {
-            vx += speed * ((edge_zone - dist_right) / edge_zone);
-        }
-        if dist_top < edge_zone {
-            vy -= speed * ((edge_zone - dist_top) / edge_zone);
-        }
-        if dist_bottom < edge_zone {
-            vy += speed * ((edge_zone - dist_bottom) / edge_zone);
-        }
-
-        // Normalize diagonal so it doesn't go √2 faster
-        let len = (vx * vx + vy * vy).sqrt();
-        if len > speed {
-            vx = vx / len * speed;
-            vy = vy / len * speed;
-        }
-
-        Some(Point::from((vx, vy)))
+    /// Whether this move drives the edge pan: a pinned window ignores the camera.
+    pub fn edge_pans(&self) -> bool {
+        self.pinned_grab_offset.is_none()
     }
 
     /// Determine the entry edge: the old output's layout center relative to the
@@ -348,7 +285,7 @@ impl PointerGrab<DriftWm> for MoveGrab {
         }
 
         // Clear this output's edge-pan before bailing: an armed velocity
-        // self-sustains via `apply_edge_pan`, which pans the camera and
+        // self-sustains via `tick_edge_pan_on`, which pans the camera and
         // re-drives the grab through `warp_pointer`, so a skipped clear would
         // leave the camera scrolling until release. The grab never self-unsets
         // here (unsetting from inside a grab callback is the pointer-mutex
@@ -602,10 +539,9 @@ impl MoveGrab {
 
         if let Some(size) = output_size {
             let cfg = &data.config;
-            let velocity = Self::edge_pan_velocity(
+            let velocity = edge_pan_velocity(
                 screen_pos,
-                size.w as f64,
-                size.h as f64,
+                Rectangle::from_size(size.to_f64()),
                 cfg.edge_zone,
                 cfg.edge_pan_min,
                 cfg.edge_pan_max,

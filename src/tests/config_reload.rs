@@ -55,10 +55,31 @@ fn soft_warnings_surface_without_rejecting() {
     assert!(f.state().errors.contains_key(&ErrorSource::Config));
 }
 
+/// A TOML string can carry a NUL, which no xkb name holds and which panics
+/// inside xkbcommon's wrapper. At startup it takes the invalid-layout fallback.
+#[test]
+fn a_nul_in_the_layout_at_startup_falls_back_to_us() {
+    let mut f = Fixture::with_config(config("[input.keyboard]\nlayout = \"de\\u0000\"\n"));
+
+    assert!(f.state().errors.contains_key(&ErrorSource::Keyboard));
+    assert_eq!(f.state().config.keyboard_layout.layout, "us");
+}
+
+#[test]
+fn a_nul_in_the_layout_on_reload_keeps_the_previous_layout() {
+    let mut f = Fixture::with_config(config("[input.keyboard]\nlayout = \"de\"\n"));
+
+    f.state()
+        .reload_config_from_contents("[input.keyboard]\nlayout = \"fr\\u0000\"\n");
+
+    assert!(f.state().errors.contains_key(&ErrorSource::Keyboard));
+    assert_eq!(f.state().config.keyboard_layout.layout, "de");
+}
+
 #[test]
 fn reload_invalidates_suspended_label_cache() {
     use smithay::utils::{Point, Size};
-    let mut f = Fixture::with_config(config("[decorations]\ndefault_mode = \"server\"\n"));
+    let mut f = Fixture::with_config(config(""));
     f.add_output(1, (1920, 1080));
     let sid = f.state().insert_suspended_for_test(
         1,
@@ -67,29 +88,23 @@ fn reload_invalidates_suspended_label_cache() {
         "s",
         "S",
     );
-    // Simulate a prior render having cached a label and body raster for this
-    // size/scale — both bake decorations config (colors/radius) into pixels.
+    // Simulate a prior render having cached a label raster for this
+    // size/scale, which bakes decorations config (font, colour) into pixels.
     {
         let s = f.state().find_suspended(sid).unwrap();
-        let mut chrome = s.chrome.borrow_mut();
-        chrome.label_key = Some((300, 200, 1, false, true));
-        chrome.body_key = Some((300, 200, 1));
+        s.chrome.borrow_mut().label_key = Some((300, 200, 1, false, true));
     }
 
-    // A decorations-affecting reload resets both cached keys so the centered
-    // label and the rounded body fill re-raster, like every other decoration.
+    // A decorations-affecting reload resets the cached key so the centered
+    // label re-rasters, like every other decoration.
     f.state()
-        .reload_config_from_contents("[decorations]\ndefault_mode = \"server\"\nfont_size = 16\n");
+        .reload_config_from_contents("[decorations]\nfont_size = 16\n");
     {
         let s = f.state().find_suspended(sid).unwrap();
         let chrome = s.chrome.borrow();
         assert!(
             chrome.label_key.is_none(),
             "reload reset the suspended label cache"
-        );
-        assert!(
-            chrome.body_key.is_none(),
-            "reload reset the suspended body cache"
         );
     }
 
@@ -206,6 +221,51 @@ fn reload_applies_mode_scale_and_transform_when_the_config_owns_them() {
 
     // Only the udev render loop drains this queue; the headless fixture has no
     // backend, so drain it by hand to leave teardown at the leak baseline.
+    f.state().pending_mode_changes.clear();
+}
+
+/// TOML takes `inf` as a float. Applied, it scales the output to 0x0, and the
+/// next pointer motion clamps into an output with no pixels to clamp to.
+#[test]
+fn reload_rejects_an_infinite_output_scale_and_the_pointer_still_moves() {
+    use super::input_backend::{FakeDevice, pointer_relative_motion};
+    use smithay::utils::Point;
+    let mut f = Fixture::with_config(config(""));
+    let output = f.add_output(1, (1920, 1080));
+
+    f.state()
+        .reload_config_from_contents("[[outputs]]\nname = \"HEADLESS-1\"\nscale = inf\n");
+    pointer_relative_motion(&mut f, &FakeDevice::mouse(), Point::from((10.0, 0.0)));
+
+    assert_eq!(output.current_scale().fractional_scale(), 1.0);
+    assert!(f.state().errors.contains_key(&ErrorSource::Config));
+
+    // Only the udev render loop drains this queue; the headless fixture has no
+    // backend, so drain it by hand to leave teardown at the leak baseline.
+    f.state().pending_mode_changes.clear();
+}
+
+#[test]
+fn a_zoom_in_after_reloading_a_zero_zoom_step_keeps_the_view_finite() {
+    use driftwm::config::Action;
+    use smithay::utils::Point;
+    let mut f = Fixture::with_config(config(""));
+    f.add_output(1, (1920, 1080));
+    super::park_view(&mut f, Point::from((0.0, 0.0)), 0.5);
+
+    f.state().reload_config_from_contents("[zoom]\nstep = 0\n");
+    f.state().execute_action(&Action::ZoomIn);
+    super::settle(&mut f);
+
+    let zoom = f.state().zoom();
+    let camera = f.state().camera();
+    assert!(zoom.is_finite() && zoom > 0.0, "zoom {zoom}");
+    assert!(
+        camera.x.is_finite() && camera.y.is_finite(),
+        "camera {camera:?}"
+    );
+
+    // Only the udev render loop drains this queue.
     f.state().pending_mode_changes.clear();
 }
 

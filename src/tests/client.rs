@@ -12,6 +12,7 @@ use std::os::fd::AsFd as _;
 use std::os::unix::fs::FileExt as _;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -25,9 +26,9 @@ use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
-use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
+use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
-use wayland_client::protocol::wl_data_source::WlDataSource;
+use wayland_client::protocol::wl_data_source::{self, WlDataSource};
 use wayland_client::protocol::wl_display::WlDisplay;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_output::{self, WlOutput};
@@ -68,6 +69,10 @@ use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_
 };
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{
     Lifetime, ZwpPointerConstraintsV1,
+};
+use wayland_protocols::wp::relative_pointer::zv1::client::{
+    zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
+    zwp_relative_pointer_v1::{self, ZwpRelativePointerV1},
 };
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use wayland_protocols::wp::tablet::zv2::client::{
@@ -160,6 +165,15 @@ pub struct State {
     pub session_locks: Vec<Lock>,
     /// Every `wl_touch` event this client has received, oldest first.
     pub touch_events: Vec<TouchEvent>,
+    /// Every `wl_touch` down, motion and up this client has received, each
+    /// with the touch id it carried, oldest first.
+    pub touch_ids: Vec<(TouchEvent, i32)>,
+    /// Surface-local position carried by every `wl_touch` down and motion this
+    /// client has received, with its touch id, oldest first.
+    pub touch_positions: Vec<(TouchEvent, i32, (f64, f64))>,
+    /// Touch id and serial of every `wl_touch.down` this client has received,
+    /// oldest first: the serial is what it cites to start a drag.
+    pub touch_down_serials: Vec<(i32, u32)>,
     /// Every `idled`/`resumed` this client's idle notifications have received,
     /// oldest first.
     pub idle_events: Vec<IdleEvent>,
@@ -201,9 +215,20 @@ pub struct State {
     /// Serial of the most recent `wl_pointer.enter`, the one a client cites to
     /// set its own cursor.
     pub pointer_enter_serial: Option<u32>,
+    /// Serial of the most recent `wl_pointer.button`, the one a client cites to
+    /// start a drag.
+    pub pointer_button_serial: Option<u32>,
+    /// Serial of the most recent `wl_keyboard.enter`.
+    pub keyboard_enter_serial: Option<u32>,
     /// Every `wl_data_device` enter, leave and drop this client's data device
     /// has received, oldest first.
     pub data_device_events: Vec<DataDeviceEvent>,
+    /// Surface-local position carried by every `wl_data_device` enter and
+    /// motion this client has received, oldest first.
+    pub data_device_positions: Vec<(f64, f64)>,
+    /// Every `cancelled` and `dnd_drop_performed` the sources of this client's
+    /// drags have received, oldest first.
+    pub data_source_events: Vec<DataSourceEvent>,
     /// Every `default_mode` the KDE decoration manager has announced, oldest
     /// first.
     pub kde_default_modes: Vec<org_kde_kwin_server_decoration_manager::Mode>,
@@ -405,6 +430,13 @@ pub enum DataDeviceEvent {
     Enter { surface: WlSurface },
     Leave,
     Drop,
+}
+
+/// How a drag this client started ended, as its `wl_data_source` hears it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataSourceEvent {
+    Cancelled,
+    DropPerformed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -625,6 +657,9 @@ impl Client {
             popups: Vec::new(),
             session_locks: Vec::new(),
             touch_events: Vec::new(),
+            touch_ids: Vec::new(),
+            touch_positions: Vec::new(),
+            touch_down_serials: Vec::new(),
             idle_events: Vec::new(),
             constraint_events: Vec::new(),
             pointer_positions: Vec::new(),
@@ -637,7 +672,11 @@ impl Client {
             tablet_events: Vec::new(),
             tablet_down_serial: None,
             pointer_enter_serial: None,
+            pointer_button_serial: None,
+            keyboard_enter_serial: None,
             data_device_events: Vec::new(),
+            data_device_positions: Vec::new(),
+            data_source_events: Vec::new(),
             kde_default_modes: Vec::new(),
             kde_decoration_modes: Vec::new(),
             preferred_scales: Vec::new(),
@@ -758,6 +797,10 @@ impl Client {
 
     pub fn set_opaque_region(&mut self, surface: &WlSurface, rects: &[(i32, i32, i32, i32)]) {
         self.state.set_opaque_region(surface, rects);
+    }
+
+    pub fn set_input_region(&mut self, surface: &WlSurface, rects: &[(i32, i32, i32, i32)]) {
+        self.state.set_input_region(surface, rects);
     }
 
     pub fn create_layer(
@@ -1055,12 +1098,41 @@ impl Client {
 
     /// Start dragging a `text/plain` source out of `origin`, citing `serial`.
     pub fn start_drag(&mut self, origin: &WlSurface, serial: u32) {
+        self.start_drag_with_icon(origin, None, serial);
+    }
+
+    /// [`Client::start_drag`] with `icon` as the drag icon. The source offers
+    /// a copy, which every drop target of this client accepts.
+    pub fn start_drag_with_icon(
+        &mut self,
+        origin: &WlSurface,
+        icon: Option<&WlSurface>,
+        serial: u32,
+    ) {
         let manager = self.state.data_device_manager.as_ref().unwrap();
         let source = manager.create_data_source(&self.qh, ());
         source.offer("text/plain".to_owned());
+        source.set_actions(DndAction::Copy);
         let device = self.state.data_device.as_ref().unwrap();
-        device.start_drag(Some(&source), origin, None, serial);
+        device.start_drag(Some(&source), origin, icon, serial);
         self.connection.flush().unwrap();
+    }
+
+    /// Start a drag with no data source out of `origin`, citing `serial`: a
+    /// drag the client keeps to its own surfaces, as a list reordering its
+    /// rows does.
+    pub fn start_local_drag(&mut self, origin: &WlSurface, icon: Option<&WlSurface>, serial: u32) {
+        let device = self.state.data_device.as_ref().unwrap();
+        device.start_drag(None, origin, icon, serial);
+        self.connection.flush().unwrap();
+    }
+
+    /// A surface with no role yet, for a drag icon.
+    pub fn create_icon_surface(&mut self) -> WlSurface {
+        let compositor = self.state.compositor.as_ref().unwrap();
+        let surface = compositor.create_surface(&self.qh, ());
+        self.connection.flush().unwrap();
+        surface
     }
 
     /// `wl_pointer.set_cursor` with no surface — the client hides the cursor —
@@ -1217,6 +1289,15 @@ impl State {
     pub fn set_opaque_region(&mut self, surface: &WlSurface, rects: &[(i32, i32, i32, i32)]) {
         let region = self.region_from(rects);
         surface.set_opaque_region(Some(&region));
+        region.destroy();
+    }
+
+    /// Set `surface`'s pending input region to the union of `rects`, the way a
+    /// pass-through overlay declares where it takes input; no rects is an empty
+    /// region, taking none. Takes effect on the surface's next commit.
+    pub fn set_input_region(&mut self, surface: &WlSurface, rects: &[(i32, i32, i32, i32)]) {
+        let region = self.region_from(rects);
+        surface.set_input_region(Some(&region));
         region.destroy();
     }
 
@@ -2525,15 +2606,26 @@ impl Dispatch<WlTouch, ()> for State {
         _conn: &Connection,
         _qhandle: &QueueHandle<Self>,
     ) {
-        let recorded = match event {
-            wl_touch::Event::Down { .. } => TouchEvent::Down,
-            wl_touch::Event::Up { .. } => TouchEvent::Up,
-            wl_touch::Event::Motion { .. } => TouchEvent::Motion,
-            wl_touch::Event::Frame => TouchEvent::Frame,
-            wl_touch::Event::Cancel => TouchEvent::Cancel,
+        let (recorded, id) = match event {
+            wl_touch::Event::Down { id, .. } => (TouchEvent::Down, Some(id)),
+            wl_touch::Event::Up { id, .. } => (TouchEvent::Up, Some(id)),
+            wl_touch::Event::Motion { id, .. } => (TouchEvent::Motion, Some(id)),
+            wl_touch::Event::Frame => (TouchEvent::Frame, None),
+            wl_touch::Event::Cancel => (TouchEvent::Cancel, None),
             _ => unreachable!(),
         };
+        if let wl_touch::Event::Down { serial, id, .. } = event {
+            state.touch_down_serials.push((id, serial));
+        }
+        if let wl_touch::Event::Down { id, x, y, .. } | wl_touch::Event::Motion { id, x, y, .. } =
+            event
+        {
+            state.touch_positions.push((recorded, id, (x, y)));
+        }
         state.touch_events.push(recorded);
+        if let Some(id) = id {
+            state.touch_ids.push((recorded, id));
+        }
     }
 }
 
@@ -2563,8 +2655,14 @@ impl Dispatch<WlPointer, ()> for State {
                 ..
             } => state.pointer_positions.push((surface_x, surface_y)),
             wl_pointer::Event::Button {
-                button, state: s, ..
-            } => state.pointer_buttons.push((button, u32::from(s))),
+                serial,
+                button,
+                state: s,
+                ..
+            } => {
+                state.pointer_button_serial = Some(serial);
+                state.pointer_buttons.push((button, u32::from(s)));
+            }
             wl_pointer::Event::Axis {
                 axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
                 value,
@@ -2611,6 +2709,7 @@ impl Dispatch<WlKeyboard, ()> for State {
                     .keyboard_events
                     .push(KeyboardEvent::Modifiers { mods_depressed });
             }
+            wl_keyboard::Event::Enter { serial, .. } => state.keyboard_enter_serial = Some(serial),
             _ => (),
         }
     }
@@ -3132,13 +3231,24 @@ impl Dispatch<WlDataDeviceManager, ()> for State {
 
 impl Dispatch<WlDataSource, ()> for State {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         _proxy: &WlDataSource,
-        _event: <WlDataSource as wayland_client::Proxy>::Event,
+        event: <WlDataSource as wayland_client::Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qhandle: &QueueHandle<Self>,
     ) {
+        match event {
+            wl_data_source::Event::Cancelled => {
+                state.data_source_events.push(DataSourceEvent::Cancelled);
+            }
+            wl_data_source::Event::DndDropPerformed => {
+                state
+                    .data_source_events
+                    .push(DataSourceEvent::DropPerformed);
+            }
+            _ => (),
+        }
     }
 }
 
@@ -3164,10 +3274,25 @@ impl Dispatch<WlDataDevice, ()> for State {
         _qhandle: &QueueHandle<Self>,
     ) {
         match event {
-            wl_data_device::Event::Enter { surface, .. } => {
+            wl_data_device::Event::Enter {
+                serial,
+                surface,
+                x,
+                y,
+                id,
+            } => {
+                // Accepted, or a drag over this client could never end in a drop.
+                if let Some(offer) = id {
+                    offer.accept(serial, Some("text/plain".to_owned()));
+                    offer.set_actions(DndAction::Copy, DndAction::Copy);
+                }
                 state
                     .data_device_events
                     .push(DataDeviceEvent::Enter { surface });
+                state.data_device_positions.push((x, y));
+            }
+            wl_data_device::Event::Motion { x, y, .. } => {
+                state.data_device_positions.push((x, y));
             }
             wl_data_device::Event::Leave => state.data_device_events.push(DataDeviceEvent::Leave),
             wl_data_device::Event::Drop => state.data_device_events.push(DataDeviceEvent::Drop),
@@ -3178,4 +3303,186 @@ impl Dispatch<WlDataDevice, ()> for State {
     wayland_client::event_created_child!(State, WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
     ]);
+}
+
+/// A pointer event as [`PointerLog`] records it: the ones that say where the
+/// pointer is and by how much it moved.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PointerLogEvent {
+    /// Surface-local.
+    Enter {
+        x: f64,
+        y: f64,
+    },
+    Leave,
+    /// Surface-local.
+    Motion {
+        x: f64,
+        y: f64,
+    },
+    RelativeMotion {
+        dx: f64,
+        dy: f64,
+        dx_unaccel: f64,
+        dy_unaccel: f64,
+    },
+}
+
+/// What one `wl_pointer` and the `zwp_relative_pointer_v1` made from it have
+/// received, grouped by `wl_pointer.frame`. Shared with the dispatch through
+/// both objects' user data, so reading it needs no borrow of the client.
+#[derive(Clone, Default)]
+pub struct PointerLog(Arc<Mutex<PointerLogFrames>>);
+
+#[derive(Default)]
+struct PointerLogFrames {
+    closed: Vec<Vec<PointerLogEvent>>,
+    open: Vec<PointerLogEvent>,
+}
+
+impl PointerLog {
+    /// Every frame received, oldest first. Events after the last `frame` come
+    /// last as a frame of their own, so one the compositor never framed still
+    /// shows.
+    pub fn frames(&self) -> Vec<Vec<PointerLogEvent>> {
+        let log = self.0.lock().unwrap();
+        let mut frames = log.closed.clone();
+        if !log.open.is_empty() {
+            frames.push(log.open.clone());
+        }
+        frames
+    }
+
+    pub fn clear(&self) {
+        *self.0.lock().unwrap() = PointerLogFrames::default();
+    }
+
+    fn push(&self, event: PointerLogEvent) {
+        self.0.lock().unwrap().open.push(event);
+    }
+
+    fn close_frame(&self) {
+        let mut log = self.0.lock().unwrap();
+        let frame = std::mem::take(&mut log.open);
+        log.closed.push(frame);
+    }
+}
+
+/// User data of the registry [`Client::relative_pointer_log`] binds through.
+/// A type of its own, so that registry's announcements bind nothing a second
+/// time.
+pub struct LateBindRegistry;
+
+impl Client {
+    /// A fresh `wl_pointer` with a `zwp_relative_pointer_v1` made from it,
+    /// logging both. smithay enters a pointer created over one of the client's
+    /// surfaces straight away, so clear the log once the scenario is set up.
+    pub fn relative_pointer_log(&mut self) -> PointerLog {
+        let interface = ZwpRelativePointerManagerV1::interface();
+        let global = self
+            .state
+            .globals
+            .iter()
+            .find(|g| g.interface == interface.name)
+            .expect("the compositor advertises the relative pointer manager");
+        let registry = self.display.get_registry(&self.qh, LateBindRegistry);
+        let manager: ZwpRelativePointerManagerV1 = registry.bind(
+            global.name,
+            min(global.version, interface.version),
+            &self.qh,
+            (),
+        );
+        let log = PointerLog::default();
+        let seat = self.state.seat.as_ref().unwrap();
+        let pointer = seat.get_pointer(&self.qh, log.clone());
+        manager.get_relative_pointer(&pointer, &self.qh, log.clone());
+        self.connection.flush().unwrap();
+        log
+    }
+}
+
+impl Dispatch<WlRegistry, LateBindRegistry> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlRegistry,
+        _event: <WlRegistry as wayland_client::Proxy>::Event,
+        _data: &LateBindRegistry,
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        // The connect-time registry has already recorded every global.
+    }
+}
+
+impl Dispatch<ZwpRelativePointerManagerV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpRelativePointerManagerV1,
+        _event: <ZwpRelativePointerManagerV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        unreachable!()
+    }
+}
+
+impl Dispatch<WlPointer, PointerLog> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlPointer,
+        event: <WlPointer as wayland_client::Proxy>::Event,
+        log: &PointerLog,
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            } => log.push(PointerLogEvent::Enter {
+                x: surface_x,
+                y: surface_y,
+            }),
+            wl_pointer::Event::Leave { .. } => log.push(PointerLogEvent::Leave),
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => log.push(PointerLogEvent::Motion {
+                x: surface_x,
+                y: surface_y,
+            }),
+            wl_pointer::Event::Frame => log.close_frame(),
+            _ => (),
+        }
+    }
+}
+
+impl Dispatch<ZwpRelativePointerV1, PointerLog> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpRelativePointerV1,
+        event: <ZwpRelativePointerV1 as wayland_client::Proxy>::Event,
+        log: &PointerLog,
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_relative_pointer_v1::Event::RelativeMotion {
+                dx,
+                dy,
+                dx_unaccel,
+                dy_unaccel,
+                ..
+            } => log.push(PointerLogEvent::RelativeMotion {
+                dx,
+                dy,
+                dx_unaccel,
+                dy_unaccel,
+            }),
+            _ => unreachable!(),
+        }
+    }
 }

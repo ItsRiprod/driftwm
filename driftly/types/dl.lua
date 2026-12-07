@@ -105,9 +105,10 @@ function dl.window_rule(spec) end
 ---@field set_trackpad fun(arg: "on"|"off"|"toggle"|string): driftly.Dispatcher on|off|toggle: turn every trackpad on or off for this session
 ---@field shrink_window fun(dir: driftly.Direction|string): driftly.Dispatcher pull the focused window's `<dir>` edge in by resize_step screen px
 ---@field spawn fun(cmd: string|integer): driftly.Dispatcher run a command (no loading cursor; keeps fullscreen)
----@field suspend_window fun(): driftly.Dispatcher close the focused window, leaving a suspended stand-in (needs a .desktop entry); on a stand-in, dismiss it
+---@field suspend_window fun(): driftly.Dispatcher close the focused window, leaving a suspended stand-in (needs a .desktop entry or a relaunch command); on a stand-in, dismiss it
 ---@field switch_layout fun(target: "next"|"prev"|string|integer): driftly.Dispatcher keyboard layout: next, prev, or a 0-based index
 ---@field toggle_cursor_pan fun(): driftly.Dispatcher toggle bare-cursor edge-pan (see [navigation.edge_pan])
+---@field toggle_decoration fun(mode: "server"|"minimal"|"none"|string): driftly.Dispatcher switch the focused window to server, minimal or none (the decoration rule's modes); again to return to the mode it opened with. Windows in client mode, and fit, fill, fullscreen, pinned or widget windows, are left alone
 ---@field toggle_fullscreen fun(): driftly.Dispatcher toggle the focused window fullscreen
 ---@field toggle_pin_to_screen fun(): driftly.Dispatcher pin the focused window to the screen, ignoring pan and zoom
 ---@field zoom fun(): driftly.Dispatcher Mouse: drag or scroll to zoom; Gesture: pinch
@@ -158,7 +159,7 @@ function dl.window_rule(spec) end
 
 ---@class driftly.ConfigSession
 ---@field suspend_on_close? boolean Suspend instead of close when the app closes a window (title bar ×, in-app quit). close-window, `msg close` and taskbar closes still close. Per window: the `suspend_on_close` rule. Default: false
----@field restore_windows? boolean Bring windows still open at logout back as suspended windows on the next launch (they need a .desktop entry; nothing auto-launches). Per window: the `restore_windows` rule. Default: true
+---@field restore_windows? boolean|number|"relaunch" Bring windows still open at logout back on the next launch (they need a .desktop entry or a relaunch command). Per window: the `restore_windows` rule. true — as suspended windows you relaunch when you want them "relaunch" — as suspended windows that relaunch at session start false — not at all Default: true
 ---@field restore_camera? boolean Restore each output's camera and zoom on the next launch. Default: true
 ---@field restore_bookmarks? boolean Keep bookmarks changed at runtime (set-bookmark, `msg bookmark`) across restarts. Default: true
 
@@ -194,7 +195,7 @@ function dl.window_rule(spec) end
 
 ---@class driftly.ConfigInputTouch
 ---@field enable? boolean Touchscreen hardware. Gesture thresholds and bindings live in [touch]. enable touchscreen support Default: true
----@field map_to_output? "none"|string connector name; "none" auto-detects. Set it only to tell two same-size touchscreens apart. Default: "none"
+---@field map_to_output? "none"|string connector name; "none" auto-detects. Applied to every touchscreen; [[input.touch.devices]] entries below override it per device. Default: "none"
 
 ---@class driftly.ConfigInputTablet
 ---@field map_to_output? "none"|string Output this tablet maps to; "none" auto-detects (libinput tags, physical size, else the internal panel). Default: "none"
@@ -213,10 +214,10 @@ function dl.window_rule(spec) end
 
 ---@class driftly.ConfigNavigationEdgePan
 ---@field zone? number activation zone width (px from viewport edge) Default: 100.0
----@field speed_min? number px/frame at zone boundary Default: 4.0
----@field speed_max? number px/frame at viewport edge Default: 10.0
+---@field speed_min? number 1 = 180 screen px/s: raises the speed inside the zone; the pan starts from 0 at its inner boundary Default: 4.0
+---@field speed_max? number 1 = 180 screen px/s at the viewport edge (the usable area's edge, for the bare cursor) Default: 10.0
 ---@field cursor_pan? boolean also pan when the bare cursor touches an edge Default: false
----@field cursor_zone? number bare-cursor zone (px); pans at speed_max Default: 20.0
+---@field cursor_zone? number bare-cursor zone (px), with a window drag's ramp; beside a bar the whole zone pans at speed_max Default: 20.0
 ---@field latency_ms? integer delay before panning at an edge shared with another monitor (0 = none) Default: 120
 
 ---@class driftly.ConfigNavigation
@@ -247,7 +248,7 @@ function dl.window_rule(spec) end
 ---@class driftly.ConfigSnap
 ---@field enabled? boolean snap windows together while dragging Default: true
 ---@field gap? number canvas px between windows: snapping, auto placement, fill-window, and which windows form a snap cluster Default: 12.0
----@field outer_gap? number canvas px from the usable area's edge, for fill-window, focus_placement, focus-nearest and resize-to-snap (fit-window is edge to edge) Default: 12.0
+---@field outer_gap? number canvas px from the usable area's edge, for fill-window, focus_placement, focus-nearest and resize-to-snap (fit-window is edge to edge). Overridable per monitor (see Outputs). Default: 12.0
 ---@field distance? number screen px from an edge where snapping starts Default: 24.0
 ---@field break_force? number screen px past a snap to break free Default: 32.0
 ---@field corners? boolean also line up parallel edges (e.g. top to top) Default: true
@@ -266,7 +267,7 @@ function dl.window_rule(spec) end
 ---@field path? string
 ---@field texture? string
 ---@field mirror_tile? boolean Tile mode: mirror the image in a 2×2 reflected block, so an image that isn't seamless tiles without seams. Gigapixel TIFFs aren't mirrored. Default: false
----@field cache_shader? boolean Render a static shader once and pan the result. Animated (u_time) and zoom-dependent (u_zoom) shaders always render live. Default: false
+---@field cache_shader? boolean Render a static shader once and pan the result. Animated (u_time), zoom-dependent (u_zoom) and motion-dependent (u_camera_velocity, u_zoom_velocity) shaders always render live. Default: false
 ---@field transparent_shader? boolean Honor a shader's alpha, so transparent pixels show a layer-shell wallpaper underneath. Turns cache_shader off. See docs/shaders.md. Default: false
 ---@field cache_budget_mb? integer Memory (MB) shared by cache_shader and gigapixel TIFF wallpapers. Lower it on a low-memory machine; too low only makes the background blurrier. Default: 128
 ---@field animate_fps? integer Frame-rate cap (0-1000) for animated (u_time) shaders; 0 = every frame. Lowering it cuts the background's GPU cost. Default: 0
@@ -362,12 +363,12 @@ function dl.window_rule(spec) end
 ---@field size? integer[] [width, height] of the visual frame (content plus driftwm's title bar and border) at open; you and the app can resize it later (widget = true blocks resizing by hand).
 ---@field fullscreen? boolean true: open the window fullscreen.
 ---@field focus_on_open? boolean false: map the window without focusing it or moving the camera to it (default: true).
----@field widget? boolean true: can't be moved by hand (`msg move` still works), sits below normal windows, skipped by navigation and Alt-Tab (default: false).
+---@field widget? boolean|"movable" a widget sits below normal windows, skipped by navigation and Alt-Tab: widget = true — can't be moved or resized by hand (`msg move` still works) widget = "movable" — drags, gestures, nudges and `msg resize` reach it too, and it snaps to other widgets widget = false / omit — a normal window (default)
 ---@field pinned_to_screen? boolean true: lock the window to the screen, ignoring pan and zoom; `position` becomes output-relative. Toggle with toggle-pin-to-screen (Mod+T). (default: false)
 ---@field suspend_on_close? boolean override [session].suspend_on_close for matched windows (default: inherit).
----@field restore_windows? boolean override [session].restore_windows for matched windows. Match on app_id: a title-only rule governs saving only. (default: inherit)
+---@field restore_windows? boolean|"relaunch" override [session].restore_windows for matched windows (default: inherit). Match on app_id: a title-only rule governs saving only. restore_windows = true — back as suspended windows restore_windows = "relaunch" — back, and relaunched at session start restore_windows = false — left out of the save
 ---@field preserve_aspect_ratio? boolean true: keep the aspect ratio while resizing by hand (default: false).
----@field decoration? "client"|"server"|"minimal"|"none" overrides [decorations] default_mode: "client" — the app's own title bar "server" — driftwm's title bar "minimal" — no title bar; shadow, corners and border apply "none" — no chrome, per-window chrome rules included
+---@field decoration? "client"|"server"|"minimal"|"none" overrides [decorations] default_mode (toggle-decoration switches a live window between server, minimal and none): "client" — the app's own title bar "server" — driftwm's title bar "minimal" — no title bar; shadow, corners and border apply "none" — no chrome, per-window chrome rules included
 ---@field blur? boolean true: frost the backdrop behind the window (default: false). Costs GPU time, less when zoomed out.
 ---@field opacity? number 0.0–1.0 (default: [decorations] opacity / opacity_focused). A translucent fullscreen window shows [background] behind it (not a wallpaper daemon) and costs that output direct scan-out, so leave games opaque.
 ---@field pass_keys? boolean|("mod+q"|"ctrl+q"|string)[] compositor keybindings to forward to the app: pass_keys = true — forward ALL keys (game-friendly) pass_keys = ["mod+q", "ctrl+q"] — forward ONLY these combos pass_keys = false / omit — compositor handles everything (default) VT switching (Ctrl+Alt+F1–F12) — always stays with the compositor
@@ -397,3 +398,4 @@ function dl.window_rule(spec) end
 ---@field mode? string see above (default: preferred).
 ---@field hot_corners? driftly.MonitorHotCorners
 ---@field focus_placement? "center"|"top"|"bottom"|"left"|"right"|"top-left"|"top-right"|"bottom-left"|"bottom-right" overrides the top-level focus_placement on this monitor.
+---@field outer_gap? number overrides [snap] outer_gap on this monitor.

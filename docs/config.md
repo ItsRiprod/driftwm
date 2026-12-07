@@ -81,7 +81,11 @@ Suspend instead of close when the app closes a window (title bar ×, in-app quit
 
 Default: `true`
 
-Bring windows still open at logout back as suspended windows on the next launch (they need a .desktop entry; nothing auto-launches). Per window: the `restore_windows` rule.
+Bring windows still open at logout back on the next launch (they need a .desktop entry or a relaunch command). Per window: the `restore_windows` rule.
+
+- `true` — as suspended windows you relaunch when you want them
+- `"relaunch"` — as suspended windows that relaunch at session start
+- `false` — not at all
 
 ### `restore_camera`
 
@@ -270,12 +274,33 @@ enable touchscreen support
 
 Default: `"none"`
 
-connector name; "none" auto-detects. Set it only to tell two same-size touchscreens apart.
+connector name; "none" auto-detects. Applied to every touchscreen; [[input.touch.devices]] entries below override it per device.
 
 **Example:**
 
 ```toml
 map_to_output = "DP-2"
+```
+
+## Touchscreen device overrides
+
+Route specific touchscreens to specific outputs by their input device name (what `libinput list-devices` prints). The pattern syntax is window-rule glob (`*` wildcards) or /regex/, case-sensitive. First matching entry wins; a matched device never consults the scalar map_to_output above, so an entry with map_to_output = "none" pins that device to auto-detection while everything else keeps the global value.
+
+Supported fields:
+
+- `name` — device-name pattern: a glob or /regex/, as in [[window_rules]]
+- `map_to_output` — connector name for this device; "none" auto-detects
+
+**Example: two touchscreens, two outputs**
+
+```toml
+[[input.touch.devices]]
+name = "ELAN*Touchscreen"
+map_to_output = "DP-2"
+
+[[input.touch.devices]]
+name = "Wacom*"
+map_to_output = "HDMI-A-1"
 ```
 
 ## `[input.tablet]`
@@ -403,13 +428,13 @@ activation zone width (px from viewport edge)
 
 Default: `4.0`
 
-px/frame at zone boundary
+1 = 180 screen px/s: raises the speed inside the zone; the pan starts from 0 at its inner boundary
 
 ### `speed_max`
 
 Default: `10.0`
 
-px/frame at viewport edge
+1 = 180 screen px/s at the viewport edge (the usable area's edge, for the bare cursor)
 
 ### `cursor_pan`
 
@@ -421,7 +446,7 @@ also pan when the bare cursor touches an edge
 
 Default: `20.0`
 
-bare-cursor zone (px); pans at speed_max
+bare-cursor zone (px), with a window drag's ramp; beside a bar the whole zone pans at speed_max
 
 ### `latency_ms`
 
@@ -497,7 +522,7 @@ canvas px between windows: snapping, auto placement, fill-window, and which wind
 
 Default: `12.0`
 
-canvas px from the usable area's edge, for fill-window, focus_placement, focus-nearest and resize-to-snap (fit-window is edge to edge)
+canvas px from the usable area's edge, for fill-window, focus_placement, focus-nearest and resize-to-snap (fit-window is edge to edge). Overridable per monitor (see Outputs).
 
 ### `distance`
 
@@ -719,7 +744,7 @@ Tile mode: mirror the image in a 2×2 reflected block, so an image that isn't se
 
 Default: `false`
 
-Render a static shader once and pan the result. Animated (u_time) and zoom-dependent (u_zoom) shaders always render live.
+Render a static shader once and pan the result. Animated (u_time), zoom-dependent (u_zoom) and motion-dependent (u_camera_velocity, u_zoom_velocity) shaders always render live.
 
 ### `transparent_shader`
 
@@ -764,7 +789,7 @@ Actions:
 - `exec-launcher` — launch $LAUNCHER, else the first launcher found
 - `spawn <cmd>` — run a command (no loading cursor; keeps fullscreen)
 - `close-window` — close the focused window
-- `suspend-window` — close the focused window, leaving a suspended stand-in (needs a .desktop entry); on a stand-in, dismiss it
+- `suspend-window` — close the focused window, leaving a suspended stand-in (needs a .desktop entry or a relaunch command); on a stand-in, dismiss it
 - `nudge-window <dir>` — move the focused window by nudge_step screen px
 - `move-to-snap <dir>` — move the focused window to the next snap stop that way, else by nudge_step screen px; never onto another window
 - `grow-window <dir>` — push the focused window's `<dir>` edge out by resize_step screen px
@@ -791,6 +816,7 @@ Actions:
 - `fit-window-snapped` — fit-window, moving its snap cluster along
 - `fill-window` — grow the focused window into the free space around it; again to restore
 - `toggle-pin-to-screen` — pin the focused window to the screen, ignoring pan and zoom
+- `toggle-decoration <mode>` — switch the focused window to server, minimal or none (the decoration rule's modes); again to return to the mode it opened with. Windows in client mode, and fit, fill, fullscreen, pinned or widget windows, are left alone
 - `reload-config` — hot-reload the config file
 - `toggle-cursor-pan` — toggle bare-cursor edge-pan (see [navigation.edge_pan])
 - `set-trackpad on|off|toggle` — turn every trackpad on or off for this session
@@ -934,7 +960,9 @@ Default: `true`
 
 A maximize from the window (its maximize button or a title-bar double-click), the app or a taskbar carries the window's snap cluster along, as fit-window-snapped does. Bindings follow their own action (fit-window or fit-window-snapped).
 
-Mouse bindings: "Modifier+...+Trigger" = "action", merged with the defaults; "none" unbinds one. Contexts: on-window, on-canvas, and anywhere as the fallback. Triggers: left, right, middle, trackpad-scroll, wheel-scroll, and wheel-up / wheel-down (once per notch).
+Mouse bindings: "Modifier+...+Trigger" = "action", merged with the defaults; "none" unbinds one. Contexts: on-window, on-canvas, and anywhere as the fallback. Triggers: left, right, middle, back, forward, trackpad-scroll, wheel-scroll, and wheel-up / wheel-down (once per notch).
+
+A drag action on a button with no modifier, over a window or a layer surface, starts once the pointer moves a few pixels; a click without a drag does what the button does unbound, so a click on a window reaches the app, and "back" = "pan-viewport" pans on a Back drag and leaves the Back click alone.
 
 Mouse actions:
 
@@ -1263,7 +1291,7 @@ Default: `0.5`
 
 ## Outputs
 
-Per-monitor settings, matched by connector name (see `wlr-randr` or the startup log). An output with no entry gets scale 1.0. On the winit backend only `position` and `focus_placement` apply.
+Per-monitor settings, matched by connector name (see `wlr-randr` or the startup log). An output with no entry gets scale 1.0. On the winit backend only `position`, `focus_placement` and `outer_gap` apply.
 
 `name = "*"` matches every output without its own entry; its `position` is ignored (always "auto"). An exact entry replaces it wholesale: fields don't merge.
 
@@ -1277,6 +1305,7 @@ Supported fields:
 - `position` — "auto" (left to right) or [x, y] in layout coords.
 - `mode` — see above (default: preferred).
 - `focus_placement` — overrides the top-level focus_placement on this monitor.
+- `outer_gap` — overrides [snap] outer_gap on this monitor.
 - `hot_corners` — corner actions for this monitor (see below).
 
 Hot corners run any [keybindings] action when the cursor enters a corner of this output, and re-arm once it leaves. "none" leaves a corner unbound.
@@ -1290,6 +1319,7 @@ scale = 1.5              # fractional scale (default: 1.0)
 transform = "normal"     # normal, 90, 180, 270, flipped, flipped-90, flipped-180, flipped-270
 position = "auto"        # "auto" (left-to-right) or [x, y] in layout coords
 mode = "preferred"       # "preferred", "max", "1920x1080", or "2560x1440@144"
+outer_gap = 6.0          # a tighter margin on the small laptop screen
 
 [[outputs]]
 name = "HDMI-A-1"
@@ -1319,12 +1349,18 @@ Supported fields:
 - `size` — [width, height] of the visual frame (content plus driftwm's title bar and border) at open; you and the app can resize it later (widget = true blocks resizing by hand).
 - `fullscreen` — true: open the window fullscreen.
 - `focus_on_open` — false: map the window without focusing it or moving the camera to it (default: true).
-- `widget` — true: can't be moved by hand (`msg move` still works), sits below normal windows, skipped by navigation and Alt-Tab (default: false).
+- `widget` — a widget sits below normal windows, skipped by navigation and Alt-Tab:
+  - widget = true — can't be moved or resized by hand (`msg move` still works)
+  - widget = "movable" — drags, gestures, nudges and `msg resize` reach it too, and it snaps to other widgets
+  - widget = false / omit — a normal window (default)
 - `pinned_to_screen` — true: lock the window to the screen, ignoring pan and zoom; `position` becomes output-relative. Toggle with toggle-pin-to-screen (Mod+T). (default: false)
 - `suspend_on_close` — override [session].suspend_on_close for matched windows (default: inherit).
-- `restore_windows` — override [session].restore_windows for matched windows. Match on app_id: a title-only rule governs saving only. (default: inherit)
+- `restore_windows` — override [session].restore_windows for matched windows (default: inherit). Match on app_id: a title-only rule governs saving only.
+  - restore_windows = true — back as suspended windows
+  - restore_windows = "relaunch" — back, and relaunched at session start
+  - restore_windows = false — left out of the save
 - `preserve_aspect_ratio` — true: keep the aspect ratio while resizing by hand (default: false).
-- `decoration` — overrides [decorations] default_mode:
+- `decoration` — overrides [decorations] default_mode (toggle-decoration switches a live window between server, minimal and none):
   - "client"  — the app's own title bar
   - "server"  — driftwm's title bar
   - "minimal" — no title bar; shadow, corners and border apply

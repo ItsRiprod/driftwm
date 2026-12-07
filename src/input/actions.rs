@@ -1,6 +1,7 @@
 use smithay::{
     desktop::Window,
     input::keyboard::Layout,
+    reexports::wayland_server::Resource,
     utils::{Logical, Point, Size},
     wayland::seat::WaylandFocus,
 };
@@ -231,7 +232,7 @@ impl DriftWm {
                 _ => self.suspend_focused_window(suspend_restore_rect),
             },
             Action::NudgeWindow(dir) => {
-                if let Some(element) = self.focused_element().filter(|e| self.is_canvas_window(e))
+                if let Some(element) = self.focused_element().filter(|e| self.is_movable_window(e))
                     && let Some(loc) = self.stage.position_of(&element)
                 {
                     let step = self.canvas_step(&element, self.config.nudge_step);
@@ -437,13 +438,13 @@ impl DriftWm {
                     return;
                 };
                 let (rx, ry) = (x.round() as i32, y.round() as i32);
-                match self.focused_element().filter(|e| !e.is_widget()) {
+                match self.focused_element().filter(|e| !e.widget_is_immovable()) {
                     Some(StageWindow::Client(window)) => {
                         // Pinned/fullscreen windows live in screen space — no
                         // canvas position to move (same rule as `msg move`).
                         // Early return here (not a match guard), so the log
                         // still fires before bailing.
-                        if !self.is_canvas_window(&window) {
+                        if !self.is_movable_window(&window) {
                             tracing::info!(
                                 "cannot move a pinned or fullscreen window to a bookmark"
                             );
@@ -452,7 +453,12 @@ impl DriftWm {
                         // The prelude may have just exited fullscreen on this
                         // window, and a fit or fill exit can be settling too; the
                         // shared placement re-aims what that exit still owes.
-                        self.map_window_to_rule_point(&window, rx, ry, true);
+                        // Widgets never activate.
+                        self.map_window_to_rule_point(&window, rx, ry, !window.is_widget());
+                        // Restack for the blur geometry generation, as in `cmd_move`.
+                        if window.is_widget() {
+                            self.enforce_below_windows();
+                        }
                         // The new canvas position is durable — persist the move
                         // on the session-store debounce, like the stand-in arm.
                         self.session_store_mark_dirty();
@@ -470,12 +476,14 @@ impl DriftWm {
                 }
             }
             Action::ZoomIn => {
-                let new_zoom = (self.zoom() * self.config.zoom_step).min(canvas::MAX_ZOOM);
+                let new_zoom =
+                    (self.zoom() * self.config.zoom_step).clamp(self.min_zoom(), canvas::MAX_ZOOM);
                 let new_zoom = canvas::snap_zoom(new_zoom);
                 self.zoom_to_anchored(new_zoom);
             }
             Action::ZoomOut => {
-                let new_zoom = (self.zoom() / self.config.zoom_step).max(self.min_zoom());
+                let new_zoom =
+                    (self.zoom() / self.config.zoom_step).clamp(self.min_zoom(), canvas::MAX_ZOOM);
                 let new_zoom = canvas::snap_zoom(new_zoom);
                 self.zoom_to_anchored(new_zoom);
             }
@@ -724,18 +732,16 @@ impl DriftWm {
             Action::TogglePinToScreen => {
                 self.toggle_pin_to_screen();
             }
+            Action::ToggleDecoration(mode) => {
+                if let Some(window) = self.decoration_toggle_target() {
+                    self.toggle_window_decoration(&window, mode.clone());
+                }
+            }
             Action::ReloadConfig => {
                 self.reload_config();
             }
             Action::ToggleCursorPan => {
-                self.cursor_edge_pan = !self.cursor_edge_pan;
-                if !self.cursor_edge_pan {
-                    // Stop any in-progress pan immediately.
-                    let outputs: Vec<_> = self.space.outputs().cloned().collect();
-                    for o in outputs {
-                        self.clear_edge_pan(&o);
-                    }
-                }
+                self.set_cursor_edge_pan(!self.cursor_edge_pan);
             }
             Action::SetTrackpad(state) => self.set_trackpad(state),
             Action::Quit => {
@@ -785,6 +791,34 @@ impl DriftWm {
             // has no one to tell.
             let _ = self.pin_window(&window);
         }
+    }
+
+    /// The focused window, unless its frame is not ours to change: fit, fill
+    /// and fullscreen windows (or ones queued for it) were sized against the
+    /// current chrome, a widget's chrome is its rule's, a pinned window holds
+    /// its screen spot with no canvas frame to re-measure (a bar could land
+    /// past the screen edge), a window still placing or settling an exit would
+    /// lose the switch or be re-measured, and a move or resize grab re-places its
+    /// cluster from the start on every motion, undoing the neighbours' follow.
+    fn decoration_toggle_target(&self) -> Option<Window> {
+        if self.move_or_resize_grab_is_live() {
+            return None;
+        }
+        self.focused_window().filter(|w| {
+            let Some(s) = w.wl_surface() else {
+                return false;
+            };
+            !w.is_widget()
+                && !self.is_pinned(w)
+                && !self.is_window_fullscreen(w)
+                && !self.stage.is_fit(w)
+                && !self.stage.is_fill(w)
+                && !self.pending_fit.contains(&*s)
+                && !self.pending_fullscreen.contains_key(&*s)
+                && !self.queues_geometry_request(&s)
+                && !self.pending_recenter.contains_key(&s.id())
+                && !crate::state::owes_a_configured_size(w)
+        })
     }
 
     /// Override `[input.trackpad]`'s send-events mode for the rest of the

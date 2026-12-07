@@ -138,6 +138,16 @@ impl Fixture {
         output
     }
 
+    /// [`Fixture::add_output`] seeded the way the udev hotplug arm connects a
+    /// monitor, from [`DriftWm::saved_camera_state`] with no runtime state
+    /// file: the real one belongs to the session running the tests.
+    pub fn hotplug_output(&mut self, n: u8, size: (u16, u16)) -> Output {
+        let saved = self.state().saved_camera_state_over(HashMap::new());
+        let (output, global) = headless::add_output_with_saved(self.state(), n, size, &saved);
+        self.output_globals.insert(output.name(), global);
+        output
+    }
+
     /// [`Fixture::add_output`] at a fractional output scale — `size` stays the
     /// mode in physical pixels, so the logical viewport shrinks by `scale`.
     pub fn add_output_scaled(&mut self, n: u8, size: (u16, u16), scale: f64) -> Output {

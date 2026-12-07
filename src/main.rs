@@ -187,6 +187,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None if backend_name == "udev" => driftwm::session::default_session_path(),
         None => None,
     };
+    data.state_file.dir = state::state_file_dir_for(
+        &backend_name,
+        std::env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .map(std::path::PathBuf::from),
+    );
     data.load_session();
 
     // Initialize backend BEFORE setting WAYLAND_DISPLAY.
@@ -240,10 +246,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => tracing::warn!("IPC server failed to start: {e}"),
     }
 
+    // A nested instance is a window inside another session: exporting its
+    // displays would point that session's services and D-Bus activations at
+    // sockets that go away with the window.
+    let export_to_session = backend_name == "udev";
+
     // Export only session-level vars to systemd and D-Bus. Pass them through
     // Command::env() rather than relying on process env — the policy is "don't
     // touch process env at runtime", so the shell-out gets only what we hand it.
-    {
+    if export_to_session {
         let session_vars = [
             ("WAYLAND_DISPLAY", socket_name.as_str()),
             ("XDG_CURRENT_DESKTOP", driftly::DESKTOP),
@@ -310,29 +321,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     // After WAYLAND_DISPLAY is set so satellite can connect as a Wayland client.
-    xwayland::setup(&mut data);
+    xwayland::setup(&mut data, export_to_session);
 
     // Auto-reap children. Must run after backend init — libseat uses
     // waitpid() during session setup.
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
 
-    // Defer autostart so the event loop is running first — GTK apps (swaync)
-    // need Wayland event processing before they connect.
+    // Defer startup launches so the event loop is running first — GTK apps
+    // (swaync) need Wayland event processing before they connect. Restored
+    // relaunches also need `DISPLAY` in `child_env`, which is set by now.
     let autostart = data.autostart.clone();
-    if !autostart.is_empty() {
-        event_loop.handle().insert_source(
-            smithay::reexports::calloop::timer::Timer::from_duration(
-                std::time::Duration::from_millis(100),
-            ),
-            move |_, _, data: &mut DriftWm| {
-                for cmd in &autostart {
-                    tracing::info!("Autostart: {cmd}");
-                    state::spawn_command(cmd, &data.config.child_env);
-                }
-                smithay::reexports::calloop::timer::TimeoutAction::Drop
-            },
-        )?;
-    }
+    event_loop.handle().insert_source(
+        smithay::reexports::calloop::timer::Timer::from_duration(std::time::Duration::from_millis(
+            100,
+        )),
+        move |_, _, data: &mut DriftWm| {
+            data.start_restored_relaunches();
+            for cmd in &autostart {
+                tracing::info!("Autostart: {cmd}");
+                state::spawn_command(cmd, &data.config.child_env);
+            }
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        },
+    )?;
 
     tracing::info!("Starting event loop — launch apps with: WAYLAND_DISPLAY={socket_name} <app>");
     let run_result = event_loop.run(None, &mut data, |data| {
@@ -356,7 +367,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // stopped the loop has already dispatched whatever client disconnects came
     // with it, so a rebuild would serialize a drained stage over a good file
     // (see `DriftWm::session_store_mark_dirty`).
-    state::remove_state_file();
+    data.remove_state_file();
 
     run_result?;
     Ok(())

@@ -1,3 +1,5 @@
+use std::fmt::Display;
+use std::hash::Hash;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -8,20 +10,19 @@ use std::time::{Duration, Instant};
 
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction};
-use smithay::reexports::wayland_server::Resource;
-use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Size};
+use smithay::utils::{Logical, Point, Rectangle, Size};
 use smithay::wayland::seat::WaylandFocus;
 
-use crate::decorations::DecorationKey;
-use crate::state::{DriftWm, NavZoom, RevealPan, StageWindow, SuspendedId};
+use crate::state::{DriftWm, NavZoom, RelaunchCommand, RevealPan, StageWindow, SuspendedId};
+use driftwm::config::{Config, ContextBindings, ModKey};
 use driftwm::window_ext::WindowExt;
 
 pub mod client;
 pub mod protocol;
 
 use self::protocol::{
-    Event, OutputInfo, Reply, Request, Response, ScreenshotTarget, StateInfo, WindowSelector,
-    socket_path,
+    BindingInfo, BindingsInfo, CanvasPoint, Event, OutputInfo, RelaunchCommandInfo, Reply, Request,
+    Response, ScreenshotTarget, StateInfo, WindowSelector, socket_path,
 };
 
 /// Reject a command line longer than this (without a newline) — bounds the
@@ -273,6 +274,7 @@ pub(crate) fn dispatch(request: Request, state: &mut DriftWm) -> Reply {
         Request::Layout { short } => cmd_layout(short, state),
         Request::Cursor => cmd_cursor(state),
         Request::State => Ok(cmd_state(state)),
+        Request::Bindings => Ok(Response::Bindings(bindings_info(&state.config))),
         Request::DebugCounters => Ok(Response::DebugCounters(state.debug_counters())),
         // Handled in serve_connection, which has the raw stream Subscribe needs.
         Request::Subscribe => unreachable!("Subscribe is handled before dispatch"),
@@ -285,6 +287,13 @@ pub(crate) fn dispatch(request: Request, state: &mut DriftWm) -> Reply {
         Request::Close(sel) => cmd_close(sel, state),
         Request::Suspend(sel) => cmd_suspend(sel, state),
         Request::Relaunch(sel) => cmd_relaunch(sel, state),
+        Request::RelaunchCommand {
+            window,
+            pids,
+            command,
+            label,
+            clear,
+        } => cmd_relaunch_command(window, &pids, command, label, clear, state),
         Request::Action(spec) => cmd_action(&spec, state),
         Request::Bookmark { name, to, delete } => cmd_bookmark(name, to, delete, state),
         Request::Screenshot {
@@ -309,6 +318,8 @@ fn is_mutating(request: &Request) -> bool {
             | Request::Suspend(_)
             | Request::Relaunch(_)
             | Request::Action(_)
+            | Request::RelaunchCommand { command: Some(_), .. }
+            | Request::RelaunchCommand { clear: true, .. }
             // Setting or deleting a bookmark can flip an active-bookmark incumbent
             // without moving the camera; the per-frame refresh needs a render to
             // pick it up. Bare get/list (no `to`, no `delete`) stays a pure query.
@@ -391,15 +402,22 @@ fn cmd_cursor(state: &mut DriftWm) -> Reply {
         let os = crate::state::output_state(&output);
         (os.camera, os.zoom, os.layout_position)
     };
-    let screen = if state.session_lock.is_locked() {
-        location
+    let (screen, canvas) = if state.session_lock.is_locked() {
+        (location, None)
     } else {
-        driftwm::canvas::canvas_to_screen(driftwm::canvas::CanvasPos(location), camera, zoom).0
+        (
+            driftwm::canvas::canvas_to_screen(driftwm::canvas::CanvasPos(location), camera, zoom).0,
+            Some(CanvasPoint {
+                x: location.x,
+                y: -location.y,
+            }),
+        )
     };
     Ok(Response::Cursor {
         x: origin.x as f64 + screen.x,
         y: origin.y as f64 + screen.y,
         output: output.name(),
+        canvas,
     })
 }
 
@@ -435,6 +453,59 @@ fn layout_code(layout_list: &str, index: usize) -> Option<String> {
         .map(str::trim)
         .filter(|code| !code.is_empty())
         .map(str::to_owned)
+}
+
+fn bindings_info(config: &Config) -> BindingsInfo {
+    fn sorted(mut list: Vec<BindingInfo>) -> Vec<BindingInfo> {
+        list.sort_by(|a, b| (&a.trigger, &a.context).cmp(&(&b.trigger, &b.context)));
+        list
+    }
+    fn binding(trigger: String, context: Option<&str>, action: String) -> BindingInfo {
+        BindingInfo {
+            trigger,
+            context: context.map(str::to_owned),
+            action,
+        }
+    }
+    fn by_context<K: Display + Eq + Hash, V: Display>(
+        bindings: &ContextBindings<K, V>,
+    ) -> Vec<BindingInfo> {
+        [
+            (&bindings.anywhere, None),
+            (&bindings.on_window, Some("on-window")),
+            (&bindings.on_canvas, Some("on-canvas")),
+        ]
+        .into_iter()
+        .flat_map(|(map, context)| {
+            map.iter().map(move |(trigger, action)| {
+                binding(trigger.to_string(), context, action.to_string())
+            })
+        })
+        .collect()
+    }
+
+    let keys = config
+        .iter_key_bindings()
+        .map(|(combo, action)| binding(combo.to_string(), None, action.to_string()))
+        .collect();
+    let taps = config
+        .iter_tap_bindings()
+        .map(|(mods, action)| binding(mods.to_string(), None, action.to_string()))
+        .collect();
+
+    BindingsInfo {
+        mod_key: match config.mod_key {
+            ModKey::Alt => "alt",
+            ModKey::Super => "super",
+            ModKey::Mod3 => "mod3",
+        }
+        .to_owned(),
+        keys: sorted(keys),
+        taps: sorted(taps),
+        mouse: sorted(by_context(&config.mouse)),
+        gestures: sorted(by_context(&config.gestures)),
+        touch: sorted(by_context(&config.touch_gestures)),
+    }
 }
 
 fn cmd_state(state: &mut DriftWm) -> Response {
@@ -738,6 +809,9 @@ fn cmd_move(window: Option<WindowSelector>, to: Option<(i32, i32)>, state: &mut 
     };
     match to {
         None => {
+            if not_on_screen_yet(state, &window) {
+                return Err("this window is not on screen yet".to_string());
+            }
             // Committed geometry, matching what `msg state` and the state file
             // derive a position from, so the two can't disagree mid-settle.
             let size = window.geometry().size;
@@ -769,9 +843,8 @@ fn cmd_move(window: Option<WindowSelector>, to: Option<(i32, i32)>, state: &mut 
             let activate = state.focused_window().as_ref() == Some(&window) && !window.is_widget();
             state.map_window_to_rule_point(&window, x, y, activate);
             state.pointer_follows(&window);
-            // `stage.map` always raises and nothing re-asserts stacking until
-            // the next raise. The render buckets keep a widget painted below
-            // windows either way, but the input hit-tests walk raw stage order.
+            // The restack bumps the blur geometry generation, which frosted
+            // windows over the widget's old and new rect sample.
             if window.is_widget() {
                 state.enforce_below_windows();
             }
@@ -796,6 +869,11 @@ fn cmd_resize(
     let chrome = state.reported_chrome(&element);
 
     let Some((width, height)) = to else {
+        if let StageWindow::Client(window) = &element
+            && not_on_screen_yet(state, window)
+        {
+            return Err("this window is not on screen yet".to_string());
+        }
         // Committed size, matching what `msg state` and the state file report,
         // so the two can't disagree mid-settle.
         let size = chrome.frame_size(driftwm::stage::StageElement::size(&element));
@@ -809,13 +887,14 @@ fn cmd_resize(
         return Err("size must be positive".to_string());
     }
     check_size(width, height)?;
-    // A pinned window renders at its pin, a fullscreen one fills its output, and
-    // one held back for a deferred adopt is about to be replaced — none of them
-    // hold a canvas rect a resize could write.
-    if !state.is_canvas_window(&element) {
+    // A pinned window renders at its pin, a fullscreen one fills its output, an
+    // immovable widget is nailed to the canvas, and one held back for a deferred
+    // adopt is about to be replaced — none of them hold a canvas rect a resize
+    // could write.
+    if !state.is_movable_window(&element) {
         return Err(
-            "this window has no canvas size to set: it is pinned, fullscreen, a widget, or not \
-             on screen yet"
+            "this window has no canvas size to set: it is pinned, fullscreen, an immovable \
+             widget, or not on screen yet"
                 .into(),
         );
     }
@@ -940,8 +1019,7 @@ fn cmd_pin(window: Option<WindowSelector>, value: Option<bool>, state: &mut Drif
         // selector can reach any window. Widgets never activate.
         let activate = state.focused_window().as_ref() == Some(&window) && !window.is_widget();
         state.unpin_window(&window, activate);
-        // `stage.map` always raises; the render buckets keep a widget painted
-        // below windows either way, but the input hit-tests walk raw stage order.
+        // The restack bumps the blur geometry generation (see `cmd_move`).
         if window.is_widget() {
             state.enforce_below_windows();
         }
@@ -970,10 +1048,10 @@ fn cmd_close(sel: Option<WindowSelector>, state: &mut DriftWm) -> Reply {
     }
 }
 
-/// Suspend a window by selector: focus it (without moving the camera) if it
-/// isn't already focused, then run it through the `suspend-window` action
-/// path — the same one a keybinding hits, so fullscreen/pin handling and mark
-/// bookkeeping stay in one place.
+/// Suspend the window a selector names (the focused one when `None`) without
+/// touching focus, so it works whatever holds the keyboard, a lock or an
+/// exclusive layer included, and ends no fullscreen but the target's own. A
+/// window driftwm cannot relaunch is closed instead, still with an Ok reply.
 fn cmd_suspend(sel: Option<WindowSelector>, state: &mut DriftWm) -> Reply {
     let window = match window_by_selector(state, sel.as_ref()) {
         Ok(window) => window,
@@ -992,28 +1070,23 @@ fn cmd_suspend(sel: Option<WindowSelector>, state: &mut DriftWm) -> Reply {
     if window.parent_surface().is_some() || window.is_modal() {
         return Err("cannot suspend a dialog".to_string());
     }
-    // A window with an open modal child is ineligible too — raise_and_focus
-    // would silently redirect to the child instead.
+    // A window with an open modal child is ineligible too, as for the binding,
+    // whose focus would sit on the child.
     if state.topmost_modal_child(&window).is_some() {
         return Err("window has an open modal dialog".to_string());
     }
-    // A window still held back for a deferred adopt cannot take the keyboard, so
-    // the action's focus-resolved target would be somebody else's window. It is
-    // never fullscreen or pinned while hidden (both are withheld for the
-    // duration), so the plain suspend is the whole of what the action would do.
-    if state.hidden_by_deferred_adopt(&window) {
-        state.suspend_window(&window, None);
-        return Ok(Response::Ok);
-    }
     // A window whose placement is still to come has only a provisional size and
-    // position to make a stand-in from.
-    if not_on_screen_yet(state, &window) {
+    // position to make a stand-in from. One held back for a deferred adopt is
+    // the exception: it already has the slot its stand-in takes over.
+    if !state.hidden_by_deferred_adopt(&window) && not_on_screen_yet(state, &window) {
         return Err("this window is not on screen yet".to_string());
     }
-    if state.focused_window().as_ref() != Some(&window) {
-        state.raise_and_focus(&window, SERIAL_COUNTER.next_serial());
-    }
-    cmd_action("suspend-window", state)
+    // Captured before `suspend_window` exits the fullscreen: until the client
+    // acks the exit it reports the fullscreen size, which the stand-in would
+    // otherwise take.
+    let restore_rect = state.fullscreen_restore_rect(&window);
+    state.suspend_window(&window, restore_rect);
+    Ok(Response::Ok)
 }
 
 /// Relaunch a suspended window by selector (the focused stand-in when `None`).
@@ -1030,6 +1103,110 @@ fn cmd_relaunch(sel: Option<WindowSelector>, state: &mut DriftWm) -> Reply {
         let name = name.unwrap_or_else(|| "the app".to_string());
         Err(format!("{name} is no longer installed"))
     }
+}
+
+enum RelaunchTarget {
+    Live(smithay::desktop::Window),
+    Suspended(std::rc::Rc<crate::state::SuspendedWindow>),
+}
+
+/// Get, set, or clear a window's relaunch command; target resolution is
+/// documented on [`Request::RelaunchCommand`].
+fn cmd_relaunch_command(
+    sel: Option<WindowSelector>,
+    pids: &[u32],
+    command: Option<Vec<String>>,
+    label: Option<String>,
+    clear: bool,
+    state: &mut DriftWm,
+) -> Reply {
+    // A blank label is no label, so `{"label":"","clear":true}` still clears.
+    let label = label.filter(|label| !label.trim().is_empty());
+    if label.is_some() && command.is_none() {
+        return Err("a label needs a command".to_string());
+    }
+    let command = match command {
+        Some(argv) => Some(RelaunchCommand::new(argv, label).ok_or("relaunch command is empty")?),
+        None => None,
+    };
+    let target = if sel.is_some() {
+        match window_by_selector(state, sel.as_ref()) {
+            Ok(window) => RelaunchTarget::Live(window),
+            Err(e) => suspended_by_selector(state, sel.as_ref())
+                .and_then(|id| state.find_suspended(id))
+                .map(RelaunchTarget::Suspended)
+                .ok_or(e)?,
+        }
+    } else {
+        let owned = |pid: u32| -> Vec<smithay::desktop::Window> {
+            state
+                .stage
+                .windows()
+                .filter_map(|w| w.client())
+                .filter(|w| {
+                    w.wl_surface()
+                        .is_some_and(|s| state.client_pid(&s) == Some(pid))
+                })
+                .cloned()
+                .collect()
+        };
+        let Some((pid, windows)) = pids
+            .iter()
+            .map(|&pid| (pid, owned(pid)))
+            .find(|(_, windows)| !windows.is_empty())
+        else {
+            return Err("no window owned by this process or its ancestors".to_string());
+        };
+        // The nearest process with any window decides, even when none of them
+        // can become a stand-in: walking on would land on the window of
+        // whatever launched it, e.g. the terminal a widget was started from.
+        // Dialogs don't count, so an app with one open still resolves to its
+        // main window.
+        let mut eligible: Vec<_> = windows
+            .into_iter()
+            .filter(|w| !w.is_widget() && w.parent_surface().is_none() && !w.is_modal())
+            .collect();
+        match eligible.len() {
+            0 => {
+                return Err(format!(
+                    "process {pid} owns no window that can be suspended; pick one with --id"
+                ));
+            }
+            1 => RelaunchTarget::Live(eligible.remove(0)),
+            n => {
+                return Err(format!(
+                    "process {pid} owns {n} windows; pick one with --id"
+                ));
+            }
+        }
+    };
+
+    let update = clear || command.is_some();
+    match target {
+        RelaunchTarget::Live(window) => {
+            if update {
+                RelaunchCommand::set(&window, command);
+            } else {
+                return Ok(relaunch_command_reply(RelaunchCommand::get(&window)));
+            }
+        }
+        RelaunchTarget::Suspended(s) => {
+            if update {
+                *s.relaunch_command.borrow_mut() = command;
+            } else {
+                return Ok(relaunch_command_reply(s.relaunch_command.borrow().clone()));
+            }
+        }
+    }
+    state.session_store_mark_dirty();
+    Ok(Response::Ok)
+}
+
+fn relaunch_command_reply(command: Option<RelaunchCommand>) -> Response {
+    Response::RelaunchCommand(command.map(|command| RelaunchCommandInfo {
+        command: command.argv().to_vec(),
+        label: command.label().map(String::from),
+    }))
 }
 
 /// Capture a screenshot synchronously to `path`.
@@ -1191,9 +1368,9 @@ pub(crate) fn resolve_screenshot_region(
     }
 }
 
-/// A window's full visual extent on the canvas: content padded by the title bar
-/// (above), border, and shadow radius — must match what `compose_capture_elements`
-/// draws. `None` if the window has no location or zero size.
+/// A window's full visual extent on the canvas: its content plus everything its
+/// chrome paints around it, resolved the way `compose_capture_elements` draws
+/// it. `None` if the window has no location or zero size.
 fn window_visual_rect(
     state: &DriftWm,
     window: &smithay::desktop::Window,
@@ -1204,43 +1381,9 @@ fn window_visual_rect(
         return None;
     }
     let wl_surface = window.wl_surface()?;
-
-    let is_fullscreen = state.stage.is_fullscreen(window);
-    let has_ssd = !is_fullscreen
-        && state
-            .decorations
-            .contains_key(&DecorationKey::Surface(wl_surface.id()));
-    let applied = driftwm::config::applied_rule(&wl_surface);
-    let mode = driftwm::config::effective_decoration_mode(
-        applied.as_ref().and_then(|r| r.decoration.as_ref()),
-        &state.config.decorations.default_mode,
-    );
-    let bw = if is_fullscreen {
-        0
-    } else {
-        driftwm::config::effective_border_width(applied.as_ref(), mode, &state.config.decorations)
-    };
-    let shadow = !is_fullscreen
-        && driftwm::config::effective_shadow_enabled(
-            applied.as_ref(),
-            mode,
-            &state.config.decorations,
-        );
-    let bar = if has_ssd {
-        state.config.decorations.title_bar_height
-    } else {
-        0
-    };
-    let pad = if shadow {
-        driftwm::config::DecorationConfig::SHADOW_RADIUS.ceil() as i32
-    } else {
-        0
-    };
-    let edge = bw + pad;
-    Some(Rectangle::new(
-        Point::<i32, Logical>::from((loc.x - edge, loc.y - bar - edge)),
-        Size::<i32, Logical>::from((size.w + 2 * edge, size.h + bar + 2 * edge)),
-    ))
+    let chrome =
+        crate::render::WindowChrome::resolve(state, &wl_surface, state.stage.is_fullscreen(window));
+    Some(chrome.reach_around(Rectangle::new(loc, size)))
 }
 
 /// A `SnapRect` (f64 canvas bounds) as an integer `Rectangle`, for framing a

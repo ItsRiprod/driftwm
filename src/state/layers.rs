@@ -6,6 +6,8 @@
 //! Also home to [`CanvasLayer`] — a layer surface pinned to a canvas position
 //! by rule instead of anchored through a LayerMap.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle};
@@ -51,6 +53,93 @@ fn anchored_shift(slack: i32, near: bool, far: bool) -> i32 {
         (false, true) => slack,
         _ => slack / 2,
     }
+}
+
+/// Whether `layer` has a buffer. smithay sets the committed `last_acked` on
+/// every commit that leaves the surface with a buffer and clears it on every
+/// commit that leaves it without one, so it tracks the buffer exactly.
+pub(crate) fn layer_is_mapped(layer: &smithay::desktop::LayerSurface) -> bool {
+    layer.cached_state().last_acked.is_some()
+}
+
+/// [`layer_is_mapped`] as [`layer_just_mapped`] saw it: smithay merges a commit
+/// into the layer's state before the commit handler runs, and a hide resets the
+/// role to look like one that never mapped.
+#[derive(Default)]
+struct LayerWasMapped {
+    at_last_commit: AtomicBool,
+    since_role_created: AtomicBool,
+}
+
+/// Whether the commit being handled mapped `layer`: its first buffer, or the
+/// first after a hide. Each call records the state the next one compares
+/// against and [`layer_counts_for_exclusive_focus`] reads, so it has to see every
+/// commit of the layer. A child surface's commit leaves the layer's state alone and
+/// never reads as a map.
+pub(crate) fn layer_just_mapped(layer: &smithay::desktop::LayerSurface) -> bool {
+    let mapped = layer_is_mapped(layer);
+    let was_mapped = smithay::wayland::compositor::with_states(layer.wl_surface(), |states| {
+        states
+            .data_map
+            .insert_if_missing_threadsafe(LayerWasMapped::default);
+        let record = states.data_map.get::<LayerWasMapped>().unwrap();
+        record
+            .since_role_created
+            .fetch_or(mapped, Ordering::Relaxed);
+        record.at_last_commit.swap(mapped, Ordering::Relaxed)
+    });
+    mapped && !was_mapped
+}
+
+/// Whether `layer` can hold the keyboard exclusively: it has a buffer, or its
+/// role has never had one. A launcher takes the keyboard from its first commit,
+/// before its first frame, while a layer hidden after mapping waits for its next
+/// map; smithay leaves the two looking the same, so the record tells them apart.
+pub(crate) fn layer_counts_for_exclusive_focus(layer: &smithay::desktop::LayerSurface) -> bool {
+    layer_is_mapped(layer) || layer_never_mapped(layer)
+}
+
+fn layer_never_mapped(layer: &smithay::desktop::LayerSurface) -> bool {
+    smithay::wayland::compositor::with_states(layer.wl_surface(), |states| {
+        !states
+            .data_map
+            .get::<LayerWasMapped>()
+            .is_some_and(|record| record.since_role_created.load(Ordering::Relaxed))
+    })
+}
+
+/// Forget what earlier roles on `surface` mapped, so a new role counts as never
+/// mapped even if the last one only hid.
+pub(crate) fn reset_layer_map_record(surface: &WlSurface) {
+    smithay::wayland::compositor::with_states(surface, |states| {
+        if let Some(record) = states.data_map.get::<LayerWasMapped>() {
+            record.at_last_commit.store(false, Ordering::Relaxed);
+            record.since_role_created.store(false, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Whether `surface`'s layer role has yet to be sent its initial configure. A
+/// surface with no layer role, such as a layer's popup, owes none.
+pub(crate) fn layer_owes_initial_configure(surface: &WlSurface) -> bool {
+    smithay::wayland::compositor::with_states(surface, |states| {
+        states
+            .data_map
+            .get::<smithay::wayland::shell::wlr_layer::LayerSurfaceData>()
+            .is_some_and(|data| !data.lock().unwrap().initial_configure_sent)
+    })
+}
+
+/// Whether `layer` has yet to make the initial commit a configure answers. Its
+/// committed state is then smithay's default, zero size and no anchors, which
+/// no client commit can produce (a zero size needs both anchors of its axis,
+/// and smithay rejects the rest). That holds before a role's first commit,
+/// after a role is destroyed and re-created, and after a commit that removes
+/// the buffer, which smithay answers by resetting the role. No commit seen in
+/// that state, the unmapping one or a child surface's, is owed a configure.
+pub(crate) fn layer_awaits_initial_commit(layer: &smithay::desktop::LayerSurface) -> bool {
+    let state = layer.cached_state();
+    state.size.w == 0 && state.size.h == 0 && state.anchor.is_empty()
 }
 
 /// A layer surface pinned to a canvas position instead of being anchored
@@ -182,24 +271,36 @@ impl DriftWm {
         indices.into_iter().map(|(_, idx)| idx).collect()
     }
 
+    /// The layer surface, canvas or screen-space, whose own `wl_surface` is
+    /// `surface`; a subsurface or popup of a layer finds nothing.
+    pub(crate) fn find_layer(&self, surface: &WlSurface) -> Option<smithay::desktop::LayerSurface> {
+        if let Some(cl) = self
+            .canvas_layers
+            .iter()
+            .find(|cl| cl.surface.wl_surface() == surface)
+        {
+            return Some(cl.surface.clone());
+        }
+        self.space.outputs().find_map(|output| {
+            smithay::desktop::layer_map_for_output(output)
+                .layers()
+                .find(|l| l.wl_surface() == surface)
+                .cloned()
+        })
+    }
+
+    /// The keyboard interactivity `surface` asks for, `None` if it is no
+    /// layer. An unmapped layer asks for no keyboard.
     pub(crate) fn layer_interactivity(
         &self,
         surface: &WlSurface,
     ) -> Option<smithay::wayland::shell::wlr_layer::KeyboardInteractivity> {
-        for cl in &self.canvas_layers {
-            if cl.surface.wl_surface() == surface {
-                return Some(cl.surface.cached_state().keyboard_interactivity);
-            }
-        }
-        for output in self.space.outputs() {
-            let map = smithay::desktop::layer_map_for_output(output);
-            for l in map.layers() {
-                if l.wl_surface() == surface {
-                    return Some(l.cached_state().keyboard_interactivity);
-                }
-            }
-        }
-        None
+        let layer = self.find_layer(surface)?;
+        Some(if layer_is_mapped(&layer) {
+            layer.cached_state().keyboard_interactivity
+        } else {
+            smithay::wayland::shell::wlr_layer::KeyboardInteractivity::None
+        })
     }
 
     /// Whether `surface` is a screen-space layer that a fullscreen window

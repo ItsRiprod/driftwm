@@ -190,8 +190,8 @@ Tiling (`src/driftly/tiling.rs`, geometry in `driftly_core::tiling`):
   (`requested_element_size`), so a second change made before the client repaints starts from the
   first one's result
 - opening: at a window's first sized commit `tile_opening` runs right after its window rules are
-  resolved. When the window that had the focus at `new_toplevel` (`auto_anchor_snapshot`) tiles and
-  is in a frame, that window is resized to one half and the new one is given the other as a window
+  resolved. When the window that had the focus at `new_toplevel` (`MapPending::anchor`, passed in by
+  `place_if_pending`) tiles and is in a frame, that window is resized to one half and the new one is given the other as a window
   rule `size` and `position` laid over its own rule. driftwm's rule path does the rest: it
   configures the size, waits for the next commit and maps the window centered on the half, so the
   window is never drawn at another place or size. The half is kept in `opening` between the two
@@ -352,12 +352,12 @@ Small hook calls in upstream files; everything else is in new files under `src/d
 | `src/tests/mod.rs` | `mod activation;`, `mod annotations;`, `mod tiling;`, the focus warp, the virtual pointer and the `lua_types` generator tests, each with `#[path]` into `src/driftly/tests/` |
 | `src/tests/client.rs` | binds `zwlr_virtual_pointer_manager_v1`; `create_virtual_pointer` |
 | `src/state/init.rs` | `virtual_pointer::create_global`, the `zwlr_virtual_pointer_v1` global wayvnc needs for input |
-| `src/input/mod.rs` | `on_pointer_motion_absolute` maps a virtual pointer's motion through `virtual_pointer_target` (its own output, or the whole layout) instead of the active output; `native_screen_pos` split out of `event_screen_pos` for it, since a virtual pointer sends the advertised transform's native orientation even where that transform is render-only |
+| `src/input/motion.rs`, `src/input/mod.rs` | `on_pointer_motion_absolute` (`motion.rs`) maps a virtual pointer's motion through `virtual_pointer_target` (its own output, or the whole layout) instead of the active output; `native_screen_pos` split out of `event_screen_pos` (`mod.rs`) for it, since a virtual pointer sends the advertised transform's native orientation even where that transform is render-only |
 | `src/config/mod.rs` | `mod driftly;` with `#[path = "../driftly/config.rs"]`; every load and reload goes through `driftly::load` |
 | `src/config/toml.rs` | the default config path is `driftly.lua`, after `--config` and `DRIFTWM_CONFIG` |
 | `src/state/reload.rs` | a reload goes through `Config::reload_from`, which keeps the running config when the file is missing or broken |
 | `src/state/mod.rs`, `src/state/init.rs` | the `annotations` and `tiling` fields |
-| `src/handlers/compositor.rs` | `tile_opening` after the window rules are resolved; `tiled` joins the cases that raise and focus without `navigate_to_window` |
+| `src/state/map_pending.rs` | `tile_opening` in `place_if_pending` after the window rules are resolved; `tiled` joins the cases that raise and focus without `navigate_to_window` |
 | `src/handlers/xdg_shell.rs` | `tile_closing` in `toplevel_destroyed` |
 | `src/ipc/protocol.rs` | `Request::Annotate`, `Response::Annotations` |
 | `src/ipc/mod.rs` | route `Annotate` to `annotations::ipc::serve`; report a closed connection; `write_reply` and `write_line` made `pub(crate)` |

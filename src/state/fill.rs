@@ -102,7 +102,7 @@ impl DriftWm {
             current,
             &obstacles,
             bounds,
-            self.config.outer_frame_inset(bw),
+            self.config.outer_frame_inset(&output.name(), bw),
             self.config.snap_gap,
             min_size,
             max_size,
@@ -142,7 +142,9 @@ impl DriftWm {
             return;
         };
         // A widget or pinned window has no free canvas space to grow into.
-        if self.is_pinned(window) || config::applied_rule(&wl_surface).is_some_and(|r| r.widget) {
+        if self.is_pinned(window)
+            || config::applied_rule(&wl_surface).is_some_and(|r| r.is_widget())
+        {
             return;
         }
 
@@ -287,10 +289,11 @@ impl DriftWm {
         }
 
         // The stored framing describes the window where the fill left it. Every
-        // ordinary move clears fill outright, but a couple of paths (the
-        // fullscreen restore floor, the `pending_recenter` settle) relocate a
-        // still-filled window — restoring that camera would then aim at canvas
-        // the window has vacated. Position only: a client that resizes itself
+        // ordinary move clears fill outright and a neighbour's push carries
+        // `filled_at` along, but a couple of paths (the fullscreen restore
+        // floor, the `pending_recenter` settle) relocate a still-filled window —
+        // restoring that camera would then aim at canvas the window has
+        // vacated. Position only: a client that resizes itself
         // keeps its fill view, since the restored camera still frames the same
         // canvas region.
         if self.stage.position_of(window) != Some(saved.filled_at) {

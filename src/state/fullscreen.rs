@@ -20,6 +20,28 @@ impl DriftWm {
         self.stage.fullscreen_on(&output.name()).is_some()
     }
 
+    /// True if `window` is currently fullscreen on some output.
+    pub fn is_window_fullscreen<Q>(&self, window: &Q) -> bool
+    where
+        StageWindow: PartialEq<Q>,
+    {
+        self.stage.is_fullscreen(window)
+    }
+
+    /// The fullscreen window on `output`, if any.
+    pub fn fullscreen_window_on(&self, output: &Output) -> Option<Window> {
+        self.stage
+            .fullscreen_on(&output.name())
+            .and_then(|fs| fs.window.client())
+            .cloned()
+    }
+
+    /// The fullscreen window on the active output, if any.
+    pub fn active_fullscreen_window(&self) -> Option<Window> {
+        self.active_output()
+            .and_then(|o| self.fullscreen_window_on(&o))
+    }
+
     /// Resolve which output a window should fullscreen onto. An already-fullscreen
     /// window re-asserting with no requested output stays on its current output;
     /// otherwise a window-rule `output` wins, then the client-requested output,
@@ -62,14 +84,14 @@ impl DriftWm {
         window: &Window,
         target_output: Option<smithay::output::Output>,
     ) {
-        // Widgets (immovable canvas layers) never fullscreen. Pinned windows
+        // Widgets, movable or not, never fullscreen. Pinned windows
         // do: they temporarily unpin into a normal fullscreen and re-pin on
         // exit (saved_pinned), so a PiP video can fill the screen and snap back.
         if window
             .wl_surface()
             .as_ref()
             .and_then(|s| driftwm::config::applied_rule(s))
-            .is_some_and(|r| r.widget)
+            .is_some_and(|r| r.is_widget())
         {
             return;
         }
@@ -277,7 +299,8 @@ impl DriftWm {
         self.update_output_from_camera();
 
         // Make the fullscreen window the keyboard-focus intent (the recompute
-        // still yields to an exclusive layer if one is mapped) and force
+        // still yields to an exclusive layer the fullscreen leaves visible:
+        // an Overlay on this output, or any on another) and force
         // pointer focus below. Without pointer focus, pointer constraints (e.g.
         // game cursor lock) activate on whatever surface had focus before.
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
@@ -348,12 +371,12 @@ impl DriftWm {
             // holding off the transient rect until then. Keep both.
             let origin =
                 crate::input::window_origin_for_surface(self, &wl_surface).unwrap_or_default();
-            let time = crate::input::monotonic_msec();
-            self.dispatch_pointer_motion(
+            let utime = crate::input::monotonic_usec();
+            self.dispatch_compositor_pointer_motion(
                 Some((FocusTarget(wl_surface.into_owned()), origin)),
                 new_pos,
                 serial,
-                time,
+                utime,
             );
             pointer.frame(self);
             self.maybe_activate_pointer_constraint();
@@ -467,6 +490,10 @@ impl DriftWm {
                 );
             }
         }
+
+        // The exit uncovers this output's layers, and an exclusive one among
+        // them takes the keyboard it could not hold while hidden.
+        self.update_keyboard_focus(smithay::utils::SERIAL_COUNTER.next_serial());
     }
 
     /// Restore an output's camera/zoom after fullscreen ends. Drops any

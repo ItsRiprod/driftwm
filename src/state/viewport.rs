@@ -54,17 +54,22 @@ impl DriftWm {
             .map(|o| output_state(&o).zoom)
             .unwrap_or(1.0)
     }
-    /// Zoom the active output, honoring the same fullscreen lock as
+    pub fn set_zoom(&mut self, val: f64) {
+        if let Some(o) = self.active_output() {
+            self.set_zoom_on(&o, val);
+        }
+    }
+
+    /// Zoom `output`, honoring the same fullscreen lock as
     /// [`Self::set_camera_on`]: the parked window fills its output at zoom 1,
     /// so any other zoom shrinks or crops it while the cull still hides
     /// everything behind. `enter_fullscreen` and the exit write output_state
     /// directly to seed and restore the park.
-    pub fn set_zoom(&mut self, val: f64) {
-        if let Some(o) = self.active_output()
-            && !self.is_output_fullscreen(&o)
-        {
-            output_state(&o).zoom = val;
+    pub fn set_zoom_on(&mut self, output: &Output, val: f64) {
+        if self.is_output_fullscreen(output) {
+            return;
         }
+        output_state(output).zoom = val;
     }
     pub fn zoom_target(&self) -> Option<f64> {
         self.active_output()
@@ -75,10 +80,6 @@ impl DriftWm {
             output_state(&o).zoom_target = val;
         }
     }
-    pub fn zoom_animation_anchor(&self) -> Option<super::ZoomAnimationAnchor> {
-        self.active_output()
-            .and_then(|o| output_state(&o).zoom_animation_anchor)
-    }
     pub fn set_zoom_animation_anchor(
         &mut self,
         canvas: Point<f64, Logical>,
@@ -87,11 +88,6 @@ impl DriftWm {
         if let Some(o) = self.active_output() {
             output_state(&o).zoom_animation_anchor =
                 Some(super::ZoomAnimationAnchor { canvas, screen });
-        }
-    }
-    pub fn clear_zoom_animation_anchor(&mut self) {
-        if let Some(o) = self.active_output() {
-            output_state(&o).zoom_animation_anchor = None;
         }
     }
     pub fn overview_return(&self) -> Option<(Point<f64, Logical>, f64)> {
@@ -121,23 +117,9 @@ impl DriftWm {
             output_state(&o).last_scroll_pan = val;
         }
     }
-    pub fn panning(&self) -> bool {
-        self.active_output()
-            .is_some_and(|o| output_state(&o).panning)
-    }
     pub fn set_panning(&mut self, val: bool) {
         if let Some(o) = self.active_output() {
             output_state(&o).panning = val;
-        }
-    }
-    pub fn last_frame_instant(&self) -> Instant {
-        self.active_output()
-            .map(|o| output_state(&o).last_frame_instant)
-            .unwrap_or_else(Instant::now)
-    }
-    pub fn set_last_frame_instant(&mut self, val: Instant) {
-        if let Some(o) = self.active_output() {
-            output_state(&o).last_frame_instant = val;
         }
     }
 
@@ -222,7 +204,7 @@ impl DriftWm {
         // zoom. `frame` carries both borders and the inset subtracts one, so the
         // frame's outer edge lands at `outer_gap - border` from the usable edge
         // and the bar/content edge at `outer_gap` — the edge fill produces.
-        let inset = self.config.outer_frame_inset(chrome.border) * zoom;
+        let inset = self.config.outer_frame_inset(&output.name(), chrome.border) * zoom;
         let placed = [
             (pull_x, usable.loc.x, usable.size.w, frame.w, center.x),
             (pull_y, usable.loc.y, usable.size.h, frame.h, center.y),

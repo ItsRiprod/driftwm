@@ -14,30 +14,55 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1;
 
 use crate::state::{PickTarget, StageWindow};
 
-use super::{Fixture, give_ssd, map_window, window_by_app_id};
+use super::client::ClientId;
+use super::input_backend::{
+    FakeDevice, click, key_press, key_release, pointer_to, press, release, trackpad_scroll,
+};
+use super::{Fixture, config, give_ssd, map_window, settle, window_by_app_id};
 
-/// Feature armed with a 0.5 threshold; a client window path needs no SSD.
+/// The evdev code `key_press` reports Alt as, the modifier of the default
+/// `alt+left` move binding.
+const KEY_LEFTALT: u32 = 56;
+
+/// Feature armed with a 0.5 threshold.
 fn config_pick() -> Config {
-    Config::from_toml(
+    config(
         r#"
         [zoom]
         interact_min = 0.5
     "#,
     )
-    .unwrap()
 }
 
-/// As `config_pick`, plus server decorations so a stand-in's chrome resolves.
-fn config_pick_ssd() -> Config {
-    Config::from_toml(
+/// As `config_pick`, plus a `widget = "movable"` rule and a `widget = true` one.
+fn config_pick_widgets() -> Config {
+    config(
         r#"
         [zoom]
         interact_min = 0.5
-        [decorations]
-        default_mode = "server"
+        [[window_rules]]
+        app_id = "movable"
+        widget = "movable"
+        [[window_rules]]
+        app_id = "nailed"
+        widget = true
     "#,
     )
-    .unwrap()
+}
+
+/// [`map_client_at`] for a 400×300 window that also hands back its client, so
+/// a scenario can read what the client received.
+fn map_client_with_id_at(
+    f: &mut Fixture,
+    app_id: &str,
+    pos: (i32, i32),
+) -> (ClientId, smithay::desktop::Window) {
+    let id = f.add_client();
+    map_window(f, id, app_id, (400, 300));
+    let window = window_by_app_id(f, app_id).unwrap();
+    f.state()
+        .map_window(StageWindow::Client(window.clone()), Point::from(pos), false);
+    (id, window)
 }
 
 /// Map a client and park it at a known canvas position, so a body point is
@@ -119,17 +144,14 @@ fn below_threshold_press_over_window_arms() {
 /// still moves a single window: the press is not consumed and nothing is armed.
 #[test]
 fn held_modifier_binding_defers_to_bindings() {
-    let mut f = Fixture::with_config(
-        Config::from_toml(
-            r#"
+    let mut f = Fixture::with_config(config(
+        r#"
             [zoom]
             interact_min = 0.5
             [mouse.anywhere]
             "super+left" = "move-window"
         "#,
-        )
-        .unwrap(),
-    );
+    ));
     f.add_output(1, (1920, 1080));
     let _window = map_client_at(&mut f, "w", (400, 300), (500, 400));
     f.state().set_zoom(0.3);
@@ -152,7 +174,7 @@ fn held_modifier_binding_defers_to_bindings() {
 /// pick — the `×` is bypassed, so the stand-in is not dismissed.
 #[test]
 fn stand_in_press_arms_and_bypasses_close_button() {
-    let mut f = Fixture::with_config(config_pick_ssd());
+    let mut f = Fixture::with_config(config_pick());
     f.add_output(1, (1920, 1080));
     let sid = f.state().insert_suspended_for_test(
         1,
@@ -195,7 +217,7 @@ fn stand_in_press_bypasses_relaunch_label() {
         "[Desktop Entry]\nType=Application\nName=S\nExec=s\n",
     )
     .unwrap();
-    let mut f = Fixture::with_config(config_pick_ssd());
+    let mut f = Fixture::with_config(config_pick());
     f.add_output(1, (1920, 1080));
     f.state().desktop_entry_cache = Some(driftwm::desktop_entry::DesktopEntryCache::new(vec![
         tmp.path().to_path_buf(),
@@ -375,7 +397,7 @@ fn resolve_drops_on_different_output() {
 /// between press and release (gesture, edge-pan) owns the interaction.
 #[test]
 fn resolve_drops_while_grabbed() {
-    let mut f = Fixture::with_config(config_pick_ssd());
+    let mut f = Fixture::with_config(config_pick());
     f.add_output(1, (1920, 1080));
     let sid = f.state().insert_suspended_for_test(
         1,
@@ -466,18 +488,15 @@ fn focus_suppressed_over_window_in_pick_mode() {
 /// interactive and still receives pointer focus in pick mode.
 #[test]
 fn focus_reaches_canvas_content_in_pick_mode() {
-    let mut f = Fixture::with_config(
-        Config::from_toml(
-            r#"
+    let mut f = Fixture::with_config(config(
+        r#"
             [zoom]
             interact_min = 0.5
             [[window_rules]]
             app_id = "widget"
             position = [100, 100]
         "#,
-        )
-        .unwrap(),
-    );
+    ));
     f.add_output(1, (1920, 1080));
     let id = f.add_client();
 
@@ -518,7 +537,7 @@ fn focus_reaches_canvas_content_in_pick_mode() {
 /// press behaves as above-threshold and focus is not suppressed.
 #[test]
 fn zero_disables_pick_mode() {
-    let mut f = Fixture::with_config(Config::from_toml("[zoom]\ninteract_min = 0.0\n").unwrap());
+    let mut f = Fixture::with_config(config("[zoom]\ninteract_min = 0.0\n"));
     f.add_output(1, (1920, 1080));
     let _window = map_client_at(&mut f, "w", (400, 300), (500, 400));
     f.state().set_zoom(0.001);
@@ -550,7 +569,7 @@ fn zero_disables_pick_mode() {
 /// move, or a fit — and the affordance shows the Pointer cursor there.
 #[test]
 fn chrome_below_threshold_is_one_pick_target() {
-    let mut f = Fixture::with_config(config_pick_ssd());
+    let mut f = Fixture::with_config(config_pick());
     f.add_output(1, (1920, 1080));
     let window = map_client_at(&mut f, "w", (400, 300), (500, 400));
     give_ssd(&mut f, &window);
@@ -592,7 +611,7 @@ fn chrome_below_threshold_is_one_pick_target() {
 /// `try_pick_button` does not consume it.
 #[test]
 fn chrome_above_threshold_is_not_a_pick() {
-    let mut f = Fixture::with_config(config_pick_ssd());
+    let mut f = Fixture::with_config(config_pick());
     f.add_output(1, (1920, 1080));
     let window = map_client_at(&mut f, "w", (400, 300), (500, 400));
     give_ssd(&mut f, &window);
@@ -689,18 +708,15 @@ fn non_left_press_is_swallowed_without_arming() {
 /// target so its scroll path is untouched.
 #[test]
 fn scroll_fallback_gate_hits_windows_not_widgets() {
-    let mut f = Fixture::with_config(
-        Config::from_toml(
-            r#"
+    let mut f = Fixture::with_config(config(
+        r#"
             [zoom]
             interact_min = 0.5
             [[window_rules]]
             app_id = "widget"
             position = [100, 100]
         "#,
-        )
-        .unwrap(),
-    );
+    ));
     f.add_output(1, (1920, 1080));
     let _window = map_client_at(&mut f, "w", (400, 300), (2000, 400));
 
@@ -757,6 +773,101 @@ fn scroll_fallback_gate_hits_windows_not_widgets() {
             Some(MouseAction::PanViewport)
         ),
         "the OnCanvas fallback pans"
+    );
+}
+
+/// A widget window is no pick target, a movable one included: it stays
+/// interactive below the threshold, like a canvas layer.
+#[test]
+fn widget_windows_are_not_pick_targets() {
+    let mut f = Fixture::with_config(config_pick_widgets());
+    f.add_output(1, (1920, 1080));
+    map_client_with_id_at(&mut f, "movable", (500, 400));
+    map_client_with_id_at(&mut f, "nailed", (1500, 400));
+    f.state().set_zoom(0.3);
+
+    assert!(
+        f.state().pick_target_under(pt(700.0, 550.0)).is_none(),
+        "a movable widget is not a pick target"
+    );
+    assert!(
+        f.state().pick_target_under(pt(1700.0, 550.0)).is_none(),
+        "an immovable widget is not a pick target"
+    );
+}
+
+/// A click on a movable widget below the threshold reaches the widget and
+/// leaves the camera alone — no pick swallows it and flies to the widget.
+#[test]
+fn a_click_on_a_movable_widget_below_threshold_reaches_it() {
+    let mut f = Fixture::with_config(config_pick_widgets());
+    f.add_output(1, (1920, 1080));
+    let (id, _widget) = map_client_with_id_at(&mut f, "movable", (500, 400));
+    f.state().set_zoom(0.3);
+    clear_targets(&mut f);
+    let view = (f.state().camera(), f.state().zoom());
+
+    click(&mut f, &FakeDevice::mouse(), pt(700.0, 550.0), BTN_LEFT);
+    settle(&mut f);
+
+    f.double_roundtrip(id);
+    assert_eq!(
+        f.client(id).state.pointer_buttons,
+        vec![(BTN_LEFT, 1), (BTN_LEFT, 0)],
+        "the widget received the click"
+    );
+    assert_eq!(
+        (f.state().camera(), f.state().zoom()),
+        view,
+        "the camera did not move"
+    );
+}
+
+#[test]
+fn a_scroll_over_a_movable_widget_below_threshold_reaches_it() {
+    let mut f = Fixture::with_config(config_pick_widgets());
+    f.add_output(1, (1920, 1080));
+    let (id, _widget) = map_client_with_id_at(&mut f, "movable", (500, 400));
+    f.state().set_zoom(0.3);
+    clear_targets(&mut f);
+    pointer_to(&mut f, &FakeDevice::touchpad(), pt(700.0, 550.0));
+    f.double_roundtrip(id);
+    let camera = f.state().camera();
+    let before = f.client(id).state.pointer_axes.len();
+
+    trackpad_scroll(&mut f, &FakeDevice::touchpad());
+    f.double_roundtrip(id);
+
+    assert_eq!(
+        f.client(id).state.pointer_axes[before..],
+        [15.0],
+        "the widget received the scroll"
+    );
+    assert_eq!(f.state().camera(), camera, "the canvas did not pan");
+}
+
+/// The held-modifier move binding still reaches a movable widget below the
+/// threshold: keeping widgets out of the pick does not take their drag away.
+#[test]
+fn alt_drag_moves_a_movable_widget_below_threshold() {
+    let mut f = Fixture::with_config(config_pick_widgets());
+    f.add_output(1, (1920, 1080));
+    let (_id, widget) = map_client_with_id_at(&mut f, "movable", (500, 400));
+    f.state().set_zoom(0.3);
+    clear_targets(&mut f);
+    let before = f.state().stage.position_of(&widget).unwrap();
+
+    key_press(&mut f, KEY_LEFTALT);
+    pointer_to(&mut f, &FakeDevice::mouse(), pt(700.0, 550.0));
+    press(&mut f, &FakeDevice::mouse(), BTN_LEFT);
+    pointer_to(&mut f, &FakeDevice::mouse(), pt(1000.0, 550.0));
+    release(&mut f, &FakeDevice::mouse(), BTN_LEFT);
+    key_release(&mut f, KEY_LEFTALT);
+
+    assert_ne!(
+        f.state().stage.position_of(&widget).unwrap(),
+        before,
+        "alt+left moved the widget"
     );
 }
 

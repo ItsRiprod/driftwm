@@ -5,7 +5,7 @@
 //! `focus.rs` is the type half ([`FocusTarget`] and its smithay trait impls);
 //! this is the decision half.
 
-use smithay::desktop::{PopupPointerGrab, PopupUngrabStrategy, Window};
+use smithay::desktop::{PopupKeyboardGrab, PopupPointerGrab, PopupUngrabStrategy, Window};
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Size};
@@ -17,7 +17,8 @@ use driftwm::window_ext::WindowExt;
 
 use super::fit::snap_rect_at;
 use super::{
-    DriftWm, FocusIntent, FocusTarget, StageWindow, SuspendedId, output_logical_size, output_state,
+    DriftWm, FocusIntent, FocusTarget, StageWindow, SuspendedId, layer_counts_for_exclusive_focus,
+    layer_is_mapped, output_logical_size, output_state,
 };
 
 impl DriftWm {
@@ -105,9 +106,9 @@ impl DriftWm {
         self.session_store_mark_dirty();
     }
 
-    /// Record a window-level keyboard-focus intent and recompute the actual
-    /// focus. Higher-priority owners (an exclusive / on-demand layer surface)
-    /// still win — this is what keeps a launcher focused while the pointer
+    /// Record a window-level keyboard-focus intent, drop any on-demand layer
+    /// claim, and recompute the actual focus. An exclusive layer still wins —
+    /// this is what keeps an exclusive launcher focused while the pointer
     /// moves over a window underneath it.
     pub fn set_window_focus(
         &mut self,
@@ -345,8 +346,13 @@ impl DriftWm {
             return;
         };
         g.grab.ungrab(PopupUngrabStrategy::All);
-        if g.has_keyboard_grab {
-            self.seat.get_keyboard().unwrap().unset_grab(self);
+        // An input method grabbing the keyboard replaces the menu's grab
+        // outright, and that one is not ours to end either.
+        let keyboard = self.seat.get_keyboard().unwrap();
+        if g.has_keyboard_grab
+            && keyboard.with_grab(|_, grab| grab.is::<PopupKeyboardGrab<DriftWm>>()) == Some(true)
+        {
+            keyboard.unset_grab(self);
         }
         self.loop_handle.insert_idle(move |data| {
             // A whole dispatch can run before this fires and install a grab of
@@ -383,8 +389,10 @@ impl DriftWm {
         }
     }
 
-    /// First mapped layer surface (across outputs and canvas layers) that
-    /// requests `Exclusive` keyboard interactivity, in z-priority order.
+    /// First layer surface (across outputs and canvas layers) that requests
+    /// `Exclusive` keyboard interactivity, in z-priority order. On an output
+    /// with a fullscreen window only its Overlay layers count: the others are
+    /// hidden under the window.
     fn exclusive_layer_focus(&self) -> Option<FocusTarget> {
         use smithay::utils::IsAlive;
         use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
@@ -393,6 +401,7 @@ impl DriftWm {
             let cl = &self.canvas_layers[idx];
             let s = cl.surface.wl_surface();
             if s.alive()
+                && layer_counts_for_exclusive_focus(&cl.surface)
                 && cl.surface.cached_state().keyboard_interactivity
                     == KeyboardInteractivity::Exclusive
             {
@@ -400,7 +409,13 @@ impl DriftWm {
             }
         }
         for output in self.space.outputs() {
-            for layer in [Layer::Overlay, Layer::Top, Layer::Bottom, Layer::Background] {
+            // A layer the user cannot see must not hold the keyboard.
+            let layers: &[Layer] = if self.is_output_fullscreen(output) {
+                &[Layer::Overlay]
+            } else {
+                &[Layer::Overlay, Layer::Top, Layer::Bottom, Layer::Background]
+            };
+            for &layer in layers {
                 for (surface, _) in self.layers_on_sorted(output, layer) {
                     let s = surface.wl_surface();
                     // A client tearing down several layers destroys them one at a
@@ -408,6 +423,7 @@ impl DriftWm {
                     // so a sibling that is already dead can still be mapped here.
                     if surface.alive()
                         && s.alive()
+                        && layer_counts_for_exclusive_focus(&surface)
                         && surface.cached_state().keyboard_interactivity
                             == KeyboardInteractivity::Exclusive
                     {
@@ -434,8 +450,8 @@ impl DriftWm {
     }
 
     /// On a click over a layer surface, grant it keyboard focus if it requests
-    /// `OnDemand`. A click elsewhere (passed `None` or a non-on-demand layer)
-    /// clears any existing on-demand focus.
+    /// `OnDemand`. A click elsewhere (passed `None`, a non-on-demand layer or
+    /// one a fullscreen window hides) clears any existing on-demand focus.
     pub fn focus_layer_if_on_demand(
         &mut self,
         surface: Option<WlSurface>,
@@ -458,8 +474,11 @@ impl DriftWm {
             }
         });
 
+        // A press held on a layer keeps the pointer on it once a fullscreen
+        // window hides it, so a hidden layer can still be passed here.
         if let Some(surface) = surface
             && self.layer_interactivity(&surface) == Some(KeyboardInteractivity::OnDemand)
+            && !self.layer_hidden_by_fullscreen(&surface)
         {
             if self.on_demand_layer.as_ref() != Some(&surface) {
                 self.on_demand_layer = Some(surface);
@@ -470,6 +489,63 @@ impl DriftWm {
 
         if self.on_demand_layer.take().is_some() {
             self.update_keyboard_focus(serial);
+        }
+    }
+
+    /// Give `layer`, a screen layer its commit just mapped, the claim a click
+    /// on it would, so a launcher asking for `OnDemand` takes typing as it
+    /// shows. Only a `Top` or `Overlay` layer claims, and only one no
+    /// fullscreen window hides. Not while locked, where the unlock would hand
+    /// it the keyboard, nor while an exclusive layer, on any output or the
+    /// canvas, holds the keyboard: the claim would take it from the window the
+    /// moment that layer goes. A claim held on a higher layer stays.
+    pub(crate) fn claim_on_demand_layer_at_map(&mut self, layer: &smithay::desktop::LayerSurface) {
+        use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
+
+        let surface = layer.wl_surface();
+        // Only a screen holder outranks: a canvas layer is drawn among the
+        // windows whatever layer it asked for.
+        let held_higher = self.on_demand_layer_focus().is_some_and(|holder| {
+            self.space.outputs().any(|output| {
+                smithay::desktop::layer_map_for_output(output)
+                    .layers()
+                    .any(|l| {
+                        l.wl_surface() == &holder.0
+                            && layer_rank(l.layer()) > layer_rank(layer.layer())
+                    })
+            })
+        });
+        if matches!(layer.layer(), Layer::Top | Layer::Overlay)
+            && layer.cached_state().keyboard_interactivity == KeyboardInteractivity::OnDemand
+            && !self.session_lock.is_locked()
+            && !self.layer_hidden_by_fullscreen(surface)
+            && self.exclusive_layer_focus().is_none()
+            && !held_higher
+        {
+            self.on_demand_layer = Some(surface.clone());
+        }
+    }
+
+    /// Drop what `layer`'s commit took back. Hidden, it loses its on-demand
+    /// claim, and shown again it claims only if its map does. Still shown but
+    /// asking for no keyboard, it loses the claim too, so asking for `OnDemand`
+    /// again takes a click; a switch to `Exclusive` keeps a claim it holds. A
+    /// hidden layer's menu grab goes as well: a pointer-only grab ends on no
+    /// focus recompute, and would keep every other client from the pointer
+    /// until the next click.
+    pub(crate) fn drop_unmapped_layer_claims(&mut self, layer: &smithay::desktop::LayerSurface) {
+        use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
+
+        let surface = layer.wl_surface();
+        let mapped = layer_is_mapped(layer);
+        if self.on_demand_layer.as_ref() == Some(surface)
+            && (!mapped
+                || layer.cached_state().keyboard_interactivity == KeyboardInteractivity::None)
+        {
+            self.on_demand_layer = None;
+        }
+        if !mapped && self.popup_grab.as_ref().is_some_and(|g| &g.root == surface) {
+            self.tear_down_popup_grab();
         }
     }
 
@@ -577,5 +653,17 @@ impl DriftWm {
         self.gated_suspended_focus()
             .and_then(|id| self.find_suspended(id))
             .map(StageWindow::Suspended)
+    }
+}
+
+/// Where `layer` stacks, bottom up: smithay's `Layer` has no order of its own.
+fn layer_rank(layer: smithay::wayland::shell::wlr_layer::Layer) -> u8 {
+    use smithay::wayland::shell::wlr_layer::Layer;
+
+    match layer {
+        Layer::Background => 0,
+        Layer::Bottom => 1,
+        Layer::Top => 2,
+        Layer::Overlay => 3,
     }
 }

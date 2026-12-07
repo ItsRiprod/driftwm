@@ -17,17 +17,22 @@
 
 use driftwm::canvas::{CanvasPos, canvas_to_screen};
 use smithay::utils::{Logical, Point};
+use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::ZwpLockedPointerV1;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
 use super::client::{ClientId, ConstraintEvent};
-use super::input_backend::{FakeDevice, pointer_relative_motion, pointer_to, trackpad_scroll};
-use super::{Fixture, map_top_layer, map_window, window_by_app_id};
+use super::input_backend::{
+    FakeDevice, key_press, key_release, pointer_relative_motion, pointer_to, trackpad_scroll,
+};
+use super::{Fixture, TICK, config, map_top_layer, map_window, window_by_app_id};
+use crate::state::{PointerOver, StageWindow};
 
 const SHADOW: Point<i32, Logical> = Point::new(26, 23);
 const GEOMETRY: (i32, i32) = (800, 600);
+const GEOMETRY_U16: (u16, u16) = (GEOMETRY.0 as u16, GEOMETRY.1 as u16);
 
 /// Surface-local position of the pointer after [`point_at_window_center`]: the
 /// geometry centre, measured from the surface origin the shadow pushes out.
@@ -832,6 +837,148 @@ fn panning_off_a_game_releases_a_lock_held_over_a_subsurface() {
     );
 }
 
+/// Super is the default `mod_key`, and `mod+trackpad-scroll` pans by default.
+const KEY_LEFTMETA: u32 = 125;
+/// `alt+left` moves a window by default.
+const KEY_LEFTALT: u32 = 56;
+
+/// A pan that leaves the cursor over the locked game slides the canvas under a
+/// frozen cursor: the client is told nothing, and its lock holds.
+#[test]
+fn a_scroll_pan_under_a_lock_sends_the_locked_client_no_motion() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+
+    let (surface, _) = shadowed_window(&mut f, id);
+    let _lock = lock_pointer_over(&mut f, id, &surface);
+    key_press(&mut f, KEY_LEFTMETA);
+    f.double_roundtrip(id);
+    let camera = f.state().camera();
+    let constraint_events = f.client(id).state.constraint_events.len();
+    f.client(id).state.pointer_positions.clear();
+
+    trackpad_scroll(&mut f, &FakeDevice::touchpad());
+    f.double_roundtrip(id);
+
+    assert_ne!(
+        f.state().camera(),
+        camera,
+        "the scroll must pan the camera, or this scenario tests nothing"
+    );
+    assert_eq!(
+        f.client(id).state.pointer_positions,
+        Vec::new(),
+        "a pan under a lock must not reach the locked client as motion"
+    );
+    assert!(
+        f.state().pointer_constraint_locked(),
+        "the cursor is still over the game, so its lock must hold"
+    );
+    assert_eq!(
+        f.client(id).state.constraint_events[constraint_events..],
+        [],
+        "the lock must hold through the pan without a release"
+    );
+
+    key_release(&mut f, KEY_LEFTMETA);
+}
+
+/// The "game" window pinned under the identity view, the pointer locked over
+/// its centre. A pin stays put on screen as the camera moves under it.
+fn locked_pinned_game(f: &mut Fixture, id: ClientId) -> ZwpLockedPointerV1 {
+    let (surface, _) = shadowed_window(f, id);
+    let window = window_by_app_id(f, "game").unwrap();
+    f.state().map_window(
+        StageWindow::Client(window.clone()),
+        Point::from((400, 200)),
+        false,
+    );
+    f.state().with_output_state(|os| {
+        os.camera = Point::from((0.0, 0.0));
+        os.camera_target = None;
+        os.zoom = 1.0;
+        os.zoom_target = None;
+    });
+    f.state().pin_window(&window).unwrap();
+    f.double_roundtrip(id);
+    let lock = lock_pointer_over(f, id, &surface);
+    assert_eq!(
+        f.state().pointer_over,
+        PointerOver::Pinned,
+        "test setup bug: the pointer must rest on the pin"
+    );
+    lock
+}
+
+#[test]
+fn a_scroll_pan_over_a_locked_pinned_window_keeps_the_lock_and_sends_no_motion() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let _lock = locked_pinned_game(&mut f, id);
+    key_press(&mut f, KEY_LEFTMETA);
+    f.double_roundtrip(id);
+    let camera = f.state().camera();
+    let constraint_events = f.client(id).state.constraint_events.len();
+    f.client(id).state.pointer_positions.clear();
+
+    trackpad_scroll(&mut f, &FakeDevice::touchpad());
+    f.double_roundtrip(id);
+
+    assert_ne!(
+        f.state().camera(),
+        camera,
+        "the scroll must pan the camera, or this scenario tests nothing"
+    );
+    assert_eq!(
+        f.client(id).state.pointer_positions,
+        Vec::new(),
+        "a pan under a lock must not reach the locked client as motion"
+    );
+    assert!(
+        f.state().pointer_constraint_locked(),
+        "the cursor is still over the pin, so its lock must hold"
+    );
+    assert_eq!(
+        f.client(id).state.constraint_events[constraint_events..],
+        [],
+        "the lock must hold through the pan without a release"
+    );
+
+    key_release(&mut f, KEY_LEFTMETA);
+}
+
+#[test]
+fn a_camera_flight_under_a_locked_pinned_window_keeps_the_lock() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let _lock = locked_pinned_game(&mut f, id);
+    let constraint_events = f.client(id).state.constraint_events.len();
+
+    f.state()
+        .with_output_state(|os| os.camera_target = Some(Point::from((600.0, 400.0))));
+    for _ in 0..20 {
+        f.state().tick_viewports(TICK);
+    }
+    f.double_roundtrip(id);
+
+    assert!(
+        f.state().camera().x > 300.0,
+        "the flight must carry the camera far, or this scenario tests nothing"
+    );
+    assert!(
+        f.state().pointer_constraint_locked(),
+        "the cursor is still over the pin, so its lock must hold"
+    );
+    assert_eq!(
+        f.client(id).state.constraint_events[constraint_events..],
+        [],
+        "the lock must hold through the flight without a release"
+    );
+}
+
 /// A cursor crossing from a subsurface onto its own toplevel has not left the
 /// window, so a confine held over the subsurface stays in force without so much
 /// as a flap.
@@ -873,6 +1020,57 @@ fn a_confine_held_over_a_subsurface_survives_crossing_onto_the_toplevel() {
         f.client(id).state.constraint_events,
         vec![ConstraintEvent::Confined],
         "the confine must hold across the window's own surfaces"
+    );
+}
+
+/// A motion the confine rejects still reaches the client as relative motion,
+/// and smithay records its focus as the one a grab's release re-enters. Held
+/// over a subsurface, that focus keeps the subsurface's own origin: the enter
+/// after an Alt-drag's release lands where the cursor sits in the subsurface,
+/// not where it sits in the toplevel.
+#[test]
+fn a_grab_released_over_a_confined_subsurface_reenters_it_at_its_own_coordinates() {
+    use super::input_backend::{press, release};
+
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let (surface, surface_origin) = shadowed_window(&mut f, id);
+    f.client(id)
+        .create_subsurface(&surface, (100, 100), (400, 300));
+    f.double_roundtrip(id);
+    let mouse = FakeDevice::mouse();
+    let held_at = surface_origin + Point::from((150.0, 150.0));
+    pointer_to(&mut f, &mouse, held_at);
+    f.double_roundtrip(id);
+    let _confine = f.client(id).confine_pointer(&surface);
+    f.double_roundtrip(id);
+    assert!(
+        f.state().pointer_constraint_active(),
+        "test setup bug: the confine must arm over the subsurface"
+    );
+
+    pointer_relative_motion(&mut f, &mouse, Point::from((-1000.0, 0.0)));
+    f.double_roundtrip(id);
+    assert_eq!(
+        f.state().seat.get_pointer().unwrap().current_location(),
+        held_at,
+        "test setup bug: the confine must reject a motion out of the window"
+    );
+
+    f.client(id).state.pointer_positions.clear();
+    key_press(&mut f, KEY_LEFTALT);
+    press(&mut f, &mouse, driftwm::config::BTN_LEFT);
+    f.double_roundtrip(id);
+    release(&mut f, &mouse, driftwm::config::BTN_LEFT);
+    f.double_roundtrip(id);
+    key_release(&mut f, KEY_LEFTALT);
+    f.double_roundtrip(id);
+
+    assert_eq!(
+        f.client(id).state.pointer_positions.last(),
+        Some(&(50.0, 50.0)),
+        "the release must re-enter the subsurface at its own coordinates"
     );
 }
 
@@ -1221,5 +1419,124 @@ fn relative_motion_under_a_lock_held_over_a_subsurface_marks_no_output_dirty() {
     assert!(
         f.state().redraws_needed.is_empty(),
         "relative motion under a lock must not mark the outputs dirty"
+    );
+}
+
+/// Map an 800x600 "game" window with its top-left at screen `(x, y)` under the
+/// identity view, confine the pointer to it, and rest the pointer at its
+/// centre. Returns that centre.
+fn confine_game_at(f: &mut Fixture, id: ClientId, x: i32, y: i32) -> Point<f64, Logical> {
+    let surface = map_window(f, id, "game", GEOMETRY_U16);
+    let window = window_by_app_id(f, "game").unwrap();
+    f.state()
+        .map_window(StageWindow::Client(window), Point::from((x, y)), false);
+    f.state().with_output_state(|os| {
+        os.camera = Point::from((0.0, 0.0));
+        os.camera_target = None;
+        os.zoom = 1.0;
+        os.zoom_target = None;
+    });
+    let _confine = confine_pointer_over(f, id, &surface);
+    let center = f.state().seat.get_pointer().unwrap().current_location();
+    assert_eq!(
+        center,
+        Point::from((f64::from(x) + 400.0, f64::from(y) + 300.0)),
+        "precondition: under the identity view the pointer rests at the window centre"
+    );
+    assert_eq!(
+        f.state().pointer_over,
+        PointerOver::Canvas,
+        "precondition: a pointer on a plain canvas window reads as over the canvas"
+    );
+    center
+}
+
+/// A confined move is refused for leaving the surface, but the pick that
+/// judged it has already written `pointer_over`, and the refusal has to restore
+/// it: the cursor is still on the confined canvas window. Checked straight
+/// after the event, before any dispatch — the per-iteration pull would repair
+/// it on its own.
+#[test]
+fn a_rejected_confined_move_onto_a_pinned_window_leaves_what_the_pointer_is_over_as_it_was() {
+    let mut f = Fixture::with_config(config(
+        r#"
+[[window_rules]]
+app_id = "pin"
+pinned_to_screen = true
+size = [400, 300]
+"#,
+    ));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    map_window(&mut f, id, "pin", (400, 300));
+    let pin = window_by_app_id(&mut f, "pin").unwrap();
+    let site = f.state().stage.pin_of(&pin).unwrap().screen_pos;
+
+    // Flush against the pin's left edge, vertically centred on it, so the
+    // pointer lands on the pin with no gap in between.
+    let center = confine_game_at(
+        &mut f,
+        id,
+        site.x - GEOMETRY.0,
+        site.y + 150 - GEOMETRY.1 / 2,
+    );
+    let delta = Point::from((400.0 + 50.0, 0.0));
+    assert!(
+        f.state().pinned_element_under(center + delta).is_some(),
+        "precondition: the move lands on the pinned window"
+    );
+
+    pointer_relative_motion(&mut f, &FakeDevice::mouse(), delta);
+
+    assert_eq!(
+        f.state().seat.get_pointer().unwrap().current_location(),
+        center,
+        "sanity: the move was rejected and the cursor stayed put"
+    );
+    assert_eq!(
+        f.state().pointer_over,
+        PointerOver::Canvas,
+        "the cursor is still on the confined canvas window, not the pin it was refused onto"
+    );
+}
+
+#[test]
+fn a_rejected_confined_move_onto_a_layer_bar_leaves_what_the_pointer_is_over_as_it_was() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    map_top_layer(
+        &mut f,
+        id,
+        "bar",
+        (1920, 40),
+        Some(
+            zwlr_layer_surface_v1::Anchor::Bottom
+                | zwlr_layer_surface_v1::Anchor::Left
+                | zwlr_layer_surface_v1::Anchor::Right,
+        ),
+    );
+
+    // Bottom edge at y = 1000, clear of the bar's 1040..1080 band.
+    let center = confine_game_at(&mut f, id, 500, 400);
+    let delta = Point::from((0.0, 300.0 + 60.0));
+    assert!(
+        f.state()
+            .layer_surface_under(center + delta, center + delta, &[WlrLayer::Top])
+            .is_some(),
+        "precondition: the move lands on the bar"
+    );
+
+    pointer_relative_motion(&mut f, &FakeDevice::mouse(), delta);
+
+    assert_eq!(
+        f.state().seat.get_pointer().unwrap().current_location(),
+        center,
+        "sanity: the move was rejected and the cursor stayed put"
+    );
+    assert_eq!(
+        f.state().pointer_over,
+        PointerOver::Canvas,
+        "the cursor is still on the confined canvas window, not the bar it was refused onto"
     );
 }

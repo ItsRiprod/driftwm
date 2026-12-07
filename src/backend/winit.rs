@@ -64,16 +64,7 @@ pub fn init_winit(
         backend
             .with_renderer(|r| {
                 crate::render::init_background(data, r, size.to_logical(1), "winit");
-                data.render.shadow_shader = crate::render::compile_shadow_shader(r);
-                data.render.border_shader = crate::render::compile_border_shader(r);
-                data.render.corner_clip_shader = crate::render::compile_corner_clip_shader(r);
-                let (blur_down, blur_up, blur_mask) = crate::render::compile_blur_shaders(r);
-                data.render.blur_down_shader = blur_down;
-                data.render.blur_up_shader = blur_up;
-                data.render.blur_mask_shader = blur_mask;
-                // The blur's wrap mode is a property of the GL context, and this is a
-                // new one.
-                data.render.blur_wrap_mode = None;
+                data.render.compile_shaders(r);
             })
             .expect("winit renderer is always available");
         data.backend = Some(backend);
@@ -146,6 +137,9 @@ pub fn init_winit(
                         Some(smithay::output::Scale::Fractional(scale_factor)),
                         None,
                     );
+                    // The usable area and layer surfaces keep the old window
+                    // size until the map is arranged again.
+                    smithay::desktop::layer_map_for_output(&output).arrange();
                     data.recompute_decoration_scale();
                 }
                 WinitEvent::Input(event) => {
@@ -169,53 +163,12 @@ pub fn init_winit(
             // --- Flush Wayland client messages before rendering ---
             data.display_handle.flush_clients().ok();
 
-            // --- Delta time ---
-            let now = std::time::Instant::now();
-            let dt = (now - data.last_frame_instant()).min(std::time::Duration::from_millis(33));
-            data.set_last_frame_instant(now);
-
-            // --- Key repeat for compositor bindings ---
-            data.apply_key_repeat();
-
-            // --- Scroll momentum ---
-            data.apply_scroll_momentum(dt);
-
-            // --- Cursor edge-pan (recompute velocity from current cursor pos) ---
-            data.refresh_cursor_edge_pan();
-
-            // --- Edge auto-pan (window drag near viewport edges) ---
-            data.apply_edge_pan();
-
-            // Winit has one output; udev's per-output tick calls this per output instead.
-            if let Some(animated) = data.active_output() {
-                data.disarm_view_flight_on_fullscreen(&animated);
-            }
-
-            // --- Zoom animation (before camera so recomputed target is used) ---
-            data.apply_zoom_animation(dt);
-
-            // --- Camera animation (window navigation) ---
-            data.apply_camera_animation(dt);
-
-            data.tick_window_animations(dt);
-
+            data.tick_all_animations();
             data.refresh_pointer_focus();
-
-            // --- Exec loading cursor timeout ---
-            data.check_exec_cursor_timeout();
-
-            // --- Read per-output state for this frame ---
-            let (cur_camera, cur_zoom) = data.world_view(&output);
-            let (last_cam, last_zoom) = {
-                let os = crate::state::output_state(&output);
-                (os.last_rendered_camera, os.last_rendered_zoom)
-            };
 
             // --- Update cached background element ---
             let (camera_moved, zoom_changed, bg_animated) =
-                crate::render::update_background_element(
-                    data, &output, cur_camera, cur_zoom, last_cam, last_zoom,
-                );
+                crate::render::prepare_background_frame(data, &output, std::time::Instant::now());
 
             // --- Take backend to split borrow from state ---
             let Backend::Winit(mut backend) = data.backend.take().unwrap() else {
@@ -232,6 +185,7 @@ pub fn init_winit(
             let cursor_elements = build_cursor_elements(
                 data,
                 backend.renderer(),
+                &output,
                 cursor_camera,
                 cursor_zoom,
                 output.current_scale().fractional_scale(),

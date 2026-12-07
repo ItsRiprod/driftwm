@@ -87,6 +87,20 @@ pub(super) struct TabletDeviceFileConfig {
 pub(super) struct TouchDeviceFileConfig {
     pub enable: Option<bool>,
     pub map_to_output: Option<String>,
+    /// `[[input.touch.devices]]` per-device output overrides, first match
+    /// wins over the scalar `map_to_output` above.
+    pub devices: Option<Vec<TouchDeviceMapFile>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TouchDeviceMapFile {
+    /// Input device name: a glob (`*` wildcards) or a `/regex/`, matched like
+    /// window rules against the name libinput reports. A missing or empty
+    /// name is dropped with a warning — it could never match.
+    pub name: Option<String>,
+    /// Connector name to pin this device to; `"none"` auto-detects.
+    pub map_to_output: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -169,8 +183,9 @@ pub(super) struct EdgePanConfig {
     pub zone: Option<f64>,
     pub speed_min: Option<f64>,
     pub speed_max: Option<f64>,
-    /// Enable cursor edge-pan at startup (pan when the bare cursor touches a
-    /// screen edge, not just while dragging a window).
+    /// Cursor edge-pan: pan when the bare cursor touches a screen edge, not just
+    /// while dragging a window. Seeds the runtime switch at start and whenever a
+    /// reload changes it.
     pub cursor_pan: Option<bool>,
     /// Activation zone for cursor edge-pan, px from the edge (kept small so it
     /// doesn't trigger accidentally — distinct from the window-drag `zone`).
@@ -187,8 +202,9 @@ pub(super) struct SessionFileConfig {
     /// destroying them. Per-window overridable via a `suspend_on_close` rule.
     pub suspend_on_close: Option<bool>,
     /// Save eligible windows to the durable session and bring them back as
-    /// suspended windows on the next launch.
-    pub restore_windows: Option<bool>,
+    /// suspended windows on the next launch; `"relaunch"` also relaunches them
+    /// at session start.
+    pub restore_windows: Option<RestoreWindowsFile>,
     /// Seed each output's camera and zoom from the durable session on the next
     /// launch. On by default; off starts every output at its centered camera.
     pub restore_camera: Option<bool>,
@@ -296,6 +312,33 @@ pub(super) enum PassListFile {
     List(Vec<String>),
 }
 
+/// A window rule's `widget` value: a bool, or the name of a widget kind.
+///
+/// ```toml
+/// widget = true        # a widget nothing moves by hand
+/// widget = "movable"   # a widget that still takes hand moves and resizes
+/// ```
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum WidgetFile {
+    Bool(bool),
+    Name(String),
+}
+
+/// A `restore_windows` value, in `[session]` or a window rule: a bool, or the
+/// name of a restore mode.
+///
+/// ```toml
+/// restore_windows = true         # back as dormant stand-ins
+/// restore_windows = "relaunch"   # back as stand-ins that relaunch at start
+/// ```
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum RestoreWindowsFile {
+    Bool(bool),
+    Name(String),
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WindowRuleFile {
@@ -307,8 +350,7 @@ pub(super) struct WindowRuleFile {
     /// `false` — don't focus or navigate the camera to this window when it
     /// first maps. Omit to keep the default focus-on-map behavior.
     pub focus_on_open: Option<bool>,
-    #[serde(default)]
-    pub widget: bool,
+    pub widget: Option<WidgetFile>,
     /// Pin the window to one output's screen space: it ignores pan/zoom and
     /// renders above normal windows. `position` is then output-relative
     /// (center, Y-up), not a canvas coordinate.
@@ -319,10 +361,10 @@ pub(super) struct WindowRuleFile {
     /// suspend). `None` inherits the global setting.
     pub suspend_on_close: Option<bool>,
     /// Override the global `restore_windows` for matched windows, so an app can
-    /// be kept out of (or opted into) the durable save. Independent of
-    /// `suspend_on_close`, which only governs closes. `None` inherits the global
-    /// setting.
-    pub restore_windows: Option<bool>,
+    /// be kept out of (or opted into) the durable save, or relaunched at
+    /// session start. Independent of `suspend_on_close`, which only governs
+    /// closes. `None` inherits the global setting.
+    pub restore_windows: Option<RestoreWindowsFile>,
     /// Keep the window's aspect ratio during interactive resizes; the ratio is
     /// taken at the start of each resize.
     #[serde(default)]
@@ -419,6 +461,7 @@ pub(super) struct OutputRuleFile {
     pub mode: Option<String>,
     pub hot_corners: Option<HotCornersFile>,
     pub focus_placement: Option<String>,
+    pub outer_gap: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Default)]

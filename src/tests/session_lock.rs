@@ -23,18 +23,21 @@ use smithay::wayland::input_method::InputMethodKeyboardGrab;
 use smithay::wayland::session_lock::SessionLockHandler;
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1;
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1;
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
 use crate::state::session_lock::PENDING_LOCK_DEADLINE;
-use crate::state::{SessionLock, StageWindow};
+use crate::state::{PointerOver, SessionLock, StageWindow};
 
 use super::client::{ClientId, IdleEvent, LockEvent, TouchEvent};
 use super::input_backend::{
-    FakeDevice, pointer_relative_motion, pointer_to, pointer_to_screen, touch_cancel, touch_down,
-    touch_motion, touch_up,
+    FakeDevice, pointer_relative_motion, pointer_to, pointer_to_screen, touch_cancel_from,
+    touch_down, touch_down_screen_from, touch_motion, touch_motion_screen_from, touch_up,
+    touch_up_from,
 };
+use super::touch_output::{left_panel, right_panel, two_panels};
 use super::{
-    Fixture, give_ssd, keyboard_focus, map_window, pointer_focus, server_surface, warnings_during,
-    window_by_app_id,
+    Fixture, give_ssd, keyboard_focus, map_top_layer, map_window, pointer_focus, server_surface,
+    warnings_during, window_by_app_id,
 };
 
 fn origin_view(f: &mut Fixture) {
@@ -320,7 +323,7 @@ fn lock_unsets_a_live_keyboard_grab() {
 /// surface for `output`, ack its configure, attach a buffer sized to match,
 /// and commit — the ritual a real lock screen runs on startup. Returns the
 /// server-side lock surface.
-fn confirm_lock(f: &mut Fixture, id: ClientId, output: &Output) -> WlSurface {
+pub(super) fn confirm_lock(f: &mut Fixture, id: ClientId, output: &Output) -> WlSurface {
     let wl_output = f.client(id).output(&output.name());
     let surface = f.client(id).create_lock_surface(&wl_output).surface.clone();
     f.roundtrip(id);
@@ -1133,6 +1136,54 @@ fn lock_and_unlock_convert_the_stored_pointer_location_between_screen_and_canvas
     );
 }
 
+/// The mouse rested on a bar before the lock, and the lock path runs no hit
+/// test, so a touch on the lock screen finds `pointer_over` still at a stale
+/// `Layer`. The touch lands on the lock surface, neither a layer nor a pin, and
+/// has to record that the way a touch hit test would.
+#[test]
+fn a_touch_on_the_lock_screen_leaves_the_pointer_reading_as_over_neither_a_layer_nor_screen_space()
+{
+    let mut f = Fixture::new();
+    // `confirm_lock` populates `lock_surfaces`, and this scenario never
+    // unlocks to drain it.
+    f.skip_baseline_check();
+    let output = f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    map_top_layer(
+        &mut f,
+        id,
+        "bar",
+        (1920, 40),
+        Some(
+            zwlr_layer_surface_v1::Anchor::Bottom
+                | zwlr_layer_surface_v1::Anchor::Left
+                | zwlr_layer_surface_v1::Anchor::Right,
+        ),
+    );
+    pointer_to_screen(&mut f, &FakeDevice::mouse(), Point::from((1200.0, 1060.0)));
+
+    f.client(id).lock_session();
+    f.roundtrip(id);
+    confirm_lock(&mut f, id, &output);
+    assert!(
+        matches!(f.state().session_lock, SessionLock::Locked { .. }),
+        "precondition: the session is locked, so the touch takes the lock-screen branch"
+    );
+    assert_eq!(
+        f.state().pointer_over,
+        PointerOver::Layer,
+        "precondition: the bar's `Layer` from before the lock is still there to overwrite"
+    );
+
+    touch_down(&mut f, Point::from((10.0, 10.0)), 0);
+
+    assert_eq!(
+        f.state().pointer_over,
+        PointerOver::Canvas,
+        "the lock surface is neither a layer nor a pin, so the touch must set `Canvas`"
+    );
+}
+
 /// A close armed by a finger on the close button must not survive the lock —
 /// otherwise a touch-up after unlocking closes a window whose press predates
 /// the lock entirely, hit-tested against stale pre-lock coordinates.
@@ -1228,7 +1279,9 @@ fn lock_cancels_a_pending_deferred_touch_center() {
 
 /// A hardware `TouchCancel` mid-lock must not touch [`TouchState::lock_slots`]
 /// — see the comment on that clear in `lock()` for why only `lock()`/`unlock()`
-/// may drain it, not `cancel_touch_sequence`.
+/// may drain it, not `cancel_touch_sequence`. The cancel ends a second
+/// post-lock finger, a palm, as libinput does; nothing follows a cancelled
+/// finger, so the up comes from the other one.
 ///
 /// [`TouchState::lock_slots`]: crate::input::touch::TouchState::lock_slots
 #[test]
@@ -1245,13 +1298,14 @@ fn a_touch_cancel_mid_lock_does_not_strip_a_post_lock_touch_of_its_up() {
     confirm_lock(&mut f, id, &output);
 
     touch_down(&mut f, Point::from((10.0, 10.0)), 0);
+    touch_down(&mut f, Point::from((300.0, 300.0)), 1);
     f.roundtrip(id);
     assert!(
         f.client(id).state.touch_events.contains(&TouchEvent::Down),
         "precondition: the post-lock finger reached the lock surface"
     );
 
-    touch_cancel(&mut f);
+    touch_cancel_from(&mut f, &FakeDevice::touchscreen(), 1);
     f.roundtrip(id);
     touch_up(&mut f, 0);
     f.roundtrip(id);
@@ -1260,6 +1314,52 @@ fn a_touch_cancel_mid_lock_does_not_strip_a_post_lock_touch_of_its_up() {
         f.client(id).state.touch_events.contains(&TouchEvent::Up),
         "a touch that began after the lock must still receive its up after a \
          hardware TouchCancel mid-lock"
+    );
+}
+
+/// Each touchscreen's first finger on its own output's lock surface arrives on
+/// device slot 0. The first one lifting must leave the other one its motion and
+/// its up.
+#[test]
+fn a_lock_screen_finger_on_each_touchscreen_keeps_its_motion_and_up() {
+    let (mut f, out1, out2) = two_panels();
+    // `confirm_lock` populates `lock_surfaces`, and this scenario never
+    // unlocks to drain it.
+    f.skip_baseline_check();
+    let id = f.add_client();
+
+    f.client(id).lock_session();
+    f.roundtrip(id);
+    confirm_lock(&mut f, id, &out1);
+    confirm_lock(&mut f, id, &out2);
+    let (left, right) = (left_panel(), right_panel());
+
+    touch_down_screen_from(&mut f, &left, Point::from((10.0, 10.0)), 0, 1000);
+    touch_down_screen_from(&mut f, &right, Point::from((20.0, 20.0)), 0, 1010);
+    touch_up_from(&mut f, &left, 0);
+    f.roundtrip(id);
+    let landed: Vec<i32> = f
+        .client(id)
+        .state
+        .touch_ids
+        .iter()
+        .filter(|(event, _)| *event == TouchEvent::Down)
+        .map(|&(_, id)| id)
+        .collect();
+    let [_, right_id] = landed[..] else {
+        panic!("precondition: both fingers landed on a lock surface: {landed:?}");
+    };
+    let before = f.client(id).state.touch_ids.len();
+
+    touch_motion_screen_from(&mut f, &right, Point::from((30.0, 30.0)), 0, 1020);
+    touch_up_from(&mut f, &right, 0);
+    f.roundtrip(id);
+
+    assert_eq!(
+        f.client(id).state.touch_ids[before..],
+        [(TouchEvent::Motion, right_id), (TouchEvent::Up, right_id)],
+        "the other touchscreen's lock-screen finger must still get its motion \
+         and its up after the first one lifts"
     );
 }
 
@@ -1596,6 +1696,87 @@ fn locked_is_withheld_until_every_active_output_presents_a_lock_frame() {
         &[LockEvent::Locked],
         "locked arrives only once every active output has presented a lock \
          frame"
+    );
+}
+
+/// A lock frame composes no background, so an animated one must stop counting
+/// as due while the lock frame is drawn, or a locked session renders at the
+/// refresh rate forever. A `Pending` lock still showing the desktop keeps it
+/// animating until the lock frame really replaces it.
+#[test]
+fn an_animated_background_is_not_due_while_the_lock_frame_is_drawn() {
+    let mut f = Fixture::new();
+    let output = f.add_output(1, (1920, 1080));
+    f.state().active_outputs.insert(output.clone());
+    f.state().render.background_is_animated = true;
+    let id = f.add_client();
+
+    f.client(id).lock_session();
+    f.roundtrip(id);
+    assert!(
+        !f.state().session_lock.renders_lock_frame(),
+        "precondition: the pending lock still shows the desktop"
+    );
+    assert!(
+        f.state().background_animation_due_any(),
+        "the desktop a pending lock still shows keeps its background animating"
+    );
+
+    confirm_lock(&mut f, id, &output);
+    assert!(
+        f.state().session_lock.renders_lock_frame(),
+        "precondition: the lock frame replaces the desktop"
+    );
+    assert!(
+        !f.state().background_animation_due_any(),
+        "a background the lock frame does not draw must not keep the loop rendering"
+    );
+
+    f.state().unlock();
+    assert!(
+        f.state().background_animation_due_any(),
+        "the background animates again the moment the desktop is back"
+    );
+}
+
+/// A DPMS-off landing inside a `Pending` that still shows the desktop turns
+/// lock frames on, and the outputs still lit owe one: nothing else may be
+/// coming to replace the desktop they show.
+#[test]
+fn lock_frames_turning_on_mid_pending_redraw_every_output() {
+    let mut f = Fixture::new();
+    let lit = f.add_output(1, (1920, 1080));
+    let dark = f.add_output(2, (1920, 1080));
+    f.state().active_outputs.insert(lit.clone());
+    f.state().active_outputs.insert(dark.clone());
+    let id = f.add_client();
+
+    f.client(id).lock_session();
+    f.roundtrip(id);
+    assert!(
+        !f.state().session_lock.renders_lock_frame(),
+        "precondition: the pending lock still shows the desktop"
+    );
+    f.state().redraws_needed.clear();
+
+    // What `set_dpms` does for an off request, which needs a seat session the
+    // fixture does not have.
+    f.state().dpms_off_outputs.insert(dark.clone());
+    f.state().keep_lock_frames_while_pending();
+    assert!(
+        f.state().session_lock.renders_lock_frame(),
+        "precondition: lock frames are on"
+    );
+    assert!(
+        f.state().redraws_needed.contains(&lit),
+        "the lit output owes a lock frame in place of the desktop it shows"
+    );
+
+    f.state().redraws_needed.clear();
+    f.state().keep_lock_frames_while_pending();
+    assert!(
+        f.state().redraws_needed.is_empty(),
+        "only the flip repaints"
     );
 }
 
@@ -2334,4 +2515,122 @@ fn a_lock_surface_for_a_removed_output_does_not_evict_the_survivors_prompt() {
         1,
         "the orphaned surface must not be recorded on any output"
     );
+}
+
+#[test]
+fn unplugging_the_monitor_whose_lock_surface_has_the_keyboard_moves_it_to_another() {
+    let mut f = Fixture::new();
+    // The lock is never released, so its surfaces stay recorded.
+    f.skip_baseline_check();
+    let out1 = f.add_output(1, (1920, 1080));
+    let out2 = f.add_output(2, (1920, 1080));
+    let locker = f.add_client();
+    f.client(locker).lock_session();
+    f.roundtrip(locker);
+    let leaving = confirm_lock(&mut f, locker, &out2);
+    let staying = confirm_lock(&mut f, locker, &out1);
+    assert_eq!(
+        keyboard_focus(&mut f),
+        Some(leaving),
+        "precondition: the leaving monitor's lock surface has the keyboard"
+    );
+
+    f.remove_output(&out2);
+
+    assert_eq!(keyboard_focus(&mut f), Some(staying));
+}
+
+/// The lock surface made for a monitor plugged in after the only one left takes
+/// the keyboard.
+#[test]
+fn the_lock_surface_for_a_monitor_plugged_in_after_the_last_one_left_takes_the_keyboard() {
+    let mut f = Fixture::new();
+    // The lock is never released, so its surfaces stay recorded.
+    f.skip_baseline_check();
+    let out1 = f.add_output(1, (1920, 1080));
+    let locker = f.add_client();
+    f.client(locker).lock_session();
+    f.roundtrip(locker);
+    confirm_lock(&mut f, locker, &out1);
+
+    f.remove_output(&out1);
+    let out2 = f.hotplug_output(2, (1920, 1080));
+    f.roundtrip(locker);
+    let new_prompt = confirm_lock(&mut f, locker, &out2);
+
+    assert_eq!(keyboard_focus(&mut f), Some(new_prompt));
+}
+
+/// Unplugging the active monitor under a lock hands the keyboard to the lock
+/// surface on the monitor that is active afterwards, the one the pointer moved
+/// to, not to any other survivor's.
+#[test]
+fn unplugging_the_active_monitor_under_a_lock_hands_the_keyboard_to_the_next_active_one() {
+    // The lock surfaces sit in a hash map, so a pick of whichever entry comes
+    // first lands on the right one in some runs; fresh maps, each seeded
+    // anew, keep that from passing by chance.
+    for _ in 0..8 {
+        unplug_the_active_monitor_under_a_lock();
+    }
+}
+
+fn unplug_the_active_monitor_under_a_lock() {
+    let mut f = Fixture::new();
+    // The lock is never released, so its surfaces stay recorded.
+    f.skip_baseline_check();
+    let out1 = f.add_output(1, (1920, 1080));
+    let out2 = f.add_output(2, (1920, 1080));
+    let out3 = f.add_output(3, (1920, 1080));
+    f.state().focused_output = Some(out2.clone());
+    let locker = f.add_client();
+    f.client(locker).lock_session();
+    f.roundtrip(locker);
+    let leaving = confirm_lock(&mut f, locker, &out2);
+    confirm_lock(&mut f, locker, &out1);
+    confirm_lock(&mut f, locker, &out3);
+    assert_eq!(
+        f.state().active_output(),
+        Some(out2.clone()),
+        "precondition: the leaving monitor is the active one"
+    );
+    assert_eq!(
+        keyboard_focus(&mut f),
+        Some(leaving),
+        "precondition: the leaving monitor's lock surface has the keyboard"
+    );
+
+    f.remove_output(&out2);
+
+    let active = f.state().active_output().unwrap();
+    let prompt = f.state().lock_surfaces[&active].wl_surface().clone();
+    assert_eq!(keyboard_focus(&mut f), Some(prompt));
+}
+
+/// An unplug before the lock has entered `Locked` hands out no keyboard: none of
+/// the lock surfaces it could pick has committed yet.
+#[test]
+fn an_unplug_before_the_lock_is_entered_leaves_the_keyboard_unset() {
+    let mut f = Fixture::new();
+    // The lock is never released, so its surfaces stay recorded.
+    f.skip_baseline_check();
+    let out1 = f.add_output(1, (1920, 1080));
+    let out2 = f.add_output(2, (1920, 1080));
+    let locker = f.add_client();
+    f.client(locker).lock_session();
+    f.roundtrip(locker);
+    for output in [&out1, &out2] {
+        let wl_output = f.client(locker).output(&output.name());
+        f.client(locker).create_lock_surface(&wl_output);
+    }
+    f.roundtrip(locker);
+    assert!(
+        matches!(f.state().session_lock, SessionLock::Pending { .. }),
+        "precondition: no lock surface has committed, so the lock is pending"
+    );
+    assert_eq!(f.state().lock_surfaces.len(), 2);
+    assert_eq!(keyboard_focus(&mut f), None, "precondition");
+
+    f.remove_output(&out2);
+
+    assert_eq!(keyboard_focus(&mut f), None);
 }

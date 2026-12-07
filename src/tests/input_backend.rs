@@ -77,7 +77,13 @@ impl FakeDevice {
     }
 
     pub fn touchscreen() -> Self {
-        Self::new("fake-touchscreen", &[DeviceCapability::Touch])
+        Self::touchscreen_named("fake-touchscreen")
+    }
+
+    /// A touchscreen under a chosen name: device-name routing
+    /// (`[[input.touch.devices]]`) needs touchscreens that differ by name.
+    pub fn touchscreen_named(name: &str) -> Self {
+        Self::new(name, &[DeviceCapability::Touch])
     }
 
     pub fn keyboard() -> Self {
@@ -330,11 +336,10 @@ impl TouchEvent<FakeInput> for FakeTouchUpEvent {
 
 impl TouchUpEvent<FakeInput> for FakeTouchUpEvent {}
 
-/// A hardware-level touch cancel — libinput sends one when it loses track of
-/// the whole sequence. `on_touch_cancel` ignores the event entirely (it only
-/// exists to run
-/// [`DriftWm::cancel_touch_sequence`](crate::state::DriftWm::cancel_touch_sequence)),
-/// so the slot carried here is never read.
+/// A hardware-level touch cancel for one finger, e.g. a palm libinput stops
+/// tracking. `on_touch_cancel` releases the seat slot of the finger it names,
+/// then still ends the whole sequence through
+/// [`DriftWm::cancel_touch_sequence`](crate::state::DriftWm::cancel_touch_sequence).
 pub struct FakeTouchCancelEvent {
     device: FakeDevice,
     slot: TouchSlot,
@@ -655,10 +660,11 @@ fn assert_on_viewport(f: &mut Fixture, screen: Point<f64, Logical>) {
 ///
 /// Touch resolves its output from the *device* instead
 /// (`DriftWm::touch_output_for_device`), so with more than one output this can
-/// answer for the wrong viewport; every scenario so far has one, where the two
-/// agree. This is also the inverse of the mapping under test, so it can only
-/// aim a scenario, never confirm the mapping — `input_dispatch` has a scenario
-/// that checks that from hand-computed numbers.
+/// answer for the wrong viewport: a multi-output touch scenario either keeps
+/// the outputs' cameras and sizes identical or reports screen positions
+/// directly ([`touch_down_screen_at`]). This is also the inverse of the mapping
+/// under test, so it can only aim a scenario, never confirm the mapping —
+/// `input_dispatch` has a scenario that checks that from hand-computed numbers.
 fn screen_of(f: &mut Fixture, canvas: Point<f64, Logical>) -> Point<f64, Logical> {
     let camera = f.state().camera();
     let zoom = f.state().zoom();
@@ -744,6 +750,19 @@ pub fn button_event(device: &FakeDevice, button: u32, state: ButtonState) -> Inp
             device: device.clone(),
             button,
             state,
+            time: next_time(),
+        },
+    }
+}
+
+pub fn relative_motion_event(
+    device: &FakeDevice,
+    delta: Point<f64, Logical>,
+) -> InputEvent<FakeInput> {
+    InputEvent::PointerMotion {
+        event: FakeRelativeEvent {
+            device: device.clone(),
+            delta,
             time: next_time(),
         },
     }
@@ -856,11 +875,22 @@ pub fn touch_motion(f: &mut Fixture, at: Point<f64, Logical>, slot: u32) {
 /// multi-event drag at many times real speed, and the velocity the drag
 /// banks comes back as a coast of thousands of pixels.
 pub fn touch_down_screen_at(f: &mut Fixture, at: Point<f64, Logical>, slot: u32, time_ms: u32) {
+    touch_down_screen_from(f, &FakeDevice::touchscreen(), at, slot, time_ms);
+}
+
+/// [`touch_down_screen_at`] from a chosen touchscreen.
+pub fn touch_down_screen_from(
+    f: &mut Fixture,
+    device: &FakeDevice,
+    at: Point<f64, Logical>,
+    slot: u32,
+    time_ms: u32,
+) {
     assert_on_viewport(f, at);
     f.state()
         .process_input_event::<FakeInput>(InputEvent::TouchDown {
             event: FakeTouchDownEvent {
-                device: FakeDevice::touchscreen(),
+                device: device.clone(),
                 screen: at,
                 slot: TouchSlot::from(Some(slot)),
                 time: time_ms,
@@ -871,11 +901,22 @@ pub fn touch_down_screen_at(f: &mut Fixture, at: Point<f64, Logical>, slot: u32,
 /// Move the finger holding `slot` to the raw screen position `at`, with the
 /// timestamp pinned (see [`touch_down_screen_at`]).
 pub fn touch_motion_screen_at(f: &mut Fixture, at: Point<f64, Logical>, slot: u32, time_ms: u32) {
+    touch_motion_screen_from(f, &FakeDevice::touchscreen(), at, slot, time_ms);
+}
+
+/// [`touch_motion_screen_at`] from a chosen touchscreen.
+pub fn touch_motion_screen_from(
+    f: &mut Fixture,
+    device: &FakeDevice,
+    at: Point<f64, Logical>,
+    slot: u32,
+    time_ms: u32,
+) {
     assert_on_viewport(f, at);
     f.state()
         .process_input_event::<FakeInput>(InputEvent::TouchMotion {
             event: FakeTouchMotionEvent {
-                device: FakeDevice::touchscreen(),
+                device: device.clone(),
                 screen: at,
                 slot: TouchSlot::from(Some(slot)),
                 time: time_ms,
@@ -902,13 +943,31 @@ pub fn touch_up(f: &mut Fixture, slot: u32) {
     f.state().process_input_event::<FakeInput>(event);
 }
 
-/// A hardware touch cancel, covering the whole sequence rather than one slot.
+/// [`touch_up`] from a chosen touchscreen.
+pub fn touch_up_from(f: &mut Fixture, device: &FakeDevice, slot: u32) {
+    f.state()
+        .process_input_event::<FakeInput>(InputEvent::TouchUp {
+            event: FakeTouchUpEvent {
+                device: device.clone(),
+                slot: TouchSlot::from(Some(slot)),
+                time: next_time(),
+            },
+        });
+}
+
+/// A hardware touch cancel naming slot 0 of the default touchscreen. Whatever
+/// finger it names, the handler ends the whole sequence.
 pub fn touch_cancel(f: &mut Fixture) {
+    touch_cancel_from(f, &FakeDevice::touchscreen(), 0);
+}
+
+/// A hardware touch cancel naming `slot` of a chosen touchscreen.
+pub fn touch_cancel_from(f: &mut Fixture, device: &FakeDevice, slot: u32) {
     f.state()
         .process_input_event::<FakeInput>(InputEvent::TouchCancel {
             event: FakeTouchCancelEvent {
-                device: FakeDevice::touchscreen(),
-                slot: TouchSlot::from(Some(0)),
+                device: device.clone(),
+                slot: TouchSlot::from(Some(slot)),
                 time: next_time(),
             },
         });

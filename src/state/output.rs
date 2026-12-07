@@ -12,8 +12,8 @@ use driftwm::stage::StageElement;
 #[cfg(test)]
 use super::OutputState;
 use super::{
-    CameraSeed, DriftWm, StageWindow, canvas_render_loc, init_output_state, output_logical_size,
-    output_state,
+    CameraSeed, DriftWm, SessionLock, StageWindow, canvas_render_loc, init_output_state,
+    output_logical_size, output_state,
 };
 
 impl DriftWm {
@@ -103,15 +103,33 @@ impl DriftWm {
             // outlives its output.
             self.exit_fullscreen_on(old);
             // Windows never enter placeholder outputs (membership refresh excludes
-            // them), but a layer-shell surface created while headless still gets
-            // entered on the placeholder by the layer map; drain those enters so
-            // clients see the old output's leave before the new output's enter.
+            // them) and a screen-anchored layer surface created while headless is
+            // closed at once, but one closed at the unplug stays in the
+            // placeholder's layer map until its client destroys it, and the map's
+            // arrange enters it there; drain those enters so clients see the old
+            // output's leave before the new output's enter.
             old.leave_all();
+            // Its view may have moved since the unplug held it: a window mapped
+            // while headless flies the camera to it.
+            self.hold_view_for_reconnect(old);
             self.space.unmap_output(old);
             self.render.remove_output(&old.name());
         }
         self.disconnected_outputs.clear();
         self.focused_output = None;
+    }
+
+    /// Hold `output`'s view for its reconnect, as the view a flight under way
+    /// lands on, and keep it in the session file, which keeps every output not
+    /// mapped.
+    fn hold_view_for_reconnect(&mut self, output: &Output) {
+        let (camera, zoom) = self.landing_view_on(output);
+        let (x, y) = driftwm::canvas::viewport_center(camera, zoom, output_logical_size(output));
+        self.unplugged_cameras
+            .insert(output.name(), (CameraSeed::Center { x, y }, zoom));
+        self.session_store
+            .durable_cameras
+            .insert(output.name(), (camera, zoom));
     }
 
     /// Backend-independent connect policy for a freshly created output. The
@@ -165,7 +183,11 @@ impl DriftWm {
         // hand-edit / corruption reaching here via the runtime file, which has
         // no validation of its own) is ignored so the output keeps its default
         // camera instead of an inf/NaN viewport.
-        if let Some(&(seed, saved_zoom)) = saved.get(&output.name()) {
+        // The view held since this output was unplugged wins over `saved`,
+        // whose state-file entry can predate the unplug; for a placeholder's
+        // output the retire above has just refreshed it.
+        let held = self.unplugged_cameras.get(&output.name()).copied();
+        if let Some((seed, saved_zoom)) = held.or_else(|| saved.get(&output.name()).copied()) {
             let saved_cam = seed.resolve(saved_zoom, logical);
             if super::session_store::valid_camera_seed(saved_cam, saved_zoom) {
                 let mut os = output_state(output);
@@ -184,6 +206,8 @@ impl DriftWm {
                 );
             }
         }
+        // Mapped below, so the state file lists this output's view again.
+        self.unplugged_cameras.remove(&output.name());
 
         // The first output created takes focus and the pointer.
         if self.focused_output.is_none() {
@@ -280,6 +304,13 @@ impl DriftWm {
             layer.layer_surface().send_close();
         }
 
+        // The pointer unset below would end a menu's grab without dismissing the
+        // menu or clearing its record, on whichever output the menu is open.
+        let menu_dismissed = self.popup_grab.is_some();
+        if menu_dismissed {
+            self.tear_down_popup_grab();
+        }
+
         // Grabs (move/resize/pan/navigate) clone the Output and keep mutating its
         // per-output state on every motion. Cancel before the output goes away.
         if let Some(pointer) = self.seat.get_pointer() {
@@ -292,6 +323,10 @@ impl DriftWm {
         }
 
         self.exit_fullscreen_on(output);
+        // After the fullscreen exit, which puts back the view from before the
+        // fullscreen. A last monitor's placeholder writes its live view to the
+        // session file until it is retired.
+        self.hold_view_for_reconnect(output);
         self.render.remove_output(&output.name());
         self.lock_surfaces.remove(output);
         self.redraws_needed.remove(output);
@@ -346,6 +381,24 @@ impl DriftWm {
                         ));
                         self.warp_pointer(center);
                     }
+                }
+            }
+        }
+
+        // Last, so neither this output's lock surface nor the active output
+        // still naming this one can steer the pick.
+        match self.session_lock {
+            // The keyboard may be on the lock surface just dropped.
+            SessionLock::Locked { .. } => self.focus_lock_surface(),
+            // Hands out no keyboard, as a lock-surface commit before `Locked`
+            // does not: entering `Locked` hands it out.
+            SessionLock::Pending { .. } => {}
+            SessionLock::Unlocked => {
+                if menu_dismissed {
+                    // The torn-down grab left the keyboard where it was, so the
+                    // pointer unset had none to hand back.
+                    let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                    self.update_keyboard_focus(serial);
                 }
             }
         }
@@ -525,8 +578,7 @@ impl DriftWm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use driftwm::canvas::MomentumState;
-    use std::time::Instant;
+    use driftwm::canvas::{MomentumState, ViewVelocity};
 
     fn mock_output_state(
         camera: (f64, f64),
@@ -548,13 +600,13 @@ mod tests {
             edge_pan_screen_pos: None,
             edge_pan_delay: None,
             last_rendered_camera: Point::from(camera),
-            last_frame_instant: Instant::now(),
             layout_position: Point::from(layout_position),
             home_return: None,
             fullscreen_return: None,
             active_bookmark: None,
             backend_owned_mode: false,
             render_only_transform: false,
+            view_velocity: ViewVelocity::default(),
         }
     }
 

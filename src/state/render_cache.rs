@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::backend::renderer::gles::element::PixelShaderElement;
-use smithay::backend::renderer::gles::{GlesPixelProgram, GlesTexProgram};
+use smithay::backend::renderer::gles::{GlesPixelProgram, GlesRenderer, GlesTexProgram};
 use smithay::reexports::wayland_server::backend::ObjectId;
 
 use crate::decorations::DecorationKey;
@@ -16,6 +16,7 @@ pub type BorderCacheEntry = (PixelShaderElement, Option<crate::render::BorderPhy
 pub struct RenderCache {
     pub shadow_shader: Option<GlesPixelProgram>,
     pub border_shader: Option<GlesPixelProgram>,
+    pub fill_shader: Option<GlesPixelProgram>,
     pub corner_clip_shader: Option<GlesTexProgram>,
     pub background_shader: Option<GlesPixelProgram>,
     /// `u_time` is referenced — drives per-frame redraws.
@@ -26,6 +27,9 @@ pub struct RenderCache {
     pub background_uses_camera: bool,
     /// `u_zoom` is referenced — gates zoom-driven uniform pushes.
     pub background_uses_zoom: bool,
+    /// `u_camera_velocity` or `u_zoom_velocity` is referenced — gates velocity
+    /// pushes, and keeps a frame coming until the reading has settled to zero.
+    pub background_uses_velocity: bool,
     pub blur_down_shader: Option<GlesTexProgram>,
     pub blur_up_shader: Option<GlesTexProgram>,
     pub blur_mask_shader: Option<GlesTexProgram>,
@@ -93,11 +97,13 @@ impl RenderCache {
         Self {
             shadow_shader: None,
             border_shader: None,
+            fill_shader: None,
             corner_clip_shader: None,
             background_shader: None,
             background_is_animated: false,
             background_uses_camera: false,
             background_uses_zoom: false,
+            background_uses_velocity: false,
             blur_down_shader: None,
             blur_up_shader: None,
             blur_mask_shader: None,
@@ -122,6 +128,23 @@ impl RenderCache {
             cached_tile_chunks: HashMap::new(),
             cached_shader_chunks: HashMap::new(),
         }
+    }
+
+    /// Compile the chrome and blur programs into a new GL context. The
+    /// background's programs aren't here: they follow the config, so
+    /// `init_background` builds them on demand and reload drops them.
+    pub fn compile_shaders(&mut self, renderer: &mut GlesRenderer) {
+        self.shadow_shader = crate::render::compile_shadow_shader(renderer);
+        self.border_shader = crate::render::compile_border_shader(renderer);
+        self.fill_shader = crate::render::compile_fill_shader(renderer);
+        self.corner_clip_shader = crate::render::compile_corner_clip_shader(renderer);
+        let (blur_down, blur_up, blur_mask) = crate::render::compile_blur_shaders(renderer);
+        self.blur_down_shader = blur_down;
+        self.blur_up_shader = blur_up;
+        self.blur_mask_shader = blur_mask;
+        // The blur's wrap mode is a property of the GL context, and this is a
+        // new one.
+        self.blur_wrap_mode = None;
     }
 
     pub fn remove_capture_state(&mut self, output_name: &str) {

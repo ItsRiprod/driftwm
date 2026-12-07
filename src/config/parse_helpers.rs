@@ -11,12 +11,13 @@ use smithay::utils::Transform;
 use super::parse::{parse_key_combo, parse_mouse_binding};
 use super::toml::{
     BackendFileConfig, DecorationFileConfig, EffectsFileConfig, HotCornersFile,
-    OutputOutlineConfig, OutputRuleFile, PassListFile, WindowRuleFile,
+    OutputOutlineConfig, OutputRuleFile, PassListFile, RestoreWindowsFile, WidgetFile,
+    WindowRuleFile,
 };
 use super::types::{
     BackendConfig, DecorationConfig, DecorationMode, EffectsConfig, FocusPlacement, FontWeight,
     GpuScope, HotCorners, ModKey, OutputConfig, OutputMode, OutputOutlineSettings, OutputPosition,
-    PassList, Pattern, RenderGpu, TitleAlign, WindowRule,
+    PassList, Pattern, RenderGpu, RestoreWindows, TitleAlign, WidgetKind, WindowRule,
 };
 
 /// How actionable a config warning is. The error bar has room for one message,
@@ -94,7 +95,8 @@ pub(super) fn unit_range_or_default(
 /// Validate a value the code goes on to *divide by*: reject `<= 0`/NaN back to
 /// `default` with a warning. Flooring at zero would be wrong here — zero isn't a
 /// hair trigger, it makes the ratio the value feeds infinite (or NaN at rest),
-/// and nothing measured against that ratio can ever win.
+/// and nothing measured against that ratio can ever win. `inf` passes, as in
+/// [`non_negative_or_inf`].
 pub(super) fn positive_or_default(
     value: Option<f64>,
     field: &str,
@@ -106,6 +108,28 @@ pub(super) fn positive_or_default(
             collect_warn(
                 errors,
                 format!("config: {field} {v} must be positive, using {default}"),
+            );
+            default
+        }
+        other => other.unwrap_or(default),
+    }
+}
+
+/// Reject `inf` and `nan`, which TOML accepts as floats, back to `default` with
+/// a warning, ahead of the key's own range check. A floor at zero alone would
+/// pass `inf` on, where it sends the camera, the zoom or a window to infinity,
+/// and turn `nan` and `-inf` into 0, which means "off" for several keys.
+pub(super) fn finite_or_default(
+    value: Option<f64>,
+    field: &str,
+    default: f64,
+    errors: &mut Warnings,
+) -> f64 {
+    match value {
+        Some(v) if !v.is_finite() => {
+            collect_warn(
+                errors,
+                format!("config: {field} {v} must be a finite number, using {default}"),
             );
             default
         }
@@ -135,8 +159,49 @@ where
     }
 }
 
+/// [`finite_or_default`], then [`non_negative`], under one key name. For a key
+/// whose `inf` would send the camera, the zoom or a window to infinity.
+pub(super) fn finite_non_negative(
+    value: Option<f64>,
+    field: &str,
+    default: f64,
+    errors: &mut Warnings,
+) -> f64 {
+    non_negative(
+        finite_or_default(value, field, default, errors),
+        field,
+        errors,
+    )
+}
+
+/// [`non_negative`], with `nan` back to `default` and a warning rather than to
+/// 0. For a threshold or distance, where `inf` reads as "never" or "always" and
+/// passes.
+pub(super) fn non_negative_or_inf(
+    value: Option<f64>,
+    field: &str,
+    default: f64,
+    errors: &mut Warnings,
+) -> f64 {
+    match value {
+        Some(v) if v.is_nan() => {
+            collect_warn(
+                errors,
+                format!("config: {field} {v} is not a number, using {default}"),
+            );
+            default
+        }
+        other => non_negative(other.unwrap_or(default), field, errors),
+    }
+}
+
 pub(super) fn parse_color(s: &str) -> Option<[u8; 4]> {
     let hex = s.strip_prefix('#')?;
+    // The slices below are byte offsets, which a multi-byte character straddles,
+    // and `from_str_radix` takes a leading `+` in each pair.
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     match hex.len() {
         6 => {
             let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -341,7 +406,7 @@ pub(super) fn parse_decoration_config(
     }
 }
 
-fn parse_pattern(s: String, errors: &mut Warnings) -> Pattern {
+pub(super) fn parse_pattern(s: String, errors: &mut Warnings) -> Pattern {
     // Strings wrapped in `/…/` are treated as regular expressions.
     // Everything else is a glob pattern (`*` = any sequence of chars).
     if s.len() >= 2 && s.starts_with('/') && s.ends_with('/') {
@@ -424,6 +489,34 @@ pub(super) fn parse_window_rule(
             None
         }
     };
+    let widget = match r.widget {
+        None | Some(WidgetFile::Bool(false)) => None,
+        Some(WidgetFile::Bool(true)) => Some(WidgetKind::Fixed),
+        Some(WidgetFile::Name(name)) => match name.as_str() {
+            "movable" => Some(WidgetKind::Movable),
+            other => {
+                collect_warn(
+                    errors,
+                    format!("config: unknown widget '{other}', using false"),
+                );
+                None
+            }
+        },
+    };
+    let restore_windows = r
+        .restore_windows
+        .and_then(|raw| match parse_restore_windows(raw) {
+            Ok(mode) => Some(mode),
+            Err(other) => {
+                collect_warn(
+                    errors,
+                    format!(
+                        "config: unknown restore_windows '{other}' in a window rule, ignoring it"
+                    ),
+                );
+                None
+            }
+        });
     let pass_keys = parse_pass_list(r.pass_keys, "pass_keys", "key", errors, |s| {
         parse_key_combo(s, mod_key).map(|mut c| {
             c.normalize();
@@ -482,10 +575,10 @@ pub(super) fn parse_window_rule(
         size,
         fullscreen: r.fullscreen,
         focus_on_open: r.focus_on_open,
-        widget: r.widget,
+        widget,
         pinned_to_screen: r.pinned_to_screen,
         suspend_on_close: r.suspend_on_close,
-        restore_windows: r.restore_windows,
+        restore_windows,
         preserve_aspect_ratio: r.preserve_aspect_ratio,
         decoration,
         blur: r.blur.unwrap_or(false),
@@ -502,6 +595,17 @@ pub(super) fn parse_window_rule(
     })
 }
 
+/// The mode a `restore_windows` value names, or the unknown name back for the
+/// caller to warn about.
+pub(super) fn parse_restore_windows(raw: RestoreWindowsFile) -> Result<RestoreWindows, String> {
+    match raw {
+        RestoreWindowsFile::Bool(false) => Ok(RestoreWindows::Off),
+        RestoreWindowsFile::Bool(true) => Ok(RestoreWindows::StandIn),
+        RestoreWindowsFile::Name(name) if name == "relaunch" => Ok(RestoreWindows::Relaunch),
+        RestoreWindowsFile::Name(name) => Err(name),
+    }
+}
+
 pub(super) fn parse_effects_config(raw: EffectsFileConfig, errors: &mut Warnings) -> EffectsConfig {
     if raw.animate_blur.is_some() {
         collect_warn(
@@ -513,11 +617,7 @@ pub(super) fn parse_effects_config(raw: EffectsFileConfig, errors: &mut Warnings
     }
     EffectsConfig {
         blur_radius: raw.blur_radius.unwrap_or(5),
-        blur_strength: non_negative(
-            raw.blur_strength.unwrap_or(1.5),
-            "effects.blur_strength",
-            errors,
-        ),
+        blur_strength: finite_non_negative(raw.blur_strength, "effects.blur_strength", 1.5, errors),
         // 0 = off (frost freezes, stops re-sampling the animated wallpaper).
         animate_blur_fps: raw.animate_blur_fps.unwrap_or(20).min(144),
         animation_speed: unit_range_or_default(
@@ -668,7 +768,12 @@ pub(super) fn parse_output_rule(
     errors: &mut Warnings,
 ) -> Result<OutputConfig, String> {
     let scale = match r.scale {
-        Some(s) if s <= 0.0 => return Err(format!("scale must be positive, got {s}")),
+        Some(s) if !(s.is_finite() && s > 0.0) => {
+            return Err(format!(
+                "scale {s} for '{}' must be positive and finite",
+                r.name
+            ));
+        }
         other => other,
     };
     let transform = r.transform.map(|s| parse_transform(&s)).transpose()?;
@@ -717,6 +822,23 @@ pub(super) fn parse_output_rule(
         parsed
     });
 
+    // Warn-and-inherit too, not the clamp to 0 `[snap] outer_gap` takes: an
+    // entry has the `[snap]` value to fall back on.
+    let outer_gap = r.outer_gap.filter(|&gap| {
+        let valid = gap.is_finite() && gap >= 0.0;
+        if !valid {
+            collect_warn(
+                errors,
+                format!(
+                    "config: [[outputs]] outer_gap {gap} for '{}' must be a finite \
+                     number, 0 or more, using [snap] outer_gap",
+                    r.name
+                ),
+            );
+        }
+        valid
+    });
+
     Ok(OutputConfig {
         name: r.name,
         scale,
@@ -725,6 +847,7 @@ pub(super) fn parse_output_rule(
         mode,
         hot_corners,
         focus_placement,
+        outer_gap,
     })
 }
 
@@ -825,6 +948,55 @@ mod tests {
         assert_eq!(clamp_warn(f64::NAN, 0.0, 1.0, "x", &mut errors), 0.0);
         assert_eq!(non_negative(f64::NAN, "y", &mut errors), 0.0);
         assert_eq!(errors.len(), 2);
+    }
+
+    #[test]
+    fn finite_or_default_rejects_infinity_and_nan_to_the_default() {
+        let mut errors = Vec::new();
+        for v in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(finite_or_default(Some(v), "x", 2.0, &mut errors), 2.0);
+        }
+        assert_eq!(errors.len(), 3);
+    }
+
+    #[test]
+    fn finite_or_default_leaves_finite_values_to_the_range_check() {
+        let mut errors = Vec::new();
+        assert_eq!(finite_or_default(Some(-3.0), "x", 2.0, &mut errors), -3.0);
+        assert_eq!(finite_or_default(Some(0.0), "x", 2.0, &mut errors), 0.0);
+        assert_eq!(finite_or_default(None, "x", 2.0, &mut errors), 2.0);
+        assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn parse_color_rejects_non_ascii_rather_than_slicing_inside_a_character() {
+        // Six, six and eight bytes after the '#': each reaches a branch whose
+        // byte slices would land inside a multi-byte character.
+        for s in ["#a\u{441}\u{441}0", "#1€23", "#a€bbbb"] {
+            assert_eq!(parse_color(s), None, "input: {s}");
+        }
+        assert_eq!(parse_color("#aabbcc"), Some([0xaa, 0xbb, 0xcc, 0xff]));
+    }
+
+    #[test]
+    fn parse_color_rejects_a_sign_inside_a_pair() {
+        for s in ["#+f+f+f", "#-f-f-f", "#+f+f+f+f", "#-0-0-0-0"] {
+            assert_eq!(parse_color(s), None, "input: {s}");
+        }
+    }
+
+    #[test]
+    fn parse_color_accepts_six_and_eight_hex_digits_in_either_case() {
+        let cases = [
+            ("#000000", [0x00, 0x00, 0x00, 0xff]),
+            ("#ffffff", [0xff, 0xff, 0xff, 0xff]),
+            ("#AaBbCc", [0xaa, 0xbb, 0xcc, 0xff]),
+            ("#12345678", [0x12, 0x34, 0x56, 0x78]),
+            ("#DEADbeef", [0xde, 0xad, 0xbe, 0xef]),
+        ];
+        for (s, rgba) in cases {
+            assert_eq!(parse_color(s), Some(rgba), "input: {s}");
+        }
     }
 
     #[test]

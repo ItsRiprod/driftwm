@@ -10,6 +10,7 @@
 //! all clients and asserts `debug_counters` return to the construction-time
 //! baseline (opt out with `Fixture::skip_baseline_check`).
 
+mod back_pan;
 mod capture_client;
 mod client;
 mod fixture;
@@ -27,9 +28,11 @@ mod auto_navigate_click;
 mod auto_placement;
 mod blur_pixels;
 mod bookmarks;
+mod button_actions;
 mod camera_animation;
 mod camera_zoom_ipc;
 mod capture_pixels;
+mod chrome_pixels;
 mod cli_docs;
 mod client_teardown;
 mod config_reload;
@@ -57,17 +60,22 @@ mod hotplug;
 mod hover_focus;
 mod input_dispatch;
 mod interact_min;
+mod ipc_bindings;
 mod ipc_bounds;
 mod ipc_cursor;
 mod ipc_focus;
+mod ipc_placed_only;
 mod ipc_socket;
 mod layer_bindings;
 mod layer_destroy_focus;
 mod layer_frame_gating;
+mod layer_hide_focus;
+mod layer_map_focus;
 mod layer_popup_focus;
 mod layer_resize;
 #[path = "../driftly/tests/lua_types.rs"]
 mod lua_types;
+mod nested_state_file;
 mod opacity;
 mod outer_gap;
 mod pass_mouse;
@@ -81,10 +89,12 @@ mod popups;
 mod pull_cost;
 mod real_clients;
 mod relaunch;
+mod relaunch_line;
 mod render_pixels;
 mod resize_actions;
 mod resize_ipc;
 mod resize_parity;
+mod restore_relaunch;
 mod screenshot_write;
 mod scroll_liftoff;
 mod send_to_output;
@@ -100,16 +110,24 @@ mod suspended;
 mod tablet;
 #[path = "../driftly/tests/tiling.rs"]
 mod tiling;
+mod toggle_decoration;
+mod touch_drag;
+mod touch_layer_chrome;
+mod touch_output;
 mod trackpad_send_events;
 mod translucent_fullscreen;
+mod view_velocity;
 mod virtual_keyboard;
 #[path = "../driftly/tests/virtual_pointer.rs"]
 mod virtual_pointer;
+mod widget_snap;
+mod widget_stacking;
 mod window_animation;
 mod window_mode;
 mod window_opening;
 mod window_pid;
 mod window_rules;
+mod zero_relative_motion;
 mod zoom_to_fit;
 mod zoomed_damage;
 
@@ -129,29 +147,43 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 const TICK: Duration = Duration::from_millis(16);
 const MAX_TICKS: usize = 600;
 
-/// Run both viewport animations to completion, in the order a real frame loop
-/// ticks them (zoom first, so the camera uses the recomputed target).
-///
-/// The per-frame fullscreen disarm is part of that order, not an optimization:
-/// `set_zoom` refuses on a fullscreen output, so `apply_zoom_animation` can never
-/// retire a `zoom_target` armed there and a loop without the disarm would spin to
-/// the panic below instead of settling.
+/// Tick the viewports at a fixed `TICK` until the active output's camera and
+/// zoom flights land. On a fullscreen output they never arrive, so this
+/// settles only because the tick's fullscreen disarm drops them.
 fn settle(f: &mut Fixture) {
     for _ in 0..MAX_TICKS {
         if f.state().camera_target().is_none() && f.state().zoom_target().is_none() {
             return;
         }
-        if let Some(output) = f.state().active_output() {
-            f.state().disarm_view_flight_on_fullscreen(&output);
-        }
-        f.state().apply_zoom_animation(TICK);
-        f.state().apply_camera_animation(TICK);
+        f.state().tick_viewports(TICK);
     }
     panic!("viewport animation did not converge within {MAX_TICKS} ticks");
 }
 
+/// Park the viewport at `camera`/`zoom` with nothing in flight; mapping arms a
+/// navigation that would otherwise make a later settle land elsewhere.
+fn park_view(f: &mut Fixture, camera: Point<f64, Logical>, zoom: f64) {
+    f.state().with_output_state(|os| {
+        os.camera = camera;
+        os.camera_target = None;
+        os.zoom = zoom;
+        os.zoom_target = None;
+        os.zoom_animation_anchor = None;
+    });
+}
+
+/// Fails on any warning: a warning means the loader dropped, clamped or ignored
+/// a value, so the test would not run on the config it wrote.
 fn config(toml: &str) -> Config {
-    Config::from_toml(toml).unwrap()
+    let (config, warnings) = Config::from_toml_collect(toml).unwrap();
+    assert!(warnings.is_empty(), "test config warns: {warnings:#?}");
+    config
+}
+
+#[test]
+#[should_panic(expected = "test config warns")]
+fn config_helper_panics_on_a_warning() {
+    config(r#"mod_key = "hyper""#);
 }
 
 /// Drive real-time ticks until every window animation prunes, panicking on
@@ -270,6 +302,40 @@ fn map_window_with_limits(
 
 fn window_position(f: &mut Fixture, window: &Window) -> Point<i32, Logical> {
     f.state().stage.position_of(window).expect("staged")
+}
+
+/// `widget` stacks below `window`, and where the two overlap the hit-test finds
+/// `window`: a widget paints beneath the windows, so it must not take their
+/// input either. `when` names the step in the failure message.
+fn assert_widget_below(f: &mut Fixture, widget: &Window, window: &Window, when: &str) {
+    let z = |f: &mut Fixture, w: &Window| {
+        f.state()
+            .stage
+            .windows()
+            .position(|e| e == w)
+            .expect("staged")
+    };
+    assert!(
+        z(f, widget) < z(f, window),
+        "{when}: the widget stacks below the window"
+    );
+
+    let rect = |f: &mut Fixture, w: &Window| {
+        smithay::utils::Rectangle::new(window_position(f, w), w.geometry().size)
+    };
+    let overlap = rect(f, widget)
+        .intersection(rect(f, window))
+        .unwrap_or_else(|| panic!("{when}: test setup bug: the widget must overlap the window"));
+    let probe = Point::from((
+        overlap.loc.x + overlap.size.w / 2,
+        overlap.loc.y + overlap.size.h / 2,
+    ))
+    .to_f64();
+    assert_eq!(
+        f.state().topmost_client_under(probe).as_ref(),
+        Some(window),
+        "{when}: the overlap belongs to the window"
+    );
 }
 
 fn configure_count(
@@ -498,10 +564,9 @@ fn to_canvas(f: &mut Fixture, screen: Point<f64, Logical>) -> Point<f64, Logical
     driftwm::canvas::screen_to_canvas(driftwm::canvas::ScreenPos(screen), camera, zoom).0
 }
 
-/// Register an SSD title bar for `window`, exactly as the compositor does on the
-/// first sized commit under `default_mode = "server"`. The headless test client
-/// never binds xdg-decoration, so that commit path doesn't run — do it directly
-/// so the hit-tests report the window's chrome bands.
+/// Register an SSD title bar for `window` alone, as the compositor does on the
+/// first sized commit of a window a `decoration = "server"` rule matches, so the
+/// hit-tests report the window's chrome bands.
 fn give_ssd(f: &mut Fixture, window: &Window) {
     use smithay::reexports::wayland_server::Resource;
     let width = window.geometry().size.w;
@@ -606,6 +671,90 @@ fn seed_fit_and_fill(f: &mut Fixture, window: &Window) {
         .with_pending_state(|s| s.states.set(xdg_toplevel::State::Maximized));
 }
 
+/// A rect's edges, left/top/right/bottom, compared by bits: plain `==` takes
+/// `-0.0` for `0.0`, and a zero-length translate can flip one, so only the bits
+/// show an unmoved record came back untouched.
+#[derive(Clone, Copy, Debug)]
+struct Edges([f64; 4]);
+
+impl PartialEq for Edges {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.map(f64::to_bits) == other.0.map(f64::to_bits)
+    }
+}
+
+impl Edges {
+    fn of(r: &driftwm::layout::snap::SnapRect) -> Self {
+        Self([r.x_low, r.y_low, r.x_high, r.y_high])
+    }
+
+    fn moved_by(self, d: Point<i32, Logical>) -> Self {
+        let [left, top, right, bottom] = self.0;
+        let (dx, dy) = (f64::from(d.x), f64::from(d.y));
+        Self([left + dx, top + dy, right + dx, bottom + dy])
+    }
+}
+
+/// `window`'s fill record as plain data: `FillSaved` is neither `Clone` nor
+/// `PartialEq`.
+#[derive(Debug, PartialEq)]
+struct FillRecord {
+    pre_fill_position: Point<i32, Logical>,
+    pre_fill_size: smithay::utils::Size<i32, Logical>,
+    viewport_bounds: Edges,
+    viewport_output: String,
+    filled_at: Point<i32, Logical>,
+}
+
+impl FillRecord {
+    fn of(f: &mut Fixture, window: &Window) -> Option<Self> {
+        let saved = f.state().stage.fill_saved(window)?;
+        Some(Self {
+            pre_fill_position: saved.pre_fill_position,
+            pre_fill_size: saved.pre_fill_size,
+            viewport_bounds: Edges::of(&saved.viewport_bounds),
+            viewport_output: saved.viewport_output.clone(),
+            filled_at: saved.filled_at,
+        })
+    }
+
+    /// The record after a neighbour pushes the window by `d`: the size and
+    /// output stay.
+    fn moved_by(&self, d: Point<i32, Logical>) -> Self {
+        Self {
+            pre_fill_position: self.pre_fill_position + d,
+            pre_fill_size: self.pre_fill_size,
+            viewport_bounds: self.viewport_bounds.moved_by(d),
+            viewport_output: self.viewport_output.clone(),
+            filled_at: self.filled_at + d,
+        }
+    }
+}
+
+/// `window`'s fit push as plain data, for the same reason as [`FillRecord`].
+#[derive(Debug, PartialEq)]
+struct FitPushRecord {
+    fitted: Edges,
+    home: Edges,
+}
+
+impl FitPushRecord {
+    fn of(f: &mut Fixture, window: &Window) -> Option<Self> {
+        let push = f.state().stage.fit_push(window)?;
+        Some(Self {
+            fitted: Edges::of(&push.fitted),
+            home: Edges::of(&push.home),
+        })
+    }
+
+    fn moved_by(&self, d: Point<i32, Logical>) -> Self {
+        Self {
+            fitted: self.fitted.moved_by(d),
+            home: self.home.moved_by(d),
+        }
+    }
+}
+
 /// Assert the whole invariant a resize entry point establishes: fit and fill
 /// membership gone, the `ResizeState` `handle_resize_commit` repositions from
 /// seeded field for field, and the toplevel told it is resizing and no longer
@@ -681,9 +830,8 @@ fn install_client_resize_grab(
     output: smithay::output::Output,
     cluster: crate::state::ClusterResizeSnapshot,
 ) {
-    use crate::grabs::{ResizeGrab, SizeConstraints, resize_screen_anchor};
-    use crate::state::{ClusterMember, StageWindow};
-    use driftwm::layout::snap::SnapState;
+    use crate::grabs::{ResizeGrab, SizeConstraints};
+    use crate::state::StageWindow;
     use smithay::input::pointer::{Focus, GrabStartData};
 
     let initial_window_location = f
@@ -697,30 +845,22 @@ fn install_client_resize_grab(
     f.state()
         .begin_client_resize(window, &surface, edges, initial_window_size, None);
 
-    let (start_screen, start_zoom) = resize_screen_anchor(&output, start);
-    let grab = ResizeGrab {
-        start_data: GrabStartData {
+    let grab = ResizeGrab::new(
+        GrabStartData {
             focus: None,
             button: driftwm::config::BTN_LEFT,
             location: start,
         },
-        target: ClusterMember::Client(window.clone()),
+        window.clone(),
         edges,
         initial_window_location,
         initial_window_size,
-        last_window_size: initial_window_size,
         output,
-        start_screen,
-        start_zoom,
-        last_clamped_location: start,
-        snap: SnapState::default(),
-        constraints: SizeConstraints::for_window(window),
-        cluster_resize: cluster,
-        pinned_initial_screen_pos: None,
-        touch_start: None,
-        touch_slots: 0,
-        locked_ratio: None,
-    };
+        SizeConstraints::for_window(window),
+        cluster,
+        None,
+        None,
+    );
 
     let pointer = f.state().seat.get_pointer().unwrap();
     let serial = SERIAL_COUNTER.next_serial();

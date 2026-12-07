@@ -17,9 +17,11 @@ app's name centered in it.
 `suspend-window` resolves the target's `app_id` against your installed
 `.desktop` entries (exact filename match, then `StartupWMClass`, then a
 case-insensitive filename match); `Terminal=true` entries don't count —
-relaunching one would open a bare terminal, not the app. No match means no
-suspended window: the action logs why and closes the window normally instead of
-leaving a placeholder that could never come back.
+relaunching one would open a bare terminal, not the app. A window with no match
+still leaves one if it has an `app_id` and carries a
+[relaunch command](#relaunch-commands); that stand-in is named by the `app_id`.
+Otherwise there is no suspended window: the action logs why and closes the
+window normally instead of leaving a placeholder that could never come back.
 
 Every stand-in wears the same chrome: a textless title bar (the centered name
 already labels it) carrying a close button. A **server-decorated** window's
@@ -112,8 +114,9 @@ restore_windows = true
 Every eligible open window is saved as you go, about a second after the canvas
 changes — pan and zoom take a longer five seconds, since a camera moves
 constantly and costs little to lose. On the next launch they come back as
-dormant suspended windows at the positions they were at; nothing auto-launches,
-you relaunch each one same as any other suspended window (or leave it be).
+dormant suspended windows at the positions they were at, and you relaunch each
+one same as any other suspended window (or leave it be). To have them relaunch
+by themselves, see [Relaunching at session start](#relaunching-at-session-start).
 
 Nothing extra is saved when the compositor exits, so a logout, a `kill -9` and a
 crash all restore whatever that rolling save last held — up to about a second of
@@ -152,6 +155,55 @@ Two things to keep in mind:
   criterion narrows only what gets *saved*; on the way back the rule is read
   off `app_id` alone, and decides for every saved window of that app.
 
+### Relaunching at session start
+
+```toml
+[session]
+restore_windows = "relaunch"
+```
+
+With `"relaunch"`, windows are saved and restored exactly as with `true`, and
+every restored stand-in then relaunches by itself as the session starts. The
+stand-ins you made on purpose, with `suspend-window` or `suspend_on_close`,
+still wait for you. A stand-in whose launch brings no window back stays a
+stand-in and is tried again at the next start.
+
+Windows of one app start one after another; different apps start together. A
+window that answers its relaunch takes its stand-in's place without moving the
+view, and one that matches no stand-in opens like any new window.
+
+A slow app still lands each window in its own slot, even one that ignores the
+activation token: until a launch is answered, the next window of that app to
+open takes its stand-in. Dialogs (a window with a parent), modal windows and
+widgets are never saved, so they are passed over: one the app shows while
+another of its windows is still starting leaves the slot to that window. A
+window of the same app that you open yourself while its relaunch is still
+starting takes the slot instead, and the app's own windows each land one slot
+further along, the last one as a new window.
+
+Some apps don't suit it; give each one a rule with `restore_windows = true`:
+
+- An app that reopens its own windows (a browser set to restore its last
+  session) ends up with extra ones, since each window gets its own launch.
+- An app that takes longer than 30 seconds to open a window: its launch has
+  given up by then, so its stand-in stays too, and the next start relaunches
+  both.
+- An app that answers a launch by handing the token to a window it already has
+  moves that window from stand-in to stand-in, and one window comes back where
+  there were several.
+
+An app also listed in `autostart` opens twice, so pick one of the two.
+
+The rule works both ways here too: `"relaunch"` for the session with a `true`
+rule for the apps that should wait, or `true` for the session with a
+`"relaunch"` rule for the few that should start by themselves.
+
+```toml
+[[window_rules]]
+app_id          = "firefox"
+restore_windows = true   # restores its own windows
+```
+
 ## `restore_camera`
 
 ```toml
@@ -165,6 +217,10 @@ on by default; with it off, every output starts at its centered camera.
 The flag is read at launch, so flipping it mid-session takes effect on the next
 launch, not immediately. (Cameras are always saved regardless, so turning it on
 later restores what your session had.)
+
+A monitor that is unplugged and plugged back in returns to the view it was left
+at, whatever this flag says. Its view is saved as well, so with the flag on it
+also comes back there after the next login.
 
 ## `restore_bookmarks`
 
@@ -181,6 +237,64 @@ name and config seeds fill the names the save lacks. With it off, the registry
 resets to the config seeds on every launch, so a `set-bookmark` or `driftwm msg
 bookmark` edit lasts only for the session. Like the camera flag, it's read at
 launch.
+
+## Relaunch commands
+
+A stand-in normally relaunches from its `.desktop` entry, which reopens the bare
+app — a terminal comes back as an empty shell. A **relaunch command** replaces
+that `Exec=` line for one window, so a relaunch can reopen what the window held:
+
+```bash
+driftwm msg relaunch-command -- kitty --directory ~/src claude --resume abc123
+```
+
+With no command (nothing after `--`) it prints the current one, and `--clear`
+removes it. A command whose first word is empty is refused, and so is an empty
+`command` list sent straight to the socket.
+
+Run from inside the window (a hook, a shell prompt), the command targets the
+window whose client process is an ancestor of the caller; pass `--id` or an
+`app_id` to target another window or a stand-in. The nearest such process
+decides, and only a window that could become a stand-in counts, so an app's
+dialogs are passed over. Where that process owns no such window (a widget) or
+several (a single-instance terminal), the request is refused: pick the window
+with `--id`. X11 windows all report xwayland-satellite as their client process,
+so ancestry never finds one: run from inside an X11 app, the command can land
+on the window the app was started from. Pass `--id` there.
+
+`--label` keeps a short name with the command:
+
+```bash
+driftwm msg relaunch-command --label notes -- kitty nvim notes.md
+```
+
+The label belongs to the command it was set with: setting a command again
+without `--label` drops it, and `--clear` removes both. Spaces around a label
+are dropped, and a label of only spaces is no label. The plain output prints
+the command alone; `--json` reports both, as
+`{"command":["kitty","nvim","notes.md"],"label":"notes"}`, with `label` `null`
+when unset.
+
+A stand-in with a relaunch command shows it on a second, smaller line under the
+app's name: the label if one is set, else the command itself. Clicking either
+line relaunches. A stand-in too short for two lines shows the name alone.
+
+The command and its label ride along everywhere the window does: they are saved
+in the session file for open windows, kept on the stand-in when the window is
+suspended or closed, and handed to the window that answers the relaunch (unless
+the app set its own command by then). That window usually takes the stand-in's
+slot; one that is already fullscreen, pinned, a widget or a dialog gets them
+while the stand-in is dismissed. The activation token is still passed in the
+environment, and for apps that ignore it the `app_id` fallback still matches
+the new window, unless that is a dialog, a modal window or a widget. A window
+with no `.desktop` entry becomes a stand-in on its command alone, named by its
+`app_id`; one with neither closes for real. A session file entry whose command
+is empty (a hand edit) still restores its window, which then relaunches from
+its `.desktop` entry if it has one; the next save drops the empty command.
+
+The command is run as you, from the compositor's environment — anything that can
+reach the IPC socket (mode `0600`) can already run commands through `exec`, so
+this adds no new access.
 
 ## The session file
 
@@ -211,9 +325,14 @@ stand-in by, in order:
    that the app picks the answering window: one with several windows open that
    forwards the token to an existing sibling will have *that* sibling moved,
    abandoning its old spot.
-2. **App identity**, as a 5-second fallback for apps that ignore the token:
-   the oldest pending relaunch of the same app_id adopts the next window of
-   that app_id to map.
+2. **App identity**, as a fallback for apps that ignore the token: the oldest
+   pending relaunch of the same app_id adopts the next window of that app_id
+   to map. The fallback lasts 5 seconds after a relaunch you start. A
+   relaunch at session start keeps it for as long as its launch is pending,
+   up to 30 seconds. While another relaunch of the same app is pending
+   beside it, its fallback, too, ends 5 seconds after it started.
+   Dialogs (a toplevel with a parent), modal windows and widgets are passed
+   over, since none of them is ever saved or suspended.
 
 ### Limitations
 
@@ -221,11 +340,12 @@ stand-in by, in order:
   single-instance apps just focus an existing window without forwarding the
   activation token) leave nothing to adopt. The stand-in reverts to dormant
   (showing the app's name again) after about 30 seconds.
-- **The 5-second fallback window is a capture hazard.** While a relaunch is
-  pending, any window of that `app_id` can be captured into the stand-in's rect
-  — one you launched by hand, or the answer to a second pending relaunch of the
-  same app (multiple relaunches match first-come, first-served by spawn order).
-  The window that was meant for the slot then places itself normally.
+- **The app identity fallback is a capture hazard.** While it lasts, any
+  window of that `app_id` but a dialog, a modal window or a widget can be
+  captured into the stand-in's rect — one you launched by hand, or the answer
+  to a second pending relaunch of the same app (multiple relaunches match
+  first-come, first-served by spawn order). The window that was meant for the
+  slot then places itself normally.
 - **An app that reports a different `app_id` on relaunch** than it was
   suspended under only adopts via the activation token — the identity
   fallback won't recognize it as the same app.

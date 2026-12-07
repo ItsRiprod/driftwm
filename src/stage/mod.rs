@@ -16,6 +16,7 @@ mod tests;
 
 pub use element::StageElement;
 
+use crate::layout::cluster::translate_rect;
 use crate::layout::snap::SnapRect;
 use smithay::utils::{Logical, Point, Size};
 use std::collections::BTreeMap;
@@ -65,7 +66,8 @@ pub struct PinnedSite {
 /// The frame rects a snapped fit pushed its cluster between, `home` being the
 /// pre-fit one. Kept so a close can put the cluster back after the window's own
 /// geometry has stopped describing the fit — a disconnect drops its title bar
-/// first, a fullscreen parks it elsewhere.
+/// first, a fullscreen parks it elsewhere. A neighbour's push carries both
+/// rects along.
 #[derive(Clone, Copy, Debug)]
 pub struct FitPush {
     pub fitted: SnapRect,
@@ -74,7 +76,7 @@ pub struct FitPush {
 
 /// What a filled window has to be handed back: the pre-fill rect an unfill
 /// restores, plus the viewport the fill grew inside so `center-window` can
-/// return to it.
+/// return to it. A neighbour's push carries the whole record along.
 ///
 /// That viewport rect is a canvas-space snapshot, not live camera state, and its
 /// lifetime is exactly fill membership's — which is why it lives here rather
@@ -169,14 +171,26 @@ impl<W: StageElement> Stage<W> {
         self.entries.iter_mut().find(|e| &e.window == window)
     }
 
-    /// Insert `window` at the top of the z-order (or move it there) and set
-    /// its position. Mirrors `Space::map_element`, which always raises.
+    /// Insert `window` at the top of the z-order and set its position. A
+    /// re-map moves and raises it again, a widget only past the widgets
+    /// directly above it: widgets paint below the windows and the input
+    /// hit-tests walk this order, so one raised past a window would take that
+    /// window's input. A first map lands on top, since the window rule that
+    /// makes a widget is not resolved yet.
     pub fn map(&mut self, window: impl Into<W>, position: Point<i32, Logical>) {
         let window = window.into();
         if let Some(idx) = self.entries.iter().position(|e| e.window == window) {
             let mut entry = self.entries.remove(idx);
             entry.position = position;
-            self.entries.push(entry);
+            let slot = if entry.window.is_widget() {
+                self.entries[idx..]
+                    .iter()
+                    .position(|e| !e.window.is_widget())
+                    .map_or(self.entries.len(), |above| idx + above)
+            } else {
+                self.entries.len()
+            };
+            self.entries.insert(slot, entry);
         } else {
             let id = ElementId(self.next_id);
             self.next_id += 1;
@@ -624,6 +638,26 @@ impl<W: StageElement> Stage<W> {
     {
         if let Some(e) = self.entry_mut(window) {
             e.fill_saved = None;
+        }
+    }
+
+    /// Move `window`'s fit push and fill records by `by` when a neighbour's
+    /// frame pushes it. The pre-fill size and the output stay.
+    pub fn translate_fit_and_fill<Q>(&mut self, window: &Q, by: Point<i32, Logical>)
+    where
+        W: PartialEq<Q>,
+    {
+        let Some(e) = self.entry_mut(window) else {
+            return;
+        };
+        if let Some(push) = &mut e.fit_push {
+            push.fitted = translate_rect(&push.fitted, by.x, by.y);
+            push.home = translate_rect(&push.home, by.x, by.y);
+        }
+        if let Some(fill) = &mut e.fill_saved {
+            fill.pre_fill_position += by;
+            fill.filled_at += by;
+            fill.viewport_bounds = translate_rect(&fill.viewport_bounds, by.x, by.y);
         }
     }
 

@@ -2,6 +2,8 @@ use smithay::backend::renderer::element::{
     Kind, memory::MemoryRenderBufferRenderElement, surface::WaylandSurfaceRenderElement,
 };
 use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
+use smithay::output::Output;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::IsAlive;
 use smithay::utils::{Physical, Point, Scale};
 use smithay::wayland::compositor::with_states;
@@ -11,11 +13,61 @@ use driftwm::canvas::{CanvasPos, canvas_to_screen};
 use super::elements::OutputRenderElements;
 use super::renderer::DriftRenderer;
 
-/// Build the cursor render element(s) for the current frame.
-/// `camera` and `zoom` are from the output being rendered; both go unused
-/// while the session is locked.
+/// Build the cursor render element(s) for the current frame on `output`.
+/// `camera` and `zoom` are from that output; both go unused while the session
+/// is locked. `alpha` dims the pointer cursor only, not a touch drag's icon.
 /// Returns `OutputRenderElements` — either xcursor memory buffers or client surface elements.
 pub fn build_cursor_elements<R: DriftRenderer>(
+    state: &mut crate::state::DriftWm,
+    renderer: &mut R,
+    output: &Output,
+    camera: Point<f64, smithay::utils::Logical>,
+    zoom: f64,
+    scale: f64,
+    alpha: f32,
+) -> Vec<OutputRenderElements<R>> {
+    let mut elements = build_pointer_elements(state, renderer, camera, zoom, scale, alpha);
+    if let Some(pos) = state.touch_drag_icon_at(output, scale)
+        && let Some(icon) = &state.dnd_icon
+    {
+        elements.extend(dnd_icon_elements(renderer, &icon.surface, pos, 1.0));
+    }
+    elements
+}
+
+impl crate::state::DriftWm {
+    /// Where a touch drag's icon goes on `output` in physical pixels; `None`
+    /// off the finger's output.
+    pub(crate) fn touch_drag_icon_at(
+        &self,
+        output: &Output,
+        scale: f64,
+    ) -> Option<Point<i32, Physical>> {
+        let icon = self.dnd_icon.as_ref().filter(|i| i.surface.alive())?;
+        let (finger_output, screen) = self.touch_state.finger(icon.touch_slot?)?;
+        if finger_output != output {
+            return None;
+        }
+        let physical: Point<f64, Physical> = screen.to_physical_precise_round(scale);
+        Some(
+            (
+                (physical.x + icon.offset.x as f64 * scale) as i32,
+                (physical.y + icon.offset.y as f64 * scale) as i32,
+            )
+                .into(),
+        )
+    }
+
+    /// The drag icon that follows the pointer: a pointer drag's only.
+    pub(crate) fn pointer_drag_icon(&self) -> Option<&crate::state::DndIcon> {
+        self.dnd_icon
+            .as_ref()
+            .filter(|icon| icon.touch_slot.is_none() && icon.surface.alive())
+    }
+}
+
+/// The pointer cursor, and a pointer drag's icon at it.
+fn build_pointer_elements<R: DriftRenderer>(
     state: &mut crate::state::DriftWm,
     renderer: &mut R,
     camera: Point<f64, smithay::utils::Logical>,
@@ -27,8 +79,9 @@ pub fn build_cursor_elements<R: DriftRenderer>(
         return vec![];
     }
     // Touch hides the pointer until the next real mouse/trackpad motion. This
-    // gate also clears the KMS hardware-cursor plane on udev, since that plane
-    // is driven from these same render elements.
+    // gate also takes the pointer off the KMS hardware-cursor plane on udev,
+    // which is fed from these same render elements; a touch drag's icon may
+    // still be on it.
     if state.cursor.hidden_by_touch {
         return vec![];
     }
@@ -92,31 +145,37 @@ pub fn build_cursor_elements<R: DriftRenderer>(
 
     // Drag-and-drop icon. `offset` is the accumulated `wl_surface.attach` delta
     // in the icon's logical pixels — apply it before scale-conversion to physical.
-    if let Some(ref icon) = state.dnd_icon
-        && icon.surface.alive()
-    {
+    if let Some(icon) = state.pointer_drag_icon() {
         let pos: Point<i32, Physical> = (
             (physical_pos.x + icon.offset.x as f64 * scale) as i32,
             (physical_pos.y + icon.offset.y as f64 * scale) as i32,
         )
             .into();
-        let surface_elems: Vec<WaylandSurfaceRenderElement<R>> =
-            smithay::backend::renderer::element::surface::render_elements_from_surface_tree(
-                renderer,
-                &icon.surface,
-                pos,
-                Scale::from(1.0),
-                alpha,
-                Kind::Cursor,
-            );
-        result.extend(
-            surface_elems
-                .into_iter()
-                .map(|e| OutputRenderElements::CursorSurface(e.into())),
-        );
+        result.extend(dnd_icon_elements(renderer, &icon.surface, pos, alpha));
     }
 
     result
+}
+
+fn dnd_icon_elements<R: DriftRenderer>(
+    renderer: &mut R,
+    surface: &WlSurface,
+    pos: Point<i32, Physical>,
+    alpha: f32,
+) -> Vec<OutputRenderElements<R>> {
+    let surface_elems: Vec<WaylandSurfaceRenderElement<R>> =
+        smithay::backend::renderer::element::surface::render_elements_from_surface_tree(
+            renderer,
+            surface,
+            pos,
+            Scale::from(1.0),
+            alpha,
+            Kind::Cursor,
+        );
+    surface_elems
+        .into_iter()
+        .map(|e| OutputRenderElements::CursorSurface(e.into()))
+        .collect()
 }
 
 /// Build xcursor memory buffer elements for a named cursor icon.

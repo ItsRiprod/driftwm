@@ -1,6 +1,6 @@
 use crate::grabs::{MoveGrab, ResizeGrab};
 use crate::state::{
-    ClusterMember, DriftWm, FocusTarget, NavZoom, PopupGrabState, StageWindow, output_logical_size,
+    DriftWm, FocusTarget, MapPending, NavZoom, PopupGrabState, StageWindow, output_logical_size,
     output_state,
 };
 use crate::surface_tree::focus_belongs_to_toplevel;
@@ -44,7 +44,7 @@ impl XdgShellHandler for DriftWm {
         let window = Window::new_wayland_window(surface);
 
         // Place at screen center (no size offset — size unknown until first commit).
-        // The pending_center set will trigger proper centering once size is known.
+        // The `map_pending` entry will trigger placement once size is known.
         let pos = self
             .active_output()
             .and_then(|o| self.space.output_geometry(&o))
@@ -60,12 +60,13 @@ impl XdgShellHandler for DriftWm {
 
         // Snapshot the focus anchor so `auto_placement_pos` can anchor a new
         // window beside it once mapping steals focus; see `focused_anchor_element`.
-        let prev_focus = self.focused_anchor_element();
-        self.auto_anchor_snapshot
-            .insert(wl_surface.clone(), prev_focus);
+        // Read before `map_window`: a focus intent still naming this wl_surface,
+        // left by a toplevel that died on it, would then resolve to the new
+        // window itself.
+        let anchor = self.focused_anchor_element();
 
-        // Initial configure is deferred to ensure_initial_configure in
-        // compositor.rs first-commit handler so rule-resolved state (size,
+        // Initial configure is deferred to the first commit, whose placement
+        // pass (`place_if_pending`) sends it, so rule-resolved state (size,
         // decoration_mode, tiled) can be batched into a single configure.
         // Sending one here would produce a configure with unresolved state,
         // and a second on first commit — SDL2/SCTK clients have historically
@@ -83,7 +84,7 @@ impl XdgShellHandler for DriftWm {
         // Focus is delivered once mapped, on first commit; activation is
         // likewise deferred to that commit so it can ride the placement
         // configure instead of arriving as a premature standalone one.
-        self.pending_center.insert(wl_surface);
+        self.map_pending.insert(wl_surface, MapPending::new(anchor));
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -104,14 +105,35 @@ impl XdgShellHandler for DriftWm {
             return;
         };
 
-        // Reject grabs whose root isn't the focused surface — xdg-shell requires
-        // popup grabs to follow user input on the focused window. A misbehaving
-        // (or hostile) client otherwise steals keyboard focus from a hidden window.
-        if !self.popup_grab_allowed(&root) {
+        // Reject grabs whose root (or a popup of it) isn't focused — xdg-shell requires
+        // popup grabs to follow user input on the focused window — or is a
+        // layer nobody can see. A misbehaving (or hostile) client otherwise
+        // steals input through a hidden window or layer.
+        //
+        // smithay keeps one popup grab chain per seat and kills a client whose
+        // grab doesn't extend the chain's topmost live popup, so a live popup
+        // on another root wins quietly. `current_grab` skips destroyed popups
+        // and returns the root when none is left; smithay's own check accepts
+        // the grab then, once its cleanup finds no live popup, whether or not
+        // that root is still alive.
+        let another_roots_chain = self.popup_grab.as_ref().is_some_and(|g| {
+            g.root != root && g.grab.current_grab().is_some_and(|top| top.0 != g.root)
+        });
+        if !self.popup_grab_allowed(&root) || another_roots_chain {
+            self.track_popup_for_dismissal(kind.wl_surface());
             let _ = smithay::desktop::PopupManager::dismiss_popup(&root, &kind);
             return;
         }
 
+        // Another root's grab still recorded here holds no live popup, but its
+        // teardown ends the seat-wide chain: run it before this menu joins the
+        // chain, not from the focus change below, where it would end this
+        // menu's grab as it is born.
+        if self.popup_grab.as_ref().is_some_and(|g| g.root != root) {
+            self.tear_down_popup_grab();
+        }
+
+        let popup_surface = kind.wl_surface().clone();
         let root_focus = FocusTarget(root.clone());
         let Ok(mut grab) = self.popups.grab_popup(root_focus, kind, &self.seat, serial) else {
             return;
@@ -138,6 +160,7 @@ impl XdgShellHandler for DriftWm {
             && !(pointer.has_grab(serial)
                 || grab.previous_serial().is_none_or(|s| pointer.has_grab(s)));
         if keyboard_mismatch || pointer_mismatch {
+            self.track_popup_for_dismissal(&popup_surface);
             grab.ungrab(PopupUngrabStrategy::All);
             return;
         }
@@ -147,12 +170,8 @@ impl XdgShellHandler for DriftWm {
         // on-demand focus. Grant it here, or the next focus recompute finds
         // the keyboard away from the grab root and tears the grab down,
         // closing the menu. Only once the grab is accepted, and before the
-        // keyboard grab is set, which would ignore the focus change. A layer
-        // hidden behind a fullscreen window is left out: it may not take the
-        // keyboard from that window.
-        if self.layer_interactivity(&root) == Some(KeyboardInteractivity::OnDemand)
-            && !self.layer_hidden_by_fullscreen(&root)
-        {
+        // keyboard grab is set, which would ignore the focus change.
+        if self.layer_interactivity(&root) == Some(KeyboardInteractivity::OnDemand) {
             self.focus_layer_if_on_demand(
                 Some(root.clone()),
                 smithay::utils::SERIAL_COUNTER.next_serial(),
@@ -286,7 +305,7 @@ impl XdgShellHandler for DriftWm {
         // focus-follow / unmap path below and before `cleanup_surface_state`,
         // which the conversion relies on to purge the surface-keyed state.
         if let Some(window) = &window
-            && let Some(conv) =
+            && let Some(mut conv) =
                 self.resolve_suspend_conversion(&wl_surface, window, fullscreen_restore_rect)
         {
             // Crossfade the dying window over the stand-in that takes its rect
@@ -298,6 +317,25 @@ impl XdgShellHandler for DriftWm {
                 fullscreen_centre,
                 true,
             );
+            // A toggle ends with the window: the stand-in takes the opened frame
+            // and neighbours follow back. A window with no canvas frame (a pin
+            // closing itself) can't carry the follow out, nor can one closing
+            // under a move or resize grab, so either is captured as worn.
+            if !self.move_or_resize_grab_is_live()
+                && self
+                    .snap_rect_for(&StageWindow::Client(window.clone()))
+                    .is_some()
+                && let Some(undo) = self.decoration_undo_plan(window, conv.rect)
+            {
+                // The follow re-maps what it moves, which raises it; a close
+                // leaves the stack as it was.
+                let stack: Vec<StageWindow> = self.stage.windows().cloned().collect();
+                self.shift_fit_cluster(window, undo.worn, undo.opened, None);
+                for element in &stack {
+                    self.stage.raise(element);
+                }
+                conv.csd = undo.csd;
+            }
             self.convert_to_suspended(window, &wl_surface, conv);
             self.cleanup_surface_state(&wl_surface);
             return;
@@ -452,7 +490,7 @@ impl XdgShellHandler for DriftWm {
 
     fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, serial: Serial) {
         let wl_surface = surface.wl_surface().clone();
-        if driftwm::config::applied_rule(&wl_surface).is_some_and(|r| r.widget) {
+        if driftwm::config::applied_rule(&wl_surface).is_some_and(|r| r.widget_is_immovable()) {
             return;
         }
         let Some(window) = self.window_for_surface(&wl_surface) else {
@@ -465,6 +503,9 @@ impl XdgShellHandler for DriftWm {
         let pointer = self.seat.get_pointer().unwrap();
         let pen = self.pointer_pen_tool();
         if let Some(start_data) = check_grab(&pointer, pen.as_ref(), &wl_surface, serial) {
+            if pointer_moves_or_resizes(&pointer) {
+                return;
+            }
             // Pinned windows move in screen space. A canvas grab would only
             // shuffle the loc-synced canvas position while the window keeps
             // rendering at its fixed `screen_pos` — i.e. the drag would do nothing.
@@ -504,6 +545,13 @@ impl XdgShellHandler for DriftWm {
         if let Some(touch) = self.seat.get_touch()
             && let Some(touch_start) = check_touch_grab(&touch, &wl_surface)
         {
+            // A repeated request, as `pointer_moves_or_resizes` describes.
+            if touch
+                .with_grab(|_, grab| grab.is::<MoveGrab>() || grab.is::<ResizeGrab>())
+                .unwrap_or(false)
+            {
+                return;
+            }
             // Stop any camera coast before building the grab — the offset
             // converts the down-time canvas point with the live camera, so a
             // coast between down and this request would skew it.
@@ -521,9 +569,14 @@ impl XdgShellHandler for DriftWm {
             let Some(initial_window_location) = self.stage.position_of(&window) else {
                 return;
             };
-            // The initiating touch-down resolved and stored the touch's output as
-            // the focused output; reuse it (no input device on this client path).
-            let Some(output) = self.active_output() else {
+            // The finger's own panel: other input can move the focused output
+            // between the touch-down and this request.
+            let Some(output) = self
+                .touch_state
+                .output_of_seat_slot(touch_start.slot)
+                .cloned()
+                .or_else(|| self.active_output())
+            else {
                 return;
             };
             // The finger's `down` was forwarded to the client (Forward mode), and
@@ -555,7 +608,7 @@ impl XdgShellHandler for DriftWm {
         edges: xdg_toplevel::ResizeEdge,
     ) {
         let wl_surface = surface.wl_surface().clone();
-        if driftwm::config::applied_rule(&wl_surface).is_some_and(|r| r.widget) {
+        if driftwm::config::applied_rule(&wl_surface).is_some_and(|r| r.widget_is_immovable()) {
             return;
         }
         let Some(window) = self.window_for_surface(&wl_surface) else {
@@ -567,6 +620,9 @@ impl XdgShellHandler for DriftWm {
         let Some(start_data) = check_grab(&pointer, pen.as_ref(), &wl_surface, serial) else {
             return;
         };
+        if pointer_moves_or_resizes(&pointer) {
+            return;
+        }
 
         let Some(initial_window_location) = self.stage.position_of(&window) else {
             return;
@@ -598,7 +654,6 @@ impl XdgShellHandler for DriftWm {
         self.cursor.grab_cursor = true;
         self.cursor.cursor_status = CursorImageStatus::Named(resize_cursor(edges));
 
-        let last_clamped_location = start_data.location;
         // CSD windows trigger resize through xdg_toplevel.resize() when
         // the user drags the client-drawn border. Honor the config flag so
         // edge-drag propagation behaves identically for SSD and CSD windows.
@@ -611,27 +666,18 @@ impl XdgShellHandler for DriftWm {
         let constraints = crate::grabs::SizeConstraints::for_window(&window);
         let locked_ratio = crate::grabs::locked_ratio_for(&window, initial_window_size);
         let grab_output = pinned_output.unwrap_or(output);
-        let (start_screen, start_zoom) =
-            crate::grabs::resize_screen_anchor(&grab_output, start_data.location);
-        let grab = ResizeGrab {
+        let grab = ResizeGrab::new(
             start_data,
-            target: ClusterMember::Client(window),
+            window,
             edges,
             initial_window_location,
             initial_window_size,
-            last_window_size: initial_window_size,
-            output: grab_output,
-            start_screen,
-            start_zoom,
-            last_clamped_location,
-            snap: driftwm::layout::snap::SnapState::default(),
+            grab_output,
             constraints,
             cluster_resize,
             pinned_initial_screen_pos,
-            touch_start: None,
-            touch_slots: 0,
             locked_ratio,
-        };
+        );
         pointer.set_grab(self, grab, serial, Focus::Clear);
     }
 }
@@ -669,6 +715,16 @@ fn check_grab(
     Some(start_data)
 }
 
+/// A move or resize grab already holds the pointer. A repeated request passes
+/// `check_grab` on that grab's own start data, and a second grab built from it
+/// would start over from the window's moved position and size, counting the
+/// drag so far twice.
+fn pointer_moves_or_resizes(pointer: &smithay::input::pointer::PointerHandle<DriftWm>) -> bool {
+    pointer
+        .with_grab(|_, grab| grab.is::<MoveGrab>() || grab.is::<ResizeGrab>())
+        .unwrap_or(false)
+}
+
 /// Touch analogue of `check_grab`: validate that the active touch grab started
 /// on (a child of) the given surface, returning its start data.
 fn check_touch_grab(
@@ -686,14 +742,29 @@ fn check_touch_grab(
 }
 
 impl DriftWm {
+    /// Make `popup` findable by a grab dismissal. A layer's popup joins its
+    /// root's popup tree on its first commit, and a grab sent before that is
+    /// answered inside it, so until then a dismissal finds nothing.
+    fn track_popup_for_dismissal(
+        &mut self,
+        popup: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    ) {
+        self.popups.commit(popup);
+    }
+
     /// Decide whether a popup grab on `root` should be honored.
     ///
     /// Rules:
     ///   - When the session is locked, only the active lock surface(s) may grab.
-    ///   - When `root` is a regular xdg-toplevel, it must currently hold keyboard
-    ///     focus. Otherwise a hidden / unfocused client could steal input.
-    ///   - Layer-shell and canvas-layer parents always pass — they grab as part
-    ///     of normal panel/menu behavior and aren't governed by window focus.
+    ///   - When `root` is a regular xdg-toplevel, keyboard focus must be on it or
+    ///     its popups. Otherwise a hidden / unfocused client could steal input.
+    ///   - Layer-shell and canvas-layer parents pass while they can be seen —
+    ///     they grab as part of normal panel/menu behavior and aren't governed
+    ///     by window focus. One with no buffer, or a screen layer behind a
+    ///     fullscreen window, would take input for a menu nobody can see. Only
+    ///     screen layers are checked against fullscreen: a canvas layer under a
+    ///     fullscreen window still passes.
+    ///   - Any other root passes.
     pub(crate) fn popup_grab_allowed(
         &self,
         root: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
@@ -710,11 +781,19 @@ impl DriftWm {
             .windows()
             .any(|w| w.wl_surface().as_deref() == Some(root));
         if !is_window {
-            return true;
+            // Applied state: a grab in the same flush as a re-map commit held
+            // by a buffer-readiness blocker is refused; rare enough to accept.
+            return self.find_layer(root).is_none_or(|layer| {
+                crate::state::layer_is_mapped(&layer) && !self.layer_hidden_by_fullscreen(root)
+            });
         }
 
+        // A menu's first key moves the focus onto its grabbed popup, and a
+        // submenu can grab after that.
         let keyboard = self.seat.get_keyboard().unwrap();
-        keyboard.current_focus().is_some_and(|f| &f.0 == root)
+        keyboard
+            .current_focus()
+            .is_some_and(|f| focus_belongs_to_toplevel(&f.0, root))
     }
 
     /// Output a popup parent at `point` should be constrained against: the

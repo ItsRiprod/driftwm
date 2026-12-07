@@ -24,7 +24,7 @@ use super::renderer::DriftRenderer;
 ///
 /// Popups push first (z-order above the surface) and are *not* corner-clipped
 /// — they can legitimately extend outside the parent's geometry (tray menus,
-/// network dropdowns, tooltips). Mirrors the window pipeline at `mod.rs:312`.
+/// network dropdowns, tooltips), as in a window's own pipeline.
 ///
 /// `push_plain` is the caller's choice of variant for non-clipped surfaces:
 /// canvas layers push as `Window` (zoom-rescaled), screen-anchored layers
@@ -60,12 +60,8 @@ fn push_layer_chrome<R: DriftRenderer>(
         .and_then(|r| r.border_color)
         .unwrap_or(state.config.decorations.border_color);
 
-    // Clone shaders so the immutable borrow on `state.render.*_shader` drops
-    // before we reborrow `state.render.{border,shadow}_cache` mutably below.
-    let corner_clip_shader = state.render.corner_clip_shader.clone();
-    let border_shader = state.render.border_shader.clone();
-    let shadow_shader = state.render.shadow_shader.clone();
-
+    // A layer with no buffer draws nothing, so a frame would outline empty space.
+    let has_content = !surface_elements.is_empty();
     let chrome_start = target.len();
     // Z-order: earlier-in-vec = nearer the top. Popups go first so they sit
     // above the (possibly corner-clipped) surface body and any border/shadow.
@@ -74,7 +70,7 @@ fn push_layer_chrome<R: DriftRenderer>(
     // Clip whenever chrome is drawn, not only when the corners round: an
     // unclipped surface's rounded-up extent covers the ring's inner stroke.
     if (border_width > 0 || corner_radius > 0)
-        && let Some(ref ccs) = corner_clip_shader
+        && let Some(ccs) = state.render.corner_clip_shader.as_ref()
     {
         let r = corner_radius as f32;
         super::push_corner_clipped_elements(
@@ -93,45 +89,19 @@ fn push_layer_chrome<R: DriftRenderer>(
     let chrome_count = target.len() - chrome_start;
 
     // Layers don't keyboard-focus as a "current window" — always unfocused color.
-    if border_width > 0
-        && let Some(ref bs) = border_shader
-    {
-        super::shaders::push_border_element(
+    if has_content {
+        super::chrome::push_border_and_shadow(
             target,
-            &mut state.render.border_cache,
-            crate::decorations::DecorationKey::Surface(surface_id.clone()),
-            bs,
-            inner_logical,
-            corner_radius as f32,
-            border_width,
-            border_color,
-            false,
-            opacity,
-            scale,
-            zoom,
-            None,
-        );
-    }
-
-    // Shadow inflated by border_width so it grades out from the border's
-    // outer perimeter — same pattern as windows in compose_frame.
-    if shadow_enabled && let Some(ref ss) = shadow_shader {
-        let bw = border_width as f64;
-        let body_logical: Rectangle<f64, Logical> = Rectangle::new(
-            (inner_logical.loc.x - bw, inner_logical.loc.y - bw).into(),
-            (
-                inner_logical.size.w + 2.0 * bw,
-                inner_logical.size.h + 2.0 * bw,
-            )
-                .into(),
-        );
-        super::shaders::push_shadow_element(
-            target,
-            &mut state.render.shadow_cache,
+            &mut state.render,
             crate::decorations::DecorationKey::Surface(surface_id),
-            ss,
-            body_logical,
-            super::shaders::outer_corner_radius(corner_radius as f32, border_width as f32),
+            inner_logical,
+            &super::chrome::BorderAndShadow {
+                border_width,
+                corner_radius,
+                shadow: shadow_enabled,
+                border_color,
+                focused: false,
+            },
             opacity,
             scale,
             zoom,
@@ -157,7 +127,7 @@ fn collect_layer_popup_elements<R: DriftRenderer>(
     let mut popups = Vec::new();
     for (popup, popup_offset) in PopupManager::popups_for_surface(parent) {
         // Same rounding idiom as the window pipeline's popup walker in
-        // mod.rs so layer-shell popups land on the same pixel as xdg popups
+        // window.rs so layer-shell popups land on the same pixel as xdg popups
         // at fractional output scales.
         let offset: Point<i32, Physical> =
             (popup_offset - popup.geometry().loc).to_physical_precise_round(scale);

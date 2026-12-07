@@ -1,11 +1,14 @@
 use insta::assert_snapshot;
 use wayland_protocols_misc::server_decoration::client::org_kde_kwin_server_decoration::Mode as KdeMode;
 
-use driftwm::config::Config;
 use smithay::reexports::wayland_server::Resource as _;
+use smithay::utils::Point;
+
+use crate::state::StageWindow;
 
 use super::{
-    Fixture, adopt_last_configure, keyboard_focus, map_window, server_surface, window_by_app_id,
+    Fixture, adopt_last_configure, config, keyboard_focus, map_window, motion, server_surface,
+    settle, to_canvas, window_by_app_id,
 };
 
 /// One output, a plain toplevel. Captures the initial configure, then the
@@ -74,15 +77,14 @@ fn no_output() {
 /// top-left via the production transform).
 #[test]
 fn window_rule_size_and_position() {
-    let config = Config::from_toml(
+    let config = config(
         r#"
 [[window_rules]]
 app_id = "test-rule"
 size = [640, 480]
 position = [100, 200]
 "#,
-    )
-    .unwrap();
+    );
 
     let mut f = Fixture::with_config(config);
     f.add_output(1, (1920, 1080));
@@ -130,7 +132,7 @@ position = [100, 200]
 /// the frame itself.
 #[test]
 fn window_rule_size_is_the_visual_frame_under_ssd() {
-    let config = Config::from_toml(
+    let config = config(
         r#"
 [decorations]
 border_width = 4
@@ -140,8 +142,7 @@ app_id = "ssd-rule"
 size = [800, 600]
 decoration = "server"
 "#,
-    )
-    .unwrap();
+    );
 
     let mut f = Fixture::with_config(config);
     f.add_output(1, (1920, 1080));
@@ -170,7 +171,7 @@ decoration = "server"
 /// shrinking the window.
 #[test]
 fn window_rule_size_smaller_than_its_own_chrome_floors_at_one_pixel() {
-    let config = Config::from_toml(
+    let config = config(
         r#"
 [decorations]
 border_width = 4
@@ -180,8 +181,7 @@ app_id = "tiny-rule"
 size = [4, 4]
 decoration = "server"
 "#,
-    )
-    .unwrap();
+    );
 
     let mut f = Fixture::with_config(config);
     f.add_output(1, (1920, 1080));
@@ -206,7 +206,7 @@ decoration = "server"
 /// the rule point by the bar and border.
 #[test]
 fn window_rule_position_centers_the_frame_under_ssd() {
-    let config = Config::from_toml(
+    let config = config(
         r#"
 [decorations]
 border_width = 4
@@ -217,8 +217,7 @@ size = [400, 300]
 position = [100, -50]
 decoration = "server"
 "#,
-    )
-    .unwrap();
+    );
 
     let mut f = Fixture::with_config(config);
     f.add_output(1, (1920, 1080));
@@ -412,9 +411,7 @@ fn raise_parent_with_activated_child_is_quiet() {
 /// mode is granted.
 #[test]
 fn a_kde_decoration_hears_the_default_mode_then_the_mode_it_requests() {
-    let mut f = Fixture::with_config(
-        Config::from_toml("[decorations]\ndefault_mode = \"minimal\"\n").unwrap(),
-    );
+    let mut f = Fixture::with_config(config("[decorations]\ndefault_mode = \"minimal\"\n"));
     let id = f.add_client();
     let surface = f.client(id).create_window().surface.clone();
 
@@ -555,4 +552,230 @@ fn a_parentless_dialog_turning_modal_takes_no_focus() {
     f.double_roundtrip(id);
 
     assert_eq!(keyboard_focus(&mut f), Some(server_surface(&other)));
+}
+
+#[test]
+fn a_child_toplevel_maps_centred_on_its_parent() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let p_surface = map_window(&mut f, id, "parent", (800, 600));
+    let parent = window_by_app_id(&mut f, "parent").unwrap();
+    let p_toplevel = f.client(id).window(&p_surface).xdg_toplevel.clone();
+
+    let _dialog = map_dialog(&mut f, id, "child", Some(&p_toplevel));
+
+    let child = window_by_app_id(&mut f, "child").unwrap();
+    let parent_loc = f.state().stage.position_of(&parent).unwrap();
+    // The 300×200 child's centre sits on the 800×600 parent's: top-left is
+    // (800 - 300) / 2 = 250 right and (600 - 200) / 2 = 200 down. Literal on
+    // purpose.
+    assert_eq!(
+        f.state().stage.position_of(&child).unwrap(),
+        parent_loc + Point::from((250, 200))
+    );
+}
+
+/// The frame centre of the window mapped under `app_id`, in canvas coordinates.
+fn frame_centre(f: &mut Fixture, app_id: &str) -> (f64, f64) {
+    let window = window_by_app_id(f, app_id).unwrap();
+    let rect = f
+        .state()
+        .visual_frame_rect(&StageWindow::Client(window))
+        .unwrap();
+    (
+        (rect.x_low + rect.x_high) / 2.0,
+        (rect.y_low + rect.y_high) / 2.0,
+    )
+}
+
+#[test]
+fn cursor_placement_centres_the_frame_on_the_pointer() {
+    let mut f = Fixture::with_config(config(r#"window_placement = "cursor""#));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let pointer = to_canvas(&mut f, Point::from((700.0, 400.0)));
+    motion(&mut f, pointer);
+
+    map_window(&mut f, id, "a", (400, 300));
+
+    assert_eq!(frame_centre(&mut f, "a"), (pointer.x, pointer.y));
+}
+
+#[test]
+fn cursor_placement_clamps_the_frame_into_the_usable_area() {
+    let mut f = Fixture::with_config(config(r#"window_placement = "cursor""#));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let corner = to_canvas(&mut f, Point::from((5.0, 5.0)));
+    motion(&mut f, corner);
+
+    map_window(&mut f, id, "a", (400, 300));
+
+    let window = window_by_app_id(&mut f, "a").unwrap();
+    let rect = f
+        .state()
+        .visual_frame_rect(&StageWindow::Client(window))
+        .unwrap();
+    let camera = f.state().camera();
+    assert_eq!((rect.x_low, rect.y_low), (camera.x, camera.y));
+}
+
+/// At zoom 1 a cursor-placed window is already under the pointer, so the map
+/// raises and focuses it without flying the camera anywhere.
+#[test]
+fn cursor_placement_focuses_without_a_camera_flight() {
+    let mut f = Fixture::with_config(config(r#"window_placement = "cursor""#));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let pointer = to_canvas(&mut f, Point::from((700.0, 400.0)));
+    motion(&mut f, pointer);
+
+    map_window(&mut f, id, "a", (400, 300));
+
+    let window = window_by_app_id(&mut f, "a").unwrap();
+    assert_eq!(keyboard_focus(&mut f), Some(server_surface(&window)));
+    assert!(f.state().camera_target().is_none());
+}
+
+/// Zoomed out with `zoom.reset_on_new_window`, a cursor-placed map is the
+/// overview rescue: the window may be a speck at this zoom, so the map flies
+/// the view to it at zoom 1 rather than staying put.
+#[test]
+fn cursor_placement_zoomed_out_with_zoom_reset_flies_to_zoom_one() {
+    let mut f = Fixture::with_config(config(
+        r#"
+window_placement = "cursor"
+
+[zoom]
+reset_on_new_window = true
+"#,
+    ));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    f.state().with_output_state(|os| os.zoom = 0.5);
+    let pointer = to_canvas(&mut f, Point::from((700.0, 400.0)));
+    motion(&mut f, pointer);
+
+    map_window(&mut f, id, "a", (400, 300));
+    settle(&mut f);
+
+    assert_eq!(f.state().zoom(), 1.0);
+}
+
+#[test]
+fn cursor_placement_zoomed_out_without_zoom_reset_stays_put() {
+    let mut f = Fixture::with_config(config(r#"window_placement = "cursor""#));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    f.state().with_output_state(|os| os.zoom = 0.5);
+    let pointer = to_canvas(&mut f, Point::from((700.0, 400.0)));
+    motion(&mut f, pointer);
+    let camera_before = f.state().camera();
+
+    map_window(&mut f, id, "a", (400, 300));
+    settle(&mut f);
+
+    assert_eq!(f.state().camera(), camera_before);
+    assert_eq!(f.state().zoom(), 0.5);
+}
+
+/// Under `window_placement = "center"` a window mapped onto the spot an
+/// equal-size one holds is cascaded one title-bar height down and right, so the
+/// two do not sit exactly on top of each other.
+#[test]
+fn center_placement_cascades_a_second_equal_window_by_the_title_bar_height() {
+    let mut f = Fixture::with_config(config(
+        r#"
+window_placement = "center"
+
+[decorations]
+title_bar_height = 30
+"#,
+    ));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+
+    map_window(&mut f, id, "first", (400, 300));
+    map_window(&mut f, id, "second", (400, 300));
+
+    let first = window_by_app_id(&mut f, "first").unwrap();
+    let second = window_by_app_id(&mut f, "second").unwrap();
+    let first_loc = f.state().stage.position_of(&first).unwrap();
+    assert_eq!(
+        f.state().stage.position_of(&second).unwrap(),
+        first_loc + Point::from((30, 30))
+    );
+}
+
+#[test]
+fn a_map_resets_a_zoomed_out_view_when_zoom_reset_is_on() {
+    let mut f = Fixture::with_config(config("[zoom]\nreset_on_new_window = true\n"));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    f.state().with_output_state(|os| os.zoom = 0.5);
+
+    map_window(&mut f, id, "a", (400, 300));
+    settle(&mut f);
+
+    assert_eq!(f.state().zoom(), 1.0);
+}
+
+#[test]
+fn a_map_keeps_a_zoomed_out_view_when_zoom_reset_is_off() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    f.state().with_output_state(|os| os.zoom = 0.5);
+
+    map_window(&mut f, id, "a", (400, 300));
+    settle(&mut f);
+
+    assert_eq!(f.state().zoom(), 0.5);
+}
+
+#[test]
+fn a_new_window_clears_the_exec_loading_cursor() {
+    use smithay::input::pointer::{CursorIcon, CursorImageStatus};
+    use std::time::{Duration, Instant};
+
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let now = Instant::now();
+    f.state().cursor.exec_cursor_show_at = Some(now + Duration::from_millis(150));
+    f.state().cursor.exec_cursor_deadline = Some(now + Duration::from_secs(5));
+    f.state().cursor.cursor_status = CursorImageStatus::Named(CursorIcon::Progress);
+
+    map_window(&mut f, id, "a", (400, 300));
+
+    let cursor = &f.state().cursor;
+    assert!(cursor.exec_cursor_deadline.is_none());
+    assert!(cursor.exec_cursor_show_at.is_none());
+    assert_eq!(cursor.cursor_status, CursorImageStatus::default_named());
+}
+
+/// The size a window mapped at is what a later unfit restores, even if the
+/// client has since resized itself: the map captures it once, and a fit reads
+/// that capture rather than whatever the window measures at the time.
+#[test]
+fn unfit_restores_the_size_the_window_mapped_at() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let surface = map_window(&mut f, id, "a", (400, 300));
+    let window = window_by_app_id(&mut f, "a").unwrap();
+
+    // The client resizes itself, with no configure from the compositor.
+    let cw = f.client(id).window(&surface);
+    cw.set_size(500, 350);
+    cw.attach_new_buffer();
+    cw.commit();
+    f.double_roundtrip(id);
+    assert_eq!(window.geometry().size, (500, 350).into(), "precondition");
+
+    f.state().fit_window(&window);
+    f.state().unfit_window(&window);
+
+    assert_eq!(super::last_configured(&mut f, id, &surface), (400, 300));
 }

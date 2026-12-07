@@ -202,13 +202,7 @@ widget = true
 /// rather than missing it entirely.
 #[test]
 fn hover_on_an_ssd_title_bar_focuses_its_window() {
-    let mut f = Fixture::with_config(config(
-        r#"
-focus_follows_mouse = true
-[decorations]
-default_mode = "server"
-"#,
-    ));
+    let mut f = Fixture::with_config(config("focus_follows_mouse = true\n"));
     f.add_output(1, (1920, 1080));
     let id = f.add_client();
 
@@ -239,13 +233,7 @@ default_mode = "server"
 /// resolve it to the window too, not just the bar body.
 #[test]
 fn hover_on_an_ssd_close_button_focuses_its_window() {
-    let mut f = Fixture::with_config(config(
-        r#"
-focus_follows_mouse = true
-[decorations]
-default_mode = "server"
-"#,
-    ));
+    let mut f = Fixture::with_config(config("focus_follows_mouse = true\n"));
     f.add_output(1, (1920, 1080));
     let id = f.add_client();
 
@@ -352,13 +340,7 @@ fn hover_on_a_resize_margin_overhanging_another_window_focuses_that_window() {
 /// the topmost window's chrome over a lower window's content.
 #[test]
 fn hover_on_a_higher_windows_title_bar_over_a_lower_windows_content_focuses_the_higher_window() {
-    let mut f = Fixture::with_config(config(
-        r#"
-focus_follows_mouse = true
-[decorations]
-default_mode = "server"
-"#,
-    ));
+    let mut f = Fixture::with_config(config("focus_follows_mouse = true\n"));
     f.add_output(1, (1920, 1080));
     let id = f.add_client();
 
@@ -453,8 +435,6 @@ fn hover_on_a_pinned_windows_title_bar_focuses_the_pin_not_the_window_beneath() 
     let mut f = Fixture::with_config(config(
         r#"
 focus_follows_mouse = true
-[decorations]
-default_mode = "server"
 
 [[window_rules]]
 app_id = "pin"
@@ -746,12 +726,7 @@ fn hover_outside_window_edges_yields_no_pointer_motion() {
 /// no pointer motion or focus to the client.
 #[test]
 fn hover_on_ssd_chrome_yields_no_pointer_motion_to_client() {
-    let mut f = Fixture::with_config(config(
-        r#"
-[decorations]
-default_mode = "server"
-"#,
-    ));
+    let mut f = Fixture::with_config(config(""));
     f.add_output(1, (1920, 1080));
     let id = f.add_client();
 
@@ -806,7 +781,7 @@ fn origin_view(f: &mut Fixture) {
 }
 
 /// Pan the viewport by `delta` and carry the cursor along, exactly as
-/// `apply_scroll_momentum` and the axis/gesture pan arms do — the two halves
+/// the momentum tick and the axis/gesture pan arms do — the two halves
 /// are inseparable here, since the pull hit-tests at the cursor's canvas
 /// position and a camera move alone would leave it pointing at the old canvas.
 fn pan_viewport(f: &mut Fixture, delta: Point<f64, Logical>) {
@@ -964,14 +939,7 @@ fn a_pan_that_keeps_the_same_window_under_the_cursor_sends_no_focus_change() {
 /// pointer dispatch.
 #[test]
 fn a_pan_onto_a_suspended_window_moves_sloppy_focus_onto_it() {
-    let mut f = Fixture::with_config(config(
-        r#"
-focus_follows_mouse = true
-
-[decorations]
-default_mode = "server"
-"#,
-    ));
+    let mut f = Fixture::with_config(config("focus_follows_mouse = true\n"));
     f.add_output(1, (1920, 1080));
     let id = f.add_client();
 
@@ -1407,7 +1375,7 @@ touch_speed = 3.0
     // deterministic.
     let mut on_b = false;
     for _ in 0..MAX_TICKS {
-        f.state().apply_scroll_momentum(TICK);
+        f.state().tick_viewports(TICK);
         f.state().refresh_pointer_focus();
         let y = f.state().seat.get_pointer().unwrap().current_location().y;
         if (1300.0..=1600.0).contains(&y) {
@@ -1503,8 +1471,7 @@ fn a_fit_window_flight_keeps_the_keyboard_under_a_resting_cursor() {
         // The fit holds its pan until the client commits the fitted size;
         // the window-animation tick is what then releases it.
         f.state().tick_window_animations(TICK);
-        f.state().apply_zoom_animation(TICK);
-        f.state().apply_camera_animation(TICK);
+        f.state().tick_viewports(TICK);
         let cursor = f.state().seat.get_pointer().unwrap().current_location();
         if b_rect.contains(cursor) {
             over_b = true;

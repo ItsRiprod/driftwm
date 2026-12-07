@@ -59,13 +59,15 @@ The result covers the entire output behind all windows.
 
 ### Custom (provided by driftwm)
 
-| Name       | Type    | Description                                                       |
-| ---------- | ------- | ----------------------------------------------------------------- |
-| `u_camera` | `vec2`  | Canvas→screen offset in canvas pixels (viewport's top-left)       |
-| `u_zoom`   | `float` | Canvas→screen scale (1.0 = unzoomed, >1 zoomed in, <1 zoomed out) |
-| `u_time`   | `float` | Seconds since compositor start                                    |
+| Name                | Type    | Description                                                       |
+| ------------------- | ------- | ----------------------------------------------------------------- |
+| `u_camera`          | `vec2`  | Canvas→screen offset in canvas pixels (viewport's top-left)       |
+| `u_zoom`            | `float` | Canvas→screen scale (1.0 = unzoomed, >1 zoomed in, <1 zoomed out) |
+| `u_time`            | `float` | Seconds since compositor start                                    |
+| `u_camera_velocity` | `vec2`  | How fast `u_camera` moves, in canvas pixels per second            |
+| `u_zoom_velocity`   | `float` | How fast `u_zoom` changes, per second                             |
 
-All three are optional — declare only the ones your shader uses.
+All are optional — declare only the ones your shader uses.
 
 `v_coords * size` gives screen-local pixel coordinates (top-left = 0,0).
 Adding `u_camera` converts to canvas coordinates — this is how the background
@@ -74,6 +76,21 @@ screen and doesn't scroll. By default features defined in canvas pixels
 grow/shrink with zoom, same as windows; `u_zoom` lets you change that
 relationship if you want (e.g. divide a feature's size by `u_zoom` to keep
 it screen-sized regardless of zoom level).
+
+The two velocities are the view's average speed over the last 50 ms, measured
+on each output from the frames it draws, so a move reads the same at any
+refresh rate, and a steady one whatever rate the input device sends its events
+at. They read from the first frame of a move; when the view stops they ease
+down to exactly zero over those 50 ms and stay zero until it moves again. A
+view that jumps in one frame, such as a bookmark jump with `camera_speed = 1`,
+reads as a short burst of speed. `u_camera` is the viewport's top-left, so a
+zoom anchored anywhere else moves it too: `u_camera_velocity` is non-zero
+during a zoom, not only during a pan.
+
+Both are signed, in the sense of `u_camera` and `u_zoom`: `u_camera_velocity.x`
+is positive while the view travels right across the canvas and `.y` while it
+travels down, and `u_zoom_velocity` is positive while zooming in. A shader can
+react to the direction of a move, not only to its speed.
 
 ## Output
 
@@ -109,6 +126,29 @@ void main() {
 }
 ```
 
+## Example: a glow while the view moves
+
+Reads only the velocities, so it brightens the screen edges during a pan or a
+zoom and costs nothing at rest:
+
+```glsl
+precision mediump float;
+
+varying vec2 v_coords;
+uniform vec2 u_camera_velocity;
+uniform float u_zoom_velocity;
+
+const vec3 BG = vec3(0.07, 0.07, 0.09);
+const vec3 GLOW = vec3(0.25, 0.35, 0.6);
+
+void main() {
+    // Full strength at 3000 canvas px/s of pan or 2.0 zoom per second.
+    float motion = length(u_camera_velocity / 3000.0) + abs(u_zoom_velocity) / 2.0;
+    float edge = smoothstep(0.35, 0.75, length(v_coords - 0.5));
+    gl_FragColor = vec4(mix(BG, GLOW, clamp(motion, 0.0, 1.0) * edge), 1.0);
+}
+```
+
 ## Tips
 
 - **Canvas coords**: The standard pattern is
@@ -123,6 +163,14 @@ void main() {
 - **Animated shaders**: `u_time` gives seconds since compositor start, enabling
   time-driven animations. driftwm re-renders every frame when a shader uses
   `u_time`, unless `animate_fps` caps the rate.
+- **Motion-driven shaders**: a shader that reads `u_camera_velocity` or
+  `u_zoom_velocity` but not `u_time` re-renders only while the view moves and
+  for a moment after it stops, while the velocities ease back to zero.
+- **Velocities under `mediump`**: a quick pan reaches thousands of pixels per
+  second, and some GPUs compute `mediump` in 16 bits, where the square inside
+  `length()` or `dot()` overflows above about 250. Scale a velocity down
+  first: `length(u_camera_velocity / 3000.0)`, not
+  `length(u_camera_velocity) / 3000.0`.
 - **Zoom-aware shaders**: declare `uniform float u_zoom;` to react to viewport
   zoom. Common pattern: divide canvas-pixel sizes by `u_zoom` to keep features
   the same screen size at any zoom level (e.g. `DOT_RADIUS / u_zoom`).
@@ -150,15 +198,17 @@ texture = "~/Pictures/tile.png"
 
 Adding a `texture` compiles the shader as a _texture_ shader, whose input set is:
 
-| Name             | Type        | Provided by | Description                                     |
-| ---------------- | ----------- | ----------- | ----------------------------------------------- |
-| `tex`            | `sampler2D` | smithay     | The configured image. Sample with `texture2D`   |
-| `v_coords`       | `vec2`      | smithay     | Normalized position within the output, 0.0–1.0  |
-| `u_texture_size` | `vec2`      | driftwm     | Image dimensions in pixels                      |
-| `u_output_size`  | `vec2`      | driftwm     | Viewport dimensions in pixels (= output / zoom) |
-| `u_camera`       | `vec2`      | driftwm     | Canvas→screen offset in canvas pixels           |
-| `u_zoom`         | `float`     | driftwm     | Canvas→screen scale                             |
-| `u_time`         | `float`     | driftwm     | Seconds since compositor start                  |
+| Name                | Type        | Provided by | Description                                            |
+| ------------------- | ----------- | ----------- | ------------------------------------------------------ |
+| `tex`               | `sampler2D` | smithay     | The configured image. Sample with `texture2D`          |
+| `v_coords`          | `vec2`      | smithay     | Normalized position within the output, 0.0–1.0         |
+| `u_texture_size`    | `vec2`      | driftwm     | Image dimensions in pixels                             |
+| `u_output_size`     | `vec2`      | driftwm     | Viewport dimensions in pixels (= output / zoom)        |
+| `u_camera`          | `vec2`      | driftwm     | Canvas→screen offset in canvas pixels                  |
+| `u_zoom`            | `float`     | driftwm     | Canvas→screen scale                                    |
+| `u_time`            | `float`     | driftwm     | Seconds since compositor start                         |
+| `u_camera_velocity` | `vec2`      | driftwm     | How fast `u_camera` moves, in canvas pixels per second |
+| `u_zoom_velocity`   | `float`     | driftwm     | How fast `u_zoom` changes, per second                  |
 
 Notes on the texture path:
 
@@ -249,8 +299,9 @@ vec2 canvas = v_coords * size + u_camera;   // pan shifts the image 1:1
 ```
 
 Parallax (`u_camera * factor`) bakes wrong: the texture pans 1:1 no matter what
-factor the shader applied. Shaders reading `u_time` or `u_zoom` are never baked
-and always render live, so the flag costs nothing there.
+factor the shader applied. Shaders reading `u_time`, `u_zoom`,
+`u_camera_velocity` or `u_zoom_velocity` are never baked and always render
+live, so the flag costs nothing there.
 
 ## Transparent backgrounds
 

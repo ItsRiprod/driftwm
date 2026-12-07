@@ -2,6 +2,7 @@
 //! engine has its own unit suite; these drive a real client through the
 //! commit path and assert the applied effect server-side or configure-side.
 
+use super::client::Configure;
 use super::{
     Fixture, config, is_activated, keyboard_focus, map_window, server_surface, window_by_app_id,
 };
@@ -636,4 +637,394 @@ fn a_subsurfaces_opaque_region_is_capped_independently() {
         opaque_rect_count(&server_surface_in_tree(&root, sub_id)),
         None
     );
+}
+
+#[test]
+fn fullscreen_rule_fullscreens_the_window_on_its_first_map() {
+    let mut f = Fixture::with_config(config(
+        r#"
+[[window_rules]]
+app_id = "fs"
+fullscreen = true
+"#,
+    ));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+
+    map_window(&mut f, id, "fs", (400, 300));
+
+    let window = window_by_app_id(&mut f, "fs").unwrap();
+    assert!(f.state().is_window_fullscreen(&window));
+}
+
+/// Every configure the client has seen so far, joined.
+fn all_configures(
+    f: &mut Fixture,
+    id: super::client::ClientId,
+    surface: &wayland_client::protocol::wl_surface::WlSurface,
+) -> String {
+    f.client(id).window(surface).format_recent_configures()
+}
+
+/// Drains like [`all_configures`], but returns the configures as data.
+fn collected_configures(
+    f: &mut Fixture,
+    id: super::client::ClientId,
+    surface: &wayland_client::protocol::wl_surface::WlSurface,
+) -> Vec<Configure> {
+    f.client(id)
+        .window(surface)
+        .recent_configures()
+        .cloned()
+        .collect()
+}
+
+fn is_tiled(configure: &Configure) -> bool {
+    use wayland_protocols::xdg::shell::client::xdg_toplevel::State;
+    [
+        State::TiledLeft,
+        State::TiledRight,
+        State::TiledTop,
+        State::TiledBottom,
+    ]
+    .iter()
+    .all(|s| configure.states.contains(s))
+}
+
+fn has_any_tiled_state(configure: &Configure) -> bool {
+    use wayland_protocols::xdg::shell::client::xdg_toplevel::State;
+    configure.states.iter().any(|s| {
+        matches!(
+            s,
+            State::TiledLeft | State::TiledRight | State::TiledTop | State::TiledBottom
+        )
+    })
+}
+
+/// The title arrives only with the first sized commit, so title rules match late.
+fn map_window_titled_late(
+    f: &mut Fixture,
+    id: super::client::ClientId,
+    app_id: &str,
+    title: &str,
+    size: (u16, u16),
+) -> wayland_client::protocol::wl_surface::WlSurface {
+    let window = f.client(id).create_window();
+    let surface = window.surface.clone();
+    window.set_app_id(app_id);
+    window.commit();
+    f.roundtrip(id);
+    let window = f.client(id).window(&surface);
+    window.set_title(title);
+    window.set_size(size.0, size.1);
+    window.attach_new_buffer();
+    window.ack_last_and_commit();
+    f.double_roundtrip(id);
+    surface
+}
+
+/// Widgets get Tiled like any window, so their clients drop their own chrome.
+#[test]
+fn fixed_and_movable_widgets_are_told_they_are_tiled() {
+    let mut f = Fixture::with_config(config(
+        r#"
+[[window_rules]]
+app_id = "fixed"
+widget = true
+
+[[window_rules]]
+app_id = "movable"
+widget = "movable"
+"#,
+    ));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+
+    let fixed = map_window(&mut f, id, "fixed", (200, 100));
+    let movable = map_window(&mut f, id, "movable", (200, 100));
+
+    let fixed_configures = collected_configures(&mut f, id, &fixed);
+    let movable_configures = collected_configures(&mut f, id, &movable);
+    assert!(
+        is_tiled(fixed_configures.last().unwrap()),
+        "{fixed_configures:?}"
+    );
+    assert!(
+        is_tiled(movable_configures.last().unwrap()),
+        "{movable_configures:?}"
+    );
+    // GTK lays out from the first configure it receives, the one sent at map.
+    assert!(
+        is_tiled(fixed_configures.first().unwrap()),
+        "{fixed_configures:?}"
+    );
+    assert!(
+        is_tiled(movable_configures.first().unwrap()),
+        "{movable_configures:?}"
+    );
+}
+
+/// The `size` rule's configure must not drop Tiled.
+#[test]
+fn sized_widget_ends_tiled_at_the_rule_size() {
+    let mut f = Fixture::with_config(config(
+        r#"
+[[window_rules]]
+app_id = "widget"
+widget = true
+size = [320, 240]
+"#,
+    ));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+
+    let surface = map_window(&mut f, id, "widget", (200, 100));
+    super::adopt_last_configure(&mut f, id, &surface);
+    f.double_roundtrip(id);
+
+    let configures = collected_configures(&mut f, id, &surface);
+    assert!(is_tiled(configures.last().unwrap()), "{configures:?}");
+    for c in configures.iter().filter(|c| c.size != (0, 0)) {
+        assert_eq!(c.size, (320, 240), "{configures:?}");
+    }
+    let widget = window_by_app_id(&mut f, "widget").unwrap();
+    assert_eq!(widget.geometry().size, (320, 240).into());
+}
+
+/// An explicit non-none decoration must not undo Tiled.
+#[test]
+fn movable_widget_with_server_decoration_is_told_it_is_tiled() {
+    let mut f = Fixture::with_config(config(
+        r#"
+[[window_rules]]
+app_id = "widget"
+widget = "movable"
+decoration = "server"
+"#,
+    ));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+
+    let surface = map_window(&mut f, id, "widget", (200, 100));
+
+    let configures = collected_configures(&mut f, id, &surface);
+    assert!(is_tiled(configures.last().unwrap()), "{configures:?}");
+}
+
+/// A late rule match re-configures the window; that configure must keep Tiled.
+#[test]
+fn widget_matched_late_by_title_is_told_it_is_tiled() {
+    let mut f = Fixture::with_config(config(
+        r#"
+[[window_rules]]
+title = "ready"
+widget = true
+"#,
+    ));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+
+    let surface = map_window_titled_late(&mut f, id, "late", "ready", (200, 100));
+
+    let configures = collected_configures(&mut f, id, &surface);
+    assert!(is_tiled(configures.last().unwrap()), "{configures:?}");
+}
+
+/// Nothing is drawn around a `decoration = "none"` widget, so it stays untiled.
+#[test]
+fn decoration_none_widgets_are_never_told_they_are_tiled() {
+    let mut f = Fixture::with_config(config(
+        r#"
+[[window_rules]]
+app_id = "plain"
+widget = true
+decoration = "none"
+
+[[window_rules]]
+app_id = "sized"
+widget = true
+decoration = "none"
+size = [320, 240]
+"#,
+    ));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+
+    let plain = map_window(&mut f, id, "plain", (200, 100));
+    let sized = map_window(&mut f, id, "sized", (200, 100));
+    super::adopt_last_configure(&mut f, id, &sized);
+    f.double_roundtrip(id);
+
+    let plain_configures = collected_configures(&mut f, id, &plain);
+    let sized_configures = collected_configures(&mut f, id, &sized);
+    assert!(!plain_configures.is_empty());
+    assert!(!sized_configures.is_empty());
+    assert!(
+        !plain_configures.iter().any(has_any_tiled_state),
+        "{plain_configures:?}"
+    );
+    assert!(
+        !sized_configures.iter().any(has_any_tiled_state),
+        "{sized_configures:?}"
+    );
+}
+
+/// A `msg resize` configure keeps the widget tiled.
+#[test]
+fn ipc_resize_of_a_movable_widget_keeps_it_tiled() {
+    use crate::ipc::dispatch;
+    use crate::ipc::protocol::{Request, WindowSelector};
+
+    let mut f = Fixture::with_config(config(
+        r#"
+[[window_rules]]
+app_id = "widget"
+widget = "movable"
+"#,
+    ));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let surface = map_window(&mut f, id, "widget", (200, 100));
+    let widget = window_by_app_id(&mut f, "widget").unwrap();
+    let widget_id = f.state().stage.id_of(&widget).unwrap().0;
+    // Discard the map-time configures.
+    let _ = collected_configures(&mut f, id, &surface);
+
+    let reply = dispatch(
+        Request::Resize {
+            window: Some(WindowSelector::Id(widget_id)),
+            to: Some((400, 200)),
+        },
+        f.state(),
+    );
+    f.double_roundtrip(id);
+
+    assert!(reply.is_ok(), "{reply:?}");
+    let configures = collected_configures(&mut f, id, &surface);
+    let last = configures.last().expect("the resize configured the client");
+    assert_eq!(last.size, (400, 200));
+    assert!(is_tiled(last), "{configures:?}");
+}
+
+/// `decoration = "none"` is a bare window: the compositor draws nothing around
+/// it, so it must not tell the client it is tiled either.
+#[test]
+fn decoration_none_window_is_never_told_it_is_tiled() {
+    let mut f = Fixture::with_config(config(
+        r#"
+[[window_rules]]
+app_id = "bare"
+decoration = "none"
+"#,
+    ));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+
+    let surface = map_window(&mut f, id, "bare", (400, 300));
+
+    let configures = all_configures(&mut f, id, &surface);
+    assert!(
+        !configures.contains("Tiled"),
+        "an undecorated window must not be configured tiled, got:\n{configures}"
+    );
+}
+
+/// A widget whose rule only starts matching at the first sized commit (here a
+/// title the client sets after its initial commit) maps behind the windows
+/// already there, wallpaper-like, instead of landing on top of them.
+#[test]
+fn widget_rule_matched_at_the_first_sized_commit_maps_below_an_existing_window() {
+    let mut f = Fixture::with_config(config(
+        r#"
+[[window_rules]]
+title = "ready"
+widget = true
+"#,
+    ));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    map_window(&mut f, id, "normal", (400, 300));
+
+    let window = f.client(id).create_window();
+    let surface = window.surface.clone();
+    window.set_app_id("widget");
+    window.commit();
+    f.roundtrip(id);
+    let window = f.client(id).window(&surface);
+    window.set_title("ready");
+    window.set_size(200, 100);
+    window.attach_new_buffer();
+    window.ack_last_and_commit();
+    f.double_roundtrip(id);
+
+    let normal = window_by_app_id(&mut f, "normal").unwrap();
+    let widget = window_by_app_id(&mut f, "widget").unwrap();
+    // `windows()` runs bottom to top.
+    let z = |f: &mut Fixture, w: &smithay::desktop::Window| {
+        f.state().stage.windows().position(|e| e == w).unwrap()
+    };
+    assert!(z(&mut f, &widget) < z(&mut f, &normal));
+}
+
+/// A `size` rule that only starts matching at the first sized commit (its title
+/// arrives with that buffer) makes the rule's size the one a fit returns the
+/// window to, not the size the client first drew at.
+#[test]
+fn size_rule_matched_at_the_first_sized_commit_restores_to_the_rule_size() {
+    let mut f = Fixture::with_config(config(
+        r#"
+[[window_rules]]
+title = "ready"
+size = [640, 480]
+"#,
+    ));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+
+    let window = f.client(id).create_window();
+    let surface = window.surface.clone();
+    window.set_app_id("late");
+    window.commit();
+    f.roundtrip(id);
+    let window = f.client(id).window(&surface);
+    window.set_title("ready");
+    window.set_size(400, 300);
+    window.attach_new_buffer();
+    window.ack_last_and_commit();
+    f.double_roundtrip(id);
+    super::adopt_last_configure(&mut f, id, &surface);
+    let late = window_by_app_id(&mut f, "late").unwrap();
+    assert_eq!(late.geometry().size, (640, 480).into(), "precondition");
+
+    f.state().fit_window(&late);
+    f.state().unfit_window(&late);
+
+    assert_eq!(super::last_configured(&mut f, id, &surface), (640, 480));
+}
+
+/// A screen-pinned widget takes neither the keyboard nor the Activated hint
+/// when it maps: the widget gate holds inside the pinned arm too.
+#[test]
+fn pinned_widget_rule_does_not_take_focus_or_activation() {
+    let mut f = Fixture::with_config(config(
+        r#"
+[[window_rules]]
+app_id = "hud"
+pinned_to_screen = true
+widget = true
+size = [320, 240]
+"#,
+    ));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+
+    map_window(&mut f, id, "normal", (400, 300));
+    let normal = window_by_app_id(&mut f, "normal").unwrap();
+    map_window(&mut f, id, "hud", (320, 240));
+    let hud = window_by_app_id(&mut f, "hud").unwrap();
+
+    assert!(f.state().stage.pin_of(&hud).is_some(), "precondition");
+    assert_eq!(keyboard_focus(&mut f), Some(server_surface(&normal)));
+    assert!(is_activated(&normal));
+    assert!(!is_activated(&hud));
 }

@@ -97,7 +97,7 @@ fn map_layer(f: &mut Fixture, id: ClientId, layer: Layer) {
 fn point_at_layer(f: &mut Fixture, layer: Layer) {
     pointer_to_screen(f, &FakeDevice::mouse(), cursor_on(layer));
     assert!(
-        f.state().pointer_over_layer,
+        f.state().pointer_over.is_layer(),
         "{layer:?}: the pointer must rest on the layer"
     );
 }
@@ -193,8 +193,7 @@ fn mod_drag_over_a_layer_catches_a_camera_flight() {
         );
 
         for _ in 0..10 {
-            f.state().apply_zoom_animation(TICK);
-            f.state().apply_camera_animation(TICK);
+            f.state().tick_viewports(TICK);
         }
         assert!(
             f.state().camera_target().is_none(),

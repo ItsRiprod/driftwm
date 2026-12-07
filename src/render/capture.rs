@@ -165,8 +165,9 @@ pub fn render_screencopy<R: DriftRenderer>(
         match screencopy.buffer() {
             ScreencopyBuffer::Dmabuf(dmabuf) => {
                 let mut dmabuf = dmabuf.clone();
-                let cs = if use_persistent {
-                    Some(get_capture_state(
+                if use_persistent {
+                    // Creates the entry whose last submit the max_capture_fps cap reads.
+                    get_capture_state(
                         &mut state.render.capture_state,
                         &capture_key,
                         size,
@@ -174,10 +175,8 @@ pub fn render_screencopy<R: DriftRenderer>(
                         transform,
                         paint_cursors,
                         timestamp,
-                    ))
-                } else {
-                    None
-                };
+                    );
+                }
                 match render_to_dmabuf(
                     renderer,
                     &mut dmabuf,
@@ -186,7 +185,6 @@ pub fn render_screencopy<R: DriftRenderer>(
                     transform,
                     opaque_clear,
                     &use_elements,
-                    cs,
                 ) {
                     Ok(sync) => {
                         if let Err(e) = renderer.wait(&sync) {
@@ -332,7 +330,9 @@ fn render_to_offscreen<R: DriftRenderer, E: RenderElement<R>>(
                 cs.damage_tracker
                     .render_output(renderer, &mut target, cs.age, elements, clear)?;
         }
-        cs.age += 1;
+        // The texture is the same buffer every frame, so after a render it is exactly
+        // one frame old; a growing age makes smithay keep and walk every frame's damage.
+        cs.age = 1;
 
         let target = renderer.bind(tex)?;
         let mapping =
@@ -391,8 +391,8 @@ where
 /// (ext-image-copy-capture in the frame's `transform` event, wlr-screencopy
 /// out-of-band from `wl_output`).
 ///
-/// When `capture_state` is provided, reuses the damage tracker for incremental rendering.
-#[allow(clippy::too_many_arguments)]
+/// The buffer is the client's and clients rotate several, so its age is
+/// unknown: a fresh damage tracker paints all of it, and never skips a frame.
 fn render_to_dmabuf<R: DriftRenderer, E: RenderElement<R>>(
     renderer: &mut R,
     dmabuf: &mut smithay::backend::allocator::dmabuf::Dmabuf,
@@ -401,32 +401,16 @@ fn render_to_dmabuf<R: DriftRenderer, E: RenderElement<R>>(
     transform: Transform,
     opaque_clear: bool,
     elements: &[E],
-    capture_state: Option<&mut crate::state::CaptureOutputState>,
 ) -> Result<smithay::backend::renderer::sync::SyncPoint, Box<dyn std::error::Error>> {
     use smithay::backend::allocator::Buffer;
     use smithay::backend::renderer::damage::OutputDamageTracker;
 
     let clear = clear_color_for(dmabuf.format().code, opaque_clear);
-    let sync = match capture_state {
-        Some(cs) => {
-            let mut target = renderer.bind(dmabuf)?;
-            let result = cs
-                .damage_tracker
-                .render_output(renderer, &mut target, cs.age, elements, clear)?
-                .sync;
-            cs.age += 1;
-            result
-        }
-        None => {
-            let mut target = renderer.bind(dmabuf)?;
-            let mut damage_tracker = OutputDamageTracker::new(size, scale, transform);
-            damage_tracker
-                .render_output(renderer, &mut target, 0, elements, clear)?
-                .sync
-        }
-    };
-
-    Ok(sync)
+    let mut target = renderer.bind(dmabuf)?;
+    let mut damage_tracker = OutputDamageTracker::new(size, scale, transform);
+    Ok(damage_tracker
+        .render_output(renderer, &mut target, 0, elements, clear)?
+        .sync)
 }
 
 /// Fulfill pending ext-image-copy-capture frames by rendering to offscreen textures.
@@ -506,19 +490,6 @@ pub fn render_capture_frames<R: DriftRenderer>(
         // Try DMA-BUF first, fall back to SHM
         let outcome = if let Ok(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(&capture.buffer) {
             let mut dmabuf = dmabuf.clone();
-            let cs = if use_persistent {
-                Some(get_capture_state(
-                    &mut state.render.capture_state,
-                    &capture_key,
-                    capture.buffer_size,
-                    scale,
-                    output_transform,
-                    paint_cursors,
-                    timestamp,
-                ))
-            } else {
-                None
-            };
             match render_to_dmabuf(
                 renderer,
                 &mut dmabuf,
@@ -527,7 +498,6 @@ pub fn render_capture_frames<R: DriftRenderer>(
                 output_transform,
                 opaque_clear,
                 &use_elements,
-                cs,
             ) {
                 Ok(sync) => renderer.wait(&sync).map_err(|e| {
                     tracing::warn!("capture: dmabuf sync wait failed: {e:?}");
@@ -730,19 +700,6 @@ pub fn render_toplevel_captures<R: DriftRenderer>(
             .collect();
         let elems_refs: Vec<&OutputRenderElements<R>> = elems.iter().collect();
 
-        // Cache key derived from the captured surface — keeps GlesTexture +
-        // damage tracker alive across frames instead of reallocating per frame.
-        let cap_key = format!("cap-tl:{:?}", surface.id());
-        let cs = Some(get_capture_state(
-            &mut state.render.capture_state,
-            &cap_key,
-            capture.buffer_size,
-            scale,
-            Transform::Normal,
-            capture.paint_cursors,
-            timestamp,
-        ));
-
         // Try DMA-BUF first, fall back to SHM.
         let outcome = if let Ok(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(&capture.buffer) {
             let mut dmabuf = dmabuf.clone();
@@ -756,7 +713,6 @@ pub fn render_toplevel_captures<R: DriftRenderer>(
                 // sit on, fullscreen or not, is in it to leave holes.
                 false,
                 &elems_refs,
-                cs,
             ) {
                 Ok(sync) => renderer.wait(&sync).map_err(|e| {
                     tracing::warn!("toplevel capture: dmabuf sync wait failed: {e:?}");
@@ -768,6 +724,18 @@ pub fn render_toplevel_captures<R: DriftRenderer>(
                 }
             }
         } else {
+            // Cache key derived from the captured surface — keeps GlesTexture +
+            // damage tracker alive across frames instead of reallocating per frame.
+            let cap_key = format!("cap-tl:{:?}", surface.id());
+            let cs = Some(get_capture_state(
+                &mut state.render.capture_state,
+                &cap_key,
+                capture.buffer_size,
+                scale,
+                Transform::Normal,
+                capture.paint_cursors,
+                timestamp,
+            ));
             match render_to_offscreen(
                 renderer,
                 capture.buffer_size,

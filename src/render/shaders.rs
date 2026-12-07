@@ -13,10 +13,16 @@ use super::bridge::GlesBridge;
 use super::elements::{OutputRenderElements, corner_round_rect, painted_rect};
 use super::renderer::DriftRenderer;
 
-/// Uniform declarations for background shaders. All three are optional:
-/// shaders reference only what they need; undeclared uniforms get location -1
-/// and pushes become silent no-ops (per GL spec). `u_camera` is canvas→screen
-/// offset, `u_zoom` is the canvas→screen scale, `u_time` is seconds since start.
+/// Uniform declarations for background shaders. All are optional: shaders
+/// reference only what they need; undeclared uniforms get location -1 and
+/// pushes become silent no-ops (per GL spec). `u_camera` is canvas→screen
+/// offset, `u_zoom` is the canvas→screen scale, `u_time` is seconds since start,
+/// and the two velocities are how fast `u_camera` and `u_zoom` change per second.
+///
+/// Every element drawn with this program carries both velocities, zeros where
+/// nothing moves: GL keeps uniform values per program, and every output's
+/// element and the canvas capture share one, so an element without them would
+/// draw whatever another pushed last.
 pub(super) const BG_UNIFORMS: &[UniformName<'static>] = &[
     UniformName {
         name: Cow::Borrowed("u_camera"),
@@ -28,6 +34,14 @@ pub(super) const BG_UNIFORMS: &[UniformName<'static>] = &[
     },
     UniformName {
         name: Cow::Borrowed("u_zoom"),
+        type_: UniformType::_1f,
+    },
+    UniformName {
+        name: Cow::Borrowed("u_camera_velocity"),
+        type_: UniformType::_2f,
+    },
+    UniformName {
+        name: Cow::Borrowed("u_zoom_velocity"),
         type_: UniformType::_1f,
     },
 ];
@@ -55,7 +69,6 @@ pub(super) const SHADOW_UNIFORMS: &[UniformName<'static>] = &[
     },
 ];
 
-/// Compile the shadow shader program. Called once at startup alongside the background shader.
 pub fn compile_shadow_shader(renderer: &mut GlesRenderer) -> Option<GlesPixelProgram> {
     match renderer.compile_custom_pixel_shader(SHADOW_SHADER_SRC, SHADOW_UNIFORMS) {
         Ok(shader) => Some(shader),
@@ -408,8 +421,13 @@ pub fn compile_border_shader(renderer: &mut GlesRenderer) -> Option<GlesPixelPro
 
 /// Key that fully determines border element identity & geometry, in post-zoom
 /// physical pixels: `[inner_x0, inner_y0, inner_x1, inner_y1, element_x, element_y,
-/// element_w, element_h, border_width, focused_flag]`.
-pub type BorderPhysKey = [i32; 10];
+/// element_w, element_h, border_width, focused_flag, inner_radius_bits]`.
+///
+/// The radius goes in as the bits of its exact physical value rather than
+/// rounded: a frame landing flush with the usable area squares its corners
+/// without moving the ring by a pixel, and a sub-pixel change still shifts the
+/// anti-aliased arc.
+pub type BorderPhysKey = [i32; 11];
 
 #[allow(clippy::too_many_arguments)]
 fn border_uniforms_precise(
@@ -484,6 +502,7 @@ fn border_uniforms_precise(
         border_post.size.h,
         border_width_phys.round() as i32,
         focused as i32,
+        inner_radius_phys.to_bits() as i32,
     ];
 
     (uniforms, key)
@@ -582,6 +601,91 @@ pub(super) fn push_border_element<R: DriftRenderer>(
     }
 }
 
+const FILL_SHADER_SRC: &str = include_str!("../shaders/fill.glsl");
+
+pub(super) const FILL_UNIFORMS: &[UniformName<'static>] = &[
+    UniformName {
+        name: Cow::Borrowed("u_corner_radius"),
+        type_: UniformType::_4f,
+    },
+    UniformName {
+        name: Cow::Borrowed("u_aa_scale"),
+        type_: UniformType::_1f,
+    },
+    UniformName {
+        name: Cow::Borrowed("u_color"),
+        type_: UniformType::_4f,
+    },
+];
+
+pub fn compile_fill_shader(renderer: &mut GlesRenderer) -> Option<GlesPixelProgram> {
+    match renderer.compile_custom_pixel_shader(FILL_SHADER_SRC, FILL_UNIFORMS) {
+        Ok(shader) => Some(shader),
+        Err(e) => {
+            tracing::error!("Failed to compile fill shader: {e}");
+            None
+        }
+    }
+}
+
+/// Everything a fill element's pixels depend on: size, per-corner radii,
+/// colour, anti-aliasing scale and alpha (floats as bits).
+pub type FillKey = (Size<i32, Logical>, [u32; 4], [u8; 4], u32, u32);
+
+pub type FillCacheEntry = (PixelShaderElement, FillKey);
+
+/// The fill element cached in `slot`: a solid `color` over `size`, its corners
+/// rounded by `radii` (`(top_left, top_right, bottom_right, bottom_left)`).
+///
+/// Never changed in place (no uniform update, no resize): its area stays at the
+/// origin, so the trim would rebase an in-place change's damage onto the wrong
+/// rect. Any pixel change builds a fresh element, which is damaged whole; a move
+/// is damaged through the trimmed rect.
+pub(super) fn fill_element(
+    slot: &mut Option<FillCacheEntry>,
+    shader: &GlesPixelProgram,
+    size: Size<i32, Logical>,
+    radii: [f32; 4],
+    color: [u8; 4],
+    alpha: f32,
+    aa_scale: f32,
+) -> PixelShaderElement {
+    let max_r = (size.w.min(size.h) as f32 * 0.5).max(0.0);
+    let radii = radii.map(|r| r.clamp(0.0, max_r));
+    let key: FillKey = (
+        size,
+        radii.map(f32::to_bits),
+        color,
+        aa_scale.to_bits(),
+        alpha.to_bits(),
+    );
+    if let Some((elem, cached)) = slot
+        && *cached == key
+    {
+        return elem.clone();
+    }
+    let a = color[3] as f32 / 255.0;
+    let channel = |c: u8| c as f32 / 255.0 * a;
+    let uniforms = vec![
+        Uniform::new("u_corner_radius", (radii[0], radii[1], radii[2], radii[3])),
+        Uniform::new("u_aa_scale", aa_scale),
+        Uniform::new(
+            "u_color",
+            (channel(color[0]), channel(color[1]), channel(color[2]), a),
+        ),
+    ];
+    let elem = PixelShaderElement::new(
+        shader.clone(),
+        Rectangle::from_size(size),
+        None,
+        alpha,
+        uniforms,
+        Kind::Unspecified,
+    );
+    *slot = Some((elem.clone(), key));
+    elem
+}
+
 const CORNER_CLIP_SRC: &str = include_str!("../shaders/corner_clip.glsl");
 
 pub(super) const CORNER_CLIP_UNIFORMS: &[UniformName<'static>] = &[
@@ -667,7 +771,7 @@ pub(super) fn compile_wallpaper_bg_shader(renderer: &mut GlesRenderer) -> Option
 }
 
 /// Uniforms for a user `type = "shader"` background that samples a `texture`.
-/// Same camera/zoom/time set as `BG_UNIFORMS`, plus the output and image sizes:
+/// Same set as `BG_UNIFORMS`, plus the output and image sizes:
 /// texture shaders get neither smithay's built-in `size` nor `textureSize()`
 /// (GLSL ES 1.0), so a shader needs both passed in to map `v_coords` → canvas
 /// → texel UV. `tex`/`alpha` are provided by the texture-shader path itself.
@@ -691,6 +795,14 @@ pub(super) const BG_TEX_UNIFORMS: &[UniformName<'static>] = &[
     UniformName {
         name: Cow::Borrowed("u_texture_size"),
         type_: UniformType::_2f,
+    },
+    UniformName {
+        name: Cow::Borrowed("u_camera_velocity"),
+        type_: UniformType::_2f,
+    },
+    UniformName {
+        name: Cow::Borrowed("u_zoom_velocity"),
+        type_: UniformType::_1f,
     },
 ];
 

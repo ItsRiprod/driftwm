@@ -23,6 +23,7 @@ use smithay::wayland::compositor::with_states;
 use crate::grabs::ResizeState;
 use crate::state::StageWindow;
 
+use super::real::TempDir;
 use super::{
     Fixture, adopt_last_configure, assert_resize_entered, client_sees_maximized, config,
     fit_and_frame, map_window, seed_fit_and_fill, server_surface, window_by_app_id,
@@ -262,6 +263,42 @@ fn touch_gesture_resize_grows_client_and_stand_in_alike() {
     }
 }
 
+/// A settled touch resize of a live client is durable session state, as a
+/// pointer resize is: its lift queues the write.
+#[test]
+fn a_touch_resize_of_a_client_queues_the_session_write_on_its_lift() {
+    let tmp = TempDir::new();
+    let mut f = Fixture::new();
+    let out = f.add_output(1, (1920, 1080));
+    origin_view(&mut f);
+    // Without a path the mark-dirty sites all return early.
+    f.state().session_store.path = Some(tmp.path().join("session.json"));
+    let id = f.add_client();
+    map_window(&mut f, id, "c", (400, 300));
+    let window = window_by_app_id(&mut f, "c").unwrap();
+    f.state()
+        .map_window(StageWindow::Client(window), INITIAL, true);
+
+    assert!(
+        start_touch_gesture_resize(&mut f, grab_point(), out),
+        "precondition: the touch gesture found the client under the fingers"
+    );
+    touch_motion(&mut f, drag_to());
+    f.double_roundtrip(id);
+    // The map, its focus and the resize's configures arm the write as well, so
+    // flush here: past this point only the lift can arm it again.
+    f.state().session_store_write_now();
+    assert!(!f.state().session_store_dirty());
+
+    lift_finger(&mut f);
+    assert!(
+        f.state().session_store_dirty(),
+        "the client's settled size is queued for the durable write"
+    );
+    // Cancel the debounce timer the lift armed; teardown would not catch it.
+    f.state().session_store_write_now();
+}
+
 /// A left-edge gesture resize keeps the client's opposite edge fixed: the grab
 /// seeds `ResizeState::Resizing` on the surface, and the ack/commit uses it to
 /// shift the window left by exactly the width it gained. Without that seed the
@@ -418,6 +455,57 @@ widget = true
     );
 }
 
+/// `widget = "movable"` gives a widget its resize gestures back: the swipe
+/// configures it at the dragged size and the touch handoff follows, exactly as
+/// they would for an ordinary window.
+#[test]
+fn gesture_resize_grows_a_movable_widget() {
+    let mut f = Fixture::with_config(config(
+        r#"
+[[window_rules]]
+app_id = "w"
+widget = "movable"
+"#,
+    ));
+    let out = f.add_output(1, (1920, 1080));
+    origin_view(&mut f);
+    let id = f.add_client();
+    let wsurface = map_window(&mut f, id, "w", (400, 300));
+    let widget = window_by_app_id(&mut f, "w").unwrap();
+    f.state()
+        .map_window(StageWindow::Client(widget), INITIAL, true);
+    f.double_roundtrip(id);
+
+    assert!(
+        f.state().try_start_gesture_resize(grab_point(), false),
+        "the trackpad gesture finds a movable widget to resize"
+    );
+    motion(&mut f, drag_to());
+    f.double_roundtrip(id);
+    assert_eq!(
+        last_configured_size(&mut f, id, &wsurface),
+        (600, 300),
+        "the movable widget was configured at the dragged size"
+    );
+    end_swipe(&mut f);
+
+    // The swipe's configure is what the grab started from, not a committed
+    // buffer the test client never sends, so the touch leg only asserts growth
+    // from wherever the swipe left the number.
+    let before_touch = last_configured_size(&mut f, id, &wsurface);
+    assert!(
+        start_touch_gesture_resize(&mut f, grab_point(), out),
+        "the touch handoff resizes it too"
+    );
+    touch_motion(&mut f, pt(1000.0, 450.0));
+    f.double_roundtrip(id);
+    assert!(
+        last_configured_size(&mut f, id, &wsurface).0 > before_touch.0,
+        "the finger grew the movable widget as well"
+    );
+    lift_finger(&mut f);
+}
+
 /// Occlusion is a stop, not a skip. A widget covering the grab point makes both
 /// resize gestures find nothing at all — they must never reach past it to resize
 /// the client underneath, which the user cannot see.
@@ -439,13 +527,14 @@ widget = true
     f.state()
         .map_window(StageWindow::Client(client.clone()), INITIAL, true);
 
-    // Mapped last over the same rect, so the widget is the topmost element at
-    // the grab point.
     let idw = f.add_client();
     map_window(&mut f, idw, "w", (400, 300));
     let widget = window_by_app_id(&mut f, "w").unwrap();
     f.state()
         .map_window(StageWindow::Client(widget.clone()), INITIAL, true);
+    // The stage never stacks a widget above a window; raised by hand to give
+    // the occlusion guard something to stop at.
+    f.state().stage.raise(&widget);
     assert_eq!(
         f.state().stage.windows().next_back(),
         Some(&StageWindow::Client(widget)),

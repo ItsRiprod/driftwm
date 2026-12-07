@@ -262,8 +262,7 @@ fn warped_focus_survives_sloppy_focus_through_the_flight() {
         if f.state().camera_target().is_none() && f.state().zoom_target().is_none() {
             break;
         }
-        f.state().apply_zoom_animation(TICK);
-        f.state().apply_camera_animation(TICK);
+        f.state().tick_viewports(TICK);
         f.state().refresh_pointer_focus();
         assert_eq!(
             keyboard_focus(&mut f),

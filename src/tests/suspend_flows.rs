@@ -7,23 +7,24 @@
 use std::time::{Duration, Instant};
 
 use driftwm::config::{Action, Config};
-use driftwm::desktop_entry::DesktopEntryCache;
+use driftwm::desktop_entry::{AppIdentity, DesktopEntryCache};
 use driftwm::layout::snap::SnapRect;
+use driftwm::window_ext::WindowExt;
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{Point, SERIAL_COUNTER, Size};
 
 use crate::ipc::protocol::{Request, Response, WindowSelector};
-use crate::state::{StageWindow, SuspendedId};
+use crate::state::{RelaunchCommand, StageWindow, SuspendedId};
 
 use super::real::TempDir;
-use super::{Fixture, TICK, keyboard_focus, map_window, server_surface, settle, window_by_app_id};
+use super::relaunch::begin_window;
+use super::{
+    Fixture, TICK, config, keyboard_focus, map_window, server_surface, settle, window_by_app_id,
+};
 
-/// SSD-on config plus an optional `[session]` / per-rule `suspend_on_close` body.
+/// The default config plus an optional `[session]` / per-rule `suspend_on_close` body.
 fn config_with(body: &str) -> Config {
-    Config::from_toml(&format!(
-        "{body}\n[decorations]\ndefault_mode = \"server\"\n"
-    ))
-    .unwrap()
+    config(body)
 }
 
 fn origin_view(f: &mut Fixture) {
@@ -156,10 +157,9 @@ fn explicit_suspend_converts_in_place() {
 #[test]
 fn ssd_suspend_keeps_the_bar() {
     let tmp = TempDir::new();
-    let mut f = Fixture::with_config(
-        Config::from_toml("[[window_rules]]\napp_id = \"myapp\"\ndecoration = \"server\"\n")
-            .unwrap(),
-    );
+    let mut f = Fixture::with_config(config(
+        "[[window_rules]]\napp_id = \"myapp\"\ndecoration = \"server\"\n",
+    ));
     f.add_output(1, (1920, 1080));
     inject_cache(&mut f, &tmp, &["myapp"]);
     let id = f.add_client();
@@ -202,9 +202,7 @@ fn ssd_suspend_keeps_the_bar() {
 #[test]
 fn csd_suspend_yields_barred_stand_in_preserving_footprint() {
     let tmp = TempDir::new();
-    let mut f = Fixture::with_config(
-        Config::from_toml("[decorations]\ndefault_mode = \"client\"\n").unwrap(),
-    );
+    let mut f = Fixture::with_config(config("[decorations]\ndefault_mode = \"client\"\n"));
     f.add_output(1, (1920, 1080));
     inject_cache(&mut f, &tmp, &["myapp"]);
     let id = f.add_client();
@@ -247,9 +245,7 @@ fn csd_suspend_yields_barred_stand_in_preserving_footprint() {
 #[test]
 fn csd_suspend_clamps_body_shorter_than_the_bar() {
     let tmp = TempDir::new();
-    let mut f = Fixture::with_config(
-        Config::from_toml("[decorations]\ndefault_mode = \"client\"\n").unwrap(),
-    );
+    let mut f = Fixture::with_config(config("[decorations]\ndefault_mode = \"client\"\n"));
     f.add_output(1, (1920, 1080));
     inject_cache(&mut f, &tmp, &["myapp"]);
     let id = f.add_client();
@@ -460,6 +456,168 @@ fn suspend_without_desktop_entry_closes_plainly() {
     assert_eq!(f.state().stage.windows().count(), 0);
 }
 
+fn relaunch_command(words: &[&str]) -> RelaunchCommand {
+    RelaunchCommand::new(words.iter().map(|w| w.to_string()).collect(), None)
+        .expect("a runnable command")
+}
+
+/// The identity a stand-in gets from a relaunch command alone: the bare app_id
+/// in every field.
+fn bare_identity(app_id: &str) -> AppIdentity {
+    AppIdentity {
+        app_id: app_id.to_string(),
+        desktop_id: app_id.to_string(),
+        display_name: app_id.to_string(),
+    }
+}
+
+fn frame_of(f: &mut Fixture, element: &StageWindow) -> (f64, f64, f64, f64) {
+    let r = f.state().visual_frame_rect(element).unwrap();
+    (r.x_low, r.y_low, r.x_high, r.y_high)
+}
+
+#[test]
+fn suspend_with_only_a_relaunch_command_leaves_a_stand_in_that_relaunches_it() {
+    let tmp = TempDir::new();
+    let mut f = Fixture::with_config(config_with(""));
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &tmp, &[]);
+    let id = f.add_client();
+    let (surface, target) = map_at(&mut f, id, "noentry", (400, 300), (300, 300));
+    origin_view(&mut f);
+    let command = relaunch_command(&["noentry", "--resume"]);
+    RelaunchCommand::set(&target, Some(command.clone()));
+    let footprint = frame_of(&mut f, &StageWindow::Client(target.clone()));
+    let serial = SERIAL_COUNTER.next_serial();
+    f.state().raise_and_focus(&target, serial);
+
+    f.state().execute_action(&Action::SuspendWindow);
+    client_close(&mut f, id, &surface);
+
+    let sid = suspended_id(&mut f).expect("a stand-in replaced the window");
+    let s = f.state().find_suspended(sid).unwrap();
+    assert_eq!(s.identity, bare_identity("noentry"));
+    assert_eq!(*s.relaunch_command.borrow(), Some(command));
+    assert_eq!(
+        frame_of(&mut f, &StageWindow::Suspended(s)),
+        footprint,
+        "the stand-in covers the window's footprint"
+    );
+
+    f.state().take_relaunch_spawns_for_test();
+    assert!(f.state().relaunch_suspended(sid));
+    let spawned: Vec<String> = f
+        .state()
+        .take_relaunch_spawns_for_test()
+        .into_iter()
+        .map(|(command, _)| command)
+        .collect();
+    assert_eq!(spawned, ["'noentry' '--resume'"]);
+
+    f.state().dismiss_suspended(sid);
+}
+
+#[test]
+fn suspend_on_close_converts_a_window_with_only_a_relaunch_command() {
+    let tmp = TempDir::new();
+    let mut f = Fixture::with_config(config_with(
+        "[[window_rules]]\napp_id = \"noentry\"\nsuspend_on_close = true",
+    ));
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &tmp, &[]);
+    let id = f.add_client();
+    let (surface, target) = map_at(&mut f, id, "noentry", (400, 300), (200, 200));
+    origin_view(&mut f);
+    let command = relaunch_command(&["noentry", "--resume"]);
+    RelaunchCommand::set(&target, Some(command.clone()));
+
+    client_close(&mut f, id, &surface);
+
+    let sid = suspended_id(&mut f).expect("the self-close converted");
+    let s = f.state().find_suspended(sid).unwrap();
+    assert_eq!(
+        (s.identity.clone(), s.relaunch_command.borrow().clone()),
+        (bare_identity("noentry"), Some(command))
+    );
+    f.state().dismiss_suspended(sid);
+}
+
+/// With no app_id there is nothing to name the stand-in or to match a returning
+/// window against, so a relaunch command alone doesn't make it suspendable.
+#[test]
+fn suspend_with_a_relaunch_command_but_no_app_id_closes_plainly() {
+    let tmp = TempDir::new();
+    let mut f = Fixture::with_config(config_with(""));
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &tmp, &[]);
+    let id = f.add_client();
+    let window = f.client(id).create_window();
+    let surface = window.surface.clone();
+    window.commit();
+    f.roundtrip(id);
+    let window = f.client(id).window(&surface);
+    window.set_size(400, 300);
+    window.attach_new_buffer();
+    window.ack_last_and_commit();
+    f.double_roundtrip(id);
+    let target = f
+        .state()
+        .stage
+        .windows()
+        .find_map(|w| w.client().cloned())
+        .unwrap();
+    RelaunchCommand::set(&target, Some(relaunch_command(&["nameless"])));
+    let serial = SERIAL_COUNTER.next_serial();
+    f.state().raise_and_focus(&target, serial);
+
+    f.state().execute_action(&Action::SuspendWindow);
+    client_close(&mut f, id, &surface);
+
+    assert!(
+        suspended_id(&mut f).is_none(),
+        "no stand-in without an app_id"
+    );
+    assert_eq!(f.state().stage.windows().count(), 0);
+}
+
+/// When a window has both, the `.desktop` entry still names the stand-in and
+/// is its launch key, and the command rides along to run in its place.
+#[test]
+fn the_desktop_entry_names_a_stand_in_that_also_carries_a_relaunch_command() {
+    let tmp = TempDir::new();
+    let mut f = Fixture::with_config(config_with(""));
+    f.add_output(1, (1920, 1080));
+    std::fs::write(
+        tmp.path().join("org.example.Notes.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Notes\nExec=notes\nStartupWMClass=notes\n",
+    )
+    .unwrap();
+    f.state().desktop_entry_cache = Some(DesktopEntryCache::new(vec![tmp.path().to_path_buf()]));
+    let id = f.add_client();
+    let (surface, target) = map_at(&mut f, id, "notes", (400, 300), (300, 300));
+    origin_view(&mut f);
+    let command = relaunch_command(&["notes", "--resume"]);
+    RelaunchCommand::set(&target, Some(command.clone()));
+    let serial = SERIAL_COUNTER.next_serial();
+    f.state().raise_and_focus(&target, serial);
+
+    f.state().execute_action(&Action::SuspendWindow);
+    client_close(&mut f, id, &surface);
+
+    let sid = suspended_id(&mut f).expect("a stand-in replaced the window");
+    let s = f.state().find_suspended(sid).unwrap();
+    let identity = AppIdentity {
+        app_id: "notes".to_string(),
+        desktop_id: "org.example.Notes".to_string(),
+        display_name: "Notes".to_string(),
+    };
+    assert_eq!(
+        (s.identity.clone(), s.relaunch_command.borrow().clone()),
+        (identity, Some(command))
+    );
+    f.state().dismiss_suspended(sid);
+}
+
 /// A refused close (the client survives) lets the suspend mark lapse: a later
 /// close is a plain close. The 10 s deadline is driven by the injected clock.
 #[test]
@@ -585,6 +743,72 @@ fn suspend_on_close_client_self_close_converts() {
     client_close(&mut f, id, &surface);
     let sid = suspended_id(&mut f).expect("client self-close converted under the flag");
     f.state().dismiss_suspended(sid);
+}
+
+/// A toplevel closed before its first buffer was never on screen and has no
+/// rect to leave a stand-in at, so it closes plainly. A mapped window still
+/// converts: `suspend_on_close_client_self_close_converts`.
+#[test]
+fn suspend_on_close_leaves_no_stand_in_for_a_window_closed_before_its_first_buffer() {
+    let tmp = TempDir::new();
+    let mut f = Fixture::with_config(config_with("[session]\nsuspend_on_close = true"));
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &tmp, &["myapp"]);
+    let id = f.add_client();
+    let surface = begin_window(&mut f, id, "myapp");
+    let window = window_by_app_id(&mut f, "myapp").expect("the toplevel is staged");
+    assert!(
+        window.geometry().size.is_empty(),
+        "test setup bug: the toplevel must have no size yet"
+    );
+
+    client_close(&mut f, id, &surface);
+
+    assert_eq!(
+        suspended_id(&mut f),
+        None,
+        "a window never on screen must not leave a stand-in"
+    );
+}
+
+/// A client that names its app only with its first buffer meets its `size`
+/// rule on that commit: between the rule's two placement passes the window is
+/// drawn at its spawn position but has settled nowhere, so it closes plainly
+/// too.
+#[test]
+fn suspend_on_close_leaves_no_stand_in_for_a_window_closed_between_its_size_rules_passes() {
+    let tmp = TempDir::new();
+    let mut f = Fixture::with_config(config_with(
+        "[session]\nsuspend_on_close = true\n\
+         [[window_rules]]\napp_id = \"myapp\"\nsize = [600, 400]",
+    ));
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &tmp, &["myapp"]);
+    let id = f.add_client();
+    let created = f.client(id).create_window();
+    let surface = created.surface.clone();
+    created.commit();
+    f.roundtrip(id);
+    let window = f.client(id).window(&surface);
+    window.set_app_id("myapp");
+    window.set_size(400, 300);
+    window.attach_new_buffer();
+    window.ack_last_and_commit();
+    f.double_roundtrip(id);
+    let window = window_by_app_id(&mut f, "myapp").expect("the toplevel is staged");
+    assert!(
+        !window.geometry().size.is_empty()
+            && f.state().queues_geometry_request(&server_surface(&window)),
+        "test setup bug: the window must be drawn and still waiting for the rule's pass"
+    );
+
+    client_close(&mut f, id, &surface);
+
+    assert_eq!(
+        suspended_id(&mut f),
+        None,
+        "a window with no settled rect must not leave a stand-in"
+    );
 }
 
 /// The compositor-driven escape hatches — `close-window`, `msg close`, and
@@ -1183,8 +1407,7 @@ fn ipc_focus_on_a_clipped_stand_in_during_a_zoom_out_lets_the_zoom_land() {
     f.state().execute_action(&Action::ZoomOut);
     let heading = f.state().zoom_target().expect("zoom-out armed a zoom");
     assert_ne!(Some(heading), resting, "the zoom target moved");
-    f.state().apply_zoom_animation(TICK);
-    f.state().apply_camera_animation(TICK);
+    f.state().tick_viewports(TICK);
     assert!(
         f.state().zoom() > heading,
         "precondition: the zoom is under way"
@@ -1203,11 +1426,9 @@ fn ipc_focus_on_a_clipped_stand_in_during_a_zoom_out_lets_the_zoom_land() {
     f.state().dismiss_suspended(sid);
 }
 
-/// `msg suspend <id>` reaches a window other than the currently-focused one:
-/// it focuses the target first, then runs the same path as the
-/// `suspend-window` binding.
+/// `msg suspend <id>` reaches a window other than the currently-focused one.
 #[test]
-fn ipc_suspend_routes_to_suspend_action() {
+fn ipc_suspend_by_id_suspends_the_named_window_not_the_focused_one() {
     let tmp = TempDir::new();
     let mut f = Fixture::with_config(config_with(""));
     f.add_output(1, (1920, 1080));
@@ -1245,6 +1466,305 @@ fn ipc_suspend_routes_to_suspend_action() {
 
     f.state().dismiss_suspended(sid);
     close_client(&mut f, id2);
+}
+
+#[test]
+fn ipc_suspend_of_an_unfocused_window_leaves_focus_where_it_was() {
+    let tmp = TempDir::new();
+    let mut f = Fixture::with_config(config_with(""));
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &tmp, &["myapp"]);
+    let id = f.add_client();
+    let (surface, target) = map_at(&mut f, id, "myapp", (400, 300), (200, 200));
+    origin_view(&mut f);
+    let id2 = f.add_client();
+    map_window(&mut f, id2, "other", (200, 200));
+    let other = window_by_app_id(&mut f, "other").unwrap();
+    f.state()
+        .raise_and_focus(&other, SERIAL_COUNTER.next_serial());
+    let focus_unchanged = |f: &mut Fixture| {
+        keyboard_focus(f) == Some(server_surface(&other))
+            && super::is_activated(&other)
+            && f.state().gated_suspended_focus().is_none()
+    };
+    assert!(
+        focus_unchanged(&mut f),
+        "test setup bug: the other window must hold focus"
+    );
+
+    let win_id = f.state().stage.id_of(&target).unwrap().0;
+    let reply = crate::ipc::dispatch(
+        Request::Suspend(Some(WindowSelector::Id(win_id))),
+        f.state(),
+    );
+    assert!(matches!(reply, Ok(Response::Ok)), "got {reply:?}");
+    assert!(
+        focus_unchanged(&mut f),
+        "the suspend must leave focus and the active window as they were"
+    );
+
+    client_close(&mut f, id, &surface);
+    let sid = suspended_id(&mut f).expect("myapp converted");
+    assert!(
+        focus_unchanged(&mut f),
+        "the conversion must leave focus and the active window as they were"
+    );
+
+    f.state().dismiss_suspended(sid);
+    close_client(&mut f, id2);
+}
+
+#[test]
+fn ipc_suspend_of_the_focused_window_hands_focus_to_its_stand_in() {
+    let tmp = TempDir::new();
+    let mut f = Fixture::with_config(config_with(""));
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &tmp, &["myapp"]);
+    let id2 = f.add_client();
+    map_window(&mut f, id2, "other", (200, 200));
+    let id = f.add_client();
+    let (surface, target) = map_at(&mut f, id, "myapp", (400, 300), (200, 200));
+    origin_view(&mut f);
+    f.state()
+        .raise_and_focus(&target, SERIAL_COUNTER.next_serial());
+    assert_eq!(
+        keyboard_focus(&mut f),
+        Some(server_surface(&target)),
+        "test setup bug: the target must hold focus"
+    );
+
+    let reply = crate::ipc::dispatch(Request::Suspend(None), f.state());
+    assert!(matches!(reply, Ok(Response::Ok)), "got {reply:?}");
+    client_close(&mut f, id, &surface);
+
+    let sid = suspended_id(&mut f).expect("myapp converted");
+    assert_eq!(
+        f.state().gated_suspended_focus(),
+        Some(sid),
+        "focus must move onto the stand-in, as the binding's does"
+    );
+
+    f.state().dismiss_suspended(sid);
+    close_client(&mut f, id2);
+}
+
+/// A pinned window lands back on the canvas before its stand-in is made. When
+/// `msg suspend` names one that does not have focus, that landing must not
+/// take the active look off the window that does.
+#[test]
+fn ipc_suspend_of_an_unfocused_pinned_window_keeps_the_focused_one_active() {
+    let tmp = TempDir::new();
+    let mut f = Fixture::with_config(config_with(""));
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &tmp, &["myapp"]);
+    let id = f.add_client();
+    let (surface, target) = map_at(&mut f, id, "myapp", (400, 300), (200, 200));
+    origin_view(&mut f);
+    f.state().pin_window(&target).unwrap();
+    let id2 = f.add_client();
+    map_window(&mut f, id2, "other", (200, 200));
+    let other = window_by_app_id(&mut f, "other").unwrap();
+    f.state()
+        .raise_and_focus(&other, SERIAL_COUNTER.next_serial());
+    assert!(
+        super::is_activated(&other) && f.state().is_pinned(&target),
+        "test setup bug: the focused window must be active and the target pinned"
+    );
+
+    let win_id = f.state().stage.id_of(&target).unwrap().0;
+    let reply = crate::ipc::dispatch(
+        Request::Suspend(Some(WindowSelector::Id(win_id))),
+        f.state(),
+    );
+    assert!(matches!(reply, Ok(Response::Ok)), "got {reply:?}");
+    assert!(
+        super::is_activated(&other),
+        "the focused window must stay active"
+    );
+    assert_eq!(
+        keyboard_focus(&mut f),
+        Some(server_surface(&other)),
+        "the focused window must keep the keyboard"
+    );
+
+    client_close(&mut f, id, &surface);
+    let sid = suspended_id(&mut f).expect("myapp converted");
+    f.state().dismiss_suspended(sid);
+    close_client(&mut f, id2);
+}
+
+/// Map `myapp`, let `hold` take the keyboard from it, then `msg suspend` it by
+/// id. The selector names the target, so the keyboard's owner has no say: the
+/// reply is Ok, the target alone is marked, and its close leaves its stand-in.
+fn assert_ipc_suspend_reaches_its_target_without_the_keyboard(hold: fn(&mut Fixture)) {
+    let tmp = TempDir::new();
+    let mut f = Fixture::with_config(config_with(""));
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &tmp, &["myapp"]);
+    let id = f.add_client();
+    let (surface, target) = map_at(&mut f, id, "myapp", (400, 300), (200, 200));
+    origin_view(&mut f);
+    hold(&mut f);
+    assert_ne!(
+        keyboard_focus(&mut f),
+        Some(server_surface(&target)),
+        "test setup bug: the target must not hold the keyboard"
+    );
+
+    let win_id = f.state().stage.id_of(&target).unwrap().0;
+    let reply = crate::ipc::dispatch(
+        Request::Suspend(Some(WindowSelector::Id(win_id))),
+        f.state(),
+    );
+    assert!(matches!(reply, Ok(Response::Ok)), "got {reply:?}");
+    assert_eq!(
+        f.state().debug_counters()["suspend_marks"],
+        1,
+        "the named window must be marked for a stand-in"
+    );
+
+    client_close(&mut f, id, &surface);
+    let stand_ins: Vec<_> = f
+        .state()
+        .stage
+        .windows()
+        .filter_map(|w| w.suspended().map(|s| s.identity.app_id.clone()))
+        .collect();
+    assert_eq!(
+        stand_ins,
+        ["myapp"],
+        "the close must leave exactly the target's stand-in"
+    );
+    let sid = suspended_id(&mut f).unwrap();
+    f.state().dismiss_suspended(sid);
+}
+
+#[test]
+fn ipc_suspend_reaches_its_target_while_the_session_is_locked() {
+    assert_ipc_suspend_reaches_its_target_without_the_keyboard(|f| {
+        let output = f.state().active_output().unwrap();
+        let locker = f.add_client();
+        f.client(locker).lock_session();
+        f.roundtrip(locker);
+        super::session_lock::confirm_lock(f, locker, &output);
+    });
+}
+
+#[test]
+fn ipc_suspend_reaches_its_target_while_an_exclusive_layer_holds_the_keyboard() {
+    assert_ipc_suspend_reaches_its_target_without_the_keyboard(|f| {
+        use wayland_protocols_wlr::layer_shell::v1::client::{
+            zwlr_layer_shell_v1, zwlr_layer_surface_v1,
+        };
+        let launcher = f.add_client();
+        let created =
+            f.client(launcher)
+                .create_layer(None, zwlr_layer_shell_v1::Layer::Overlay, "launcher");
+        let surface = created.surface.clone();
+        created.set_configure_props(super::client::LayerConfigureProps {
+            size: Some((400, 300)),
+            kb_interactivity: Some(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive),
+            ..Default::default()
+        });
+        created.commit();
+        f.roundtrip(launcher);
+        let layer = f.client(launcher).layer(&surface);
+        layer.set_size(400, 300);
+        layer.attach_new_buffer();
+        layer.ack_last_and_commit();
+        f.double_roundtrip(launcher);
+    });
+}
+
+/// Make `surface`'s window fullscreen and adopt the fullscreen size, so the
+/// client reports the whole screen as its geometry.
+fn fullscreen_and_adopt(
+    f: &mut Fixture,
+    id: super::client::ClientId,
+    surface: &wayland_client::protocol::wl_surface::WlSurface,
+) {
+    f.client(id).window(surface).set_fullscreen(None);
+    f.double_roundtrip(id);
+    super::adopt_last_configure(f, id, surface);
+    f.double_roundtrip(id);
+}
+
+/// A fullscreen target is suspended at the windowed rect its fullscreen exit
+/// restores, not at the screen-sized buffer it still reports.
+#[test]
+fn ipc_suspend_of_a_fullscreen_window_leaves_its_stand_in_at_its_windowed_rect() {
+    let tmp = TempDir::new();
+    let mut f = Fixture::with_config(config_with(""));
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &tmp, &["myapp"]);
+    let id = f.add_client();
+    let (surface, target) = map_at(&mut f, id, "myapp", (400, 300), (200, 200));
+    origin_view(&mut f);
+    let windowed = f
+        .state()
+        .visual_frame_rect(&StageWindow::Client(target.clone()))
+        .unwrap();
+    fullscreen_and_adopt(&mut f, id, &surface);
+    assert!(
+        f.state().stage.is_fullscreen(&target) && target.geometry().size.w == 1920,
+        "test setup bug: the target must be fullscreen at the screen's size"
+    );
+
+    let win_id = f.state().stage.id_of(&target).unwrap().0;
+    let reply = crate::ipc::dispatch(
+        Request::Suspend(Some(WindowSelector::Id(win_id))),
+        f.state(),
+    );
+    assert!(matches!(reply, Ok(Response::Ok)), "got {reply:?}");
+    client_close(&mut f, id, &surface);
+
+    let sid = suspended_id(&mut f).expect("myapp converted");
+    let stand_in = StageWindow::Suspended(f.state().find_suspended(sid).unwrap());
+    let frame = f.state().visual_frame_rect(&stand_in).unwrap();
+    assert_eq!(
+        (frame.x_low, frame.y_low, frame.x_high, frame.y_high),
+        (
+            windowed.x_low,
+            windowed.y_low,
+            windowed.x_high,
+            windowed.y_high
+        ),
+        "the stand-in must cover the window's windowed footprint"
+    );
+    f.state().dismiss_suspended(sid);
+}
+
+#[test]
+fn ipc_suspend_leaves_another_windows_fullscreen_on_the_active_output() {
+    let tmp = TempDir::new();
+    let mut f = Fixture::with_config(config_with(""));
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &tmp, &["myapp"]);
+    let id = f.add_client();
+    let (surface, target) = map_at(&mut f, id, "myapp", (400, 300), (200, 200));
+    origin_view(&mut f);
+    let gid = f.add_client();
+    let (game_surface, game) = map_at(&mut f, gid, "game", (800, 600), (900, 300));
+    fullscreen_and_adopt(&mut f, gid, &game_surface);
+    assert!(
+        f.state().is_fullscreen() && f.state().stage.is_fullscreen(&game),
+        "test setup bug: the other window must be fullscreen on the active output"
+    );
+
+    let win_id = f.state().stage.id_of(&target).unwrap().0;
+    let reply = crate::ipc::dispatch(
+        Request::Suspend(Some(WindowSelector::Id(win_id))),
+        f.state(),
+    );
+    assert!(matches!(reply, Ok(Response::Ok)), "got {reply:?}");
+    assert!(
+        f.state().stage.is_fullscreen(&game),
+        "the other window must stay fullscreen"
+    );
+
+    client_close(&mut f, id, &surface);
+    let sid = suspended_id(&mut f).expect("the target must still leave its stand-in");
+    f.state().dismiss_suspended(sid);
 }
 
 /// A toplevel can carry its app_id before its first buffer, so a selector
@@ -1497,12 +2017,9 @@ fn suspend_on_close_converts_on_unmap_before_destroy() {
     // SSD origin: the stand-in carries a bar.
     {
         let tmp = TempDir::new();
-        let mut f = Fixture::with_config(
-            Config::from_toml(
-                "[session]\nsuspend_on_close = true\n[[window_rules]]\napp_id = \"myapp\"\ndecoration = \"server\"\n",
-            )
-            .unwrap(),
-        );
+        let mut f = Fixture::with_config(config(
+            "[session]\nsuspend_on_close = true\n[[window_rules]]\napp_id = \"myapp\"\ndecoration = \"server\"\n",
+        ));
         f.add_output(1, (1920, 1080));
         inject_cache(&mut f, &tmp, &["myapp"]);
         let id = f.add_client();
@@ -1531,12 +2048,9 @@ fn suspend_on_close_converts_on_unmap_before_destroy() {
     // CSD origin: the stand-in records its origin (still barred, body shrunk).
     {
         let tmp = TempDir::new();
-        let mut f = Fixture::with_config(
-            Config::from_toml(
-                "[session]\nsuspend_on_close = true\n[decorations]\ndefault_mode = \"client\"\n",
-            )
-            .unwrap(),
-        );
+        let mut f = Fixture::with_config(config(
+            "[session]\nsuspend_on_close = true\n[decorations]\ndefault_mode = \"client\"\n",
+        ));
         f.add_output(1, (1920, 1080));
         inject_cache(&mut f, &tmp, &["myapp"]);
         let id = f.add_client();
@@ -1551,6 +2065,40 @@ fn suspend_on_close_converts_on_unmap_before_destroy() {
         assert!(s.csd, "a CSD-origin stand-in records its origin");
         f.state().dismiss_suspended(sid);
     }
+}
+
+/// The unmap wipes the window's own app_id, so a window that comes back only
+/// through its relaunch command is named from the pre-unmap snapshot, and still
+/// converts.
+#[test]
+fn suspend_on_close_converts_a_command_only_window_that_unmaps_before_destroy() {
+    let tmp = TempDir::new();
+    let mut f = Fixture::with_config(config_with(
+        "[[window_rules]]\napp_id = \"noentry\"\nsuspend_on_close = true",
+    ));
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &tmp, &[]);
+    let id = f.add_client();
+    let (surface, target) = map_at(&mut f, id, "noentry", (400, 300), (200, 200));
+    origin_view(&mut f);
+    let command = relaunch_command(&["noentry", "--resume"]);
+    RelaunchCommand::set(&target, Some(command.clone()));
+
+    client_unmap(&mut f, id, &surface);
+    assert_eq!(
+        target.app_id_or_class(),
+        None,
+        "precondition: the unmap wiped the window's app_id"
+    );
+    client_close(&mut f, id, &surface);
+
+    let sid = suspended_id(&mut f).expect("unmap-then-destroy converted");
+    let s = f.state().find_suspended(sid).unwrap();
+    assert_eq!(
+        (s.identity.clone(), s.relaunch_command.borrow().clone()),
+        (bare_identity("noentry"), Some(command))
+    );
+    f.state().dismiss_suspended(sid);
 }
 
 /// An app that unmaps to hide and remaps to show (a null-buffer commit followed

@@ -92,6 +92,9 @@ impl WlrLayerShellHandler for DriftWm {
                 guard.current().anchor = Anchor::empty();
             }
         });
+        // A role that only hid leaves a record that would hide the new role's
+        // first commit from exclusive focus.
+        crate::state::reset_layer_map_record(surface.wl_surface());
 
         // Resolve output: use requested output or fall back to the first available
         let resolved_output = output
@@ -150,6 +153,15 @@ impl WlrLayerShellHandler for DriftWm {
                 output: resolved_output,
                 configured_size: None,
             });
+            return;
+        }
+
+        // The placeholder the last monitor left is no output to live on: mapped
+        // there, a bar could take the keyboard, and the monitor that replaces
+        // the placeholder would retire it with the bar still in its map.
+        if self.disconnected_outputs.contains(&resolved_output.name()) {
+            tracing::debug!("No monitor attached for layer surface, closing");
+            surface.send_close();
             return;
         }
 

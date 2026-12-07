@@ -10,7 +10,9 @@ under plain `cargo test` — no display, GPU, or root — and CI runs exactly th
   glue (handlers, delegates) is deliberately untested — see
   [caveats.md](caveats.md).
 - **Integration tests** — `tests/*.rs`, linking the lib crate: config
-  parse/docs-sync gates, canvas transforms, snap, window-rule matching.
+  parse/docs-sync gates, canvas transforms, snap, window-rule matching. One,
+  `tests/msg_screenshot_stdout_test.rs`, runs the built `driftwm msg` client as
+  a subprocess against a fake IPC socket instead.
 - **Stage proptest harness** — `src/stage/tests.rs` (`mod harness`): random
   op-histories (map/close/crash/fullscreen/pin/fit/cluster/hotplug/auto-place)
   drive the real `Stage` alongside a model of `DriftWm` policy, with structural
@@ -54,8 +56,10 @@ tests too: drive `DriftWm` methods or the fixture. Details in
 `cargo test` uses proptest's default 256 cases per property. Work that touches
 the stage, layout, or config parsing deserves a deeper local pass:
 `PROPTEST_CASES=4000 cargo test` (seconds, not minutes). When proptest finds a
-counterexample it writes a seed under `proptest-regressions/` — commit it;
-seeds replay first on every subsequent run, pinning the bug forever.
+counterexample it writes a seed — under `proptest-regressions/` for a test in
+`src/`, beside the source as `tests/<name>.proptest-regressions` for an
+integration test — commit it; seeds replay first on every subsequent run,
+pinning the bug forever.
 
 **Non-hermetic tests are `#[ignore]`d, not env-gated.** The default
 `cargo test` lane stays hermetic and deterministic; anything that steps
@@ -75,11 +79,16 @@ shaders produce, self-skipping where there is no EGL/GLES. smithay keeps
 surfaceless displays in a process-global set and terminates one when its last
 handle drops, so those scenarios take `gl::lock()` as their first statement and
 run one at a time whatever the harness's thread count — a new GL scenario must
-do the same. Mark any future non-hermetic or genuinely slow test the same way.
+do the same. The one exception to self-skipping is
+`ci_has_a_surfaceless_renderer_for_the_pixel_tests`, which fails when `CI` is
+`true` and no renderer can be made, so a runner that lost its EGL stack cannot
+pass every pixel scenario by skipping. Mark any future non-hermetic or
+genuinely slow test the same way.
 
-**Fixture tests never touch the real session.** Construct configs with
-`Config::from_toml` + `Fixture::with_config` — never read
-`~/.config/driftwm/config.toml` (that's what `DriftWm::new_with_config` is
-for). Never read or write `$XDG_RUNTIME_DIR/driftwm`; the test pump
-deliberately excludes the state-file writer. Don't set process env vars in
-tests — the harness is multi-threaded.
+**Fixture tests never touch the real session.** Construct configs with the
+`config()` helper in `src/tests/mod.rs` + `Fixture::with_config` — the helper
+fails the test on any config warning, since a warned line does not run as
+written — and never read `~/.config/driftwm/config.toml` (that's what
+`DriftWm::new_with_config` is for). Never read or write
+`$XDG_RUNTIME_DIR/driftwm`; the test pump deliberately excludes the state-file
+writer. Don't set process env vars in tests — the harness is multi-threaded.

@@ -38,6 +38,8 @@ impl DriftWm {
             origin: Origin::Explicit,
             csd,
             focused: false,
+            relaunch_command: None,
+            relaunch_label: None,
         };
         if !valid_entry_geometry(&entry) {
             return Err(format!(

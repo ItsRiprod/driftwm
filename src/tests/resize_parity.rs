@@ -4,16 +4,18 @@
 //! configure/commit settle and the shared interactive-resize blur bump keep
 //! their existing behavior.
 //!
-//! Client grabs are installed directly via the public `ResizeGrab` struct
-//! literal, over the same `begin_client_resize` the real entry points run, so
-//! `handle_resize_commit` reposition/settle runs instead of early-returning.
+//! Client grabs are installed directly via `ResizeGrab::new`, over the same
+//! `begin_client_resize` the real entry points run, so `handle_resize_commit`
+//! reposition/settle runs instead of early-returning.
 //! Suspended grabs run through the real `try_suspended_button`
 //! button path so the cursor and cluster install exactly as production drives
 //! them — the single-motion precedent in `suspended.rs`.
 //!
 //! The tests at the end instead drive the start paths themselves — the pointer
 //! helpers directly, and the client's own `xdg_toplevel.resize` over the wire —
-//! since what they pin down is what those paths do before any grab exists.
+//! since what they pin down is what those paths do before any grab exists. The
+//! last two then drag through the grab the client's request installs, pinning
+//! the sizes and positions it reaches under a panned, zoomed camera.
 
 use std::cell::RefCell;
 
@@ -33,8 +35,9 @@ use crate::grabs::ResizeState;
 use crate::state::{ClusterResizeSnapshot, FocusTarget, StageWindow};
 
 use super::{
-    Fixture, adopt_last_configure, assert_resize_entered, client_sees_maximized, fit_and_frame,
-    install_client_resize_grab, map_window, seed_fit_and_fill, server_surface, window_by_app_id,
+    FillRecord, Fixture, adopt_last_configure, assert_resize_entered, client_sees_maximized,
+    config, fit_and_frame, install_client_resize_grab, map_window, park_view, seed_fit_and_fill,
+    server_surface, tick_until_settled, to_canvas, window_by_app_id, window_position,
 };
 
 fn pt(x: f64, y: f64) -> Point<f64, Logical> {
@@ -49,18 +52,14 @@ fn origin_view(f: &mut Fixture) {
     });
 }
 
-/// Server decorations on so suspended chrome resolves for `try_suspended_button`,
-/// plus a held-modifier resize binding to start a stand-in resize from a click.
+/// A held-modifier resize binding to start a stand-in resize from a click.
 fn config_resize_binding() -> Config {
-    Config::from_toml(
+    config(
         r#"
-        [decorations]
-        default_mode = "server"
         [mouse.anywhere]
         "super+left" = "resize-window"
     "#,
     )
-    .unwrap()
 }
 
 /// Deliver one pointer motion at canvas-space `loc` to the active grab.
@@ -147,18 +146,14 @@ fn suspended_resize_floors_at_min_size() {
 /// below 120, since the border eats into the body on top of the bar.
 #[test]
 fn suspended_resize_floors_at_min_size_with_border() {
-    let mut f = Fixture::with_config(
-        Config::from_toml(
-            r#"
+    let mut f = Fixture::with_config(config(
+        r#"
         [decorations]
-        default_mode = "server"
         border_width = 4
         [mouse.anywhere]
         "super+left" = "resize-window"
     "#,
-        )
-        .unwrap(),
-    );
+    ));
     f.add_output(1, (1920, 1080));
     origin_view(&mut f);
     let sid = f.state().insert_suspended_for_test(
@@ -779,6 +774,101 @@ fn client_dead_mid_resize_stops_cascade_and_cleans_up() {
     f.state().dismiss_suspended(nid);
 }
 
+/// `"p"` at (400, 300) with `"n"` docked to its right and filled, and a grab on
+/// `"p"`'s right edge at x = 800 that carries `"n"` along. The origin view, so
+/// the drag's canvas points are its screen points. Returns the client, `"p"`'s
+/// and `"n"`'s surfaces, and `"n"`.
+fn drag_beside_a_filled_neighbour(
+    f: &mut Fixture,
+) -> (
+    super::client::ClientId,
+    WlClientSurface,
+    WlClientSurface,
+    Window,
+) {
+    let out = f.add_output(1, (1920, 1080));
+    let gap = f.state().config.snap_gap as i32;
+    let id = f.add_client();
+    let p_surface = map_window(f, id, "p", (400, 300));
+    let p = window_by_app_id(f, "p").unwrap();
+    f.state().map_window(
+        StageWindow::Client(p.clone()),
+        Point::from((400, 300)),
+        true,
+    );
+    let n_surface = map_window(f, id, "n", (300, 300));
+    let n = window_by_app_id(f, "n").unwrap();
+    f.state().map_window(
+        StageWindow::Client(n.clone()),
+        Point::from((800 + gap, 300)),
+        true,
+    );
+    park_view(f, pt(0.0, 0.0), 1.0);
+    f.state().fill_window(&n);
+    f.double_roundtrip(id);
+    adopt_last_configure(f, id, &n_surface);
+    tick_until_settled(f);
+    assert!(f.state().stage.is_fill(&n), "precondition: filled");
+
+    let edge = xdg_toplevel::ResizeEdge::Right;
+    let cluster = f
+        .state()
+        .cluster_snapshot_for_resize(&StageWindow::Client(p.clone()), edge);
+    install_client_resize_grab(f, &p, edge, pt(800.0, 450.0), out, cluster);
+    (id, p_surface, n_surface, n)
+}
+
+/// Drag the edge from 800 out to 900, back to 880 and out to 920, release, and
+/// let `"p"` take the width it ends on. Returns how far that moved `"n"`.
+fn waver_out_to_920(
+    f: &mut Fixture,
+    id: super::client::ClientId,
+    p_surface: &WlClientSurface,
+    n: &Window,
+) -> Point<i32, Logical> {
+    let start = window_position(f, n);
+    for x in [850.0, 900.0, 880.0, 920.0] {
+        motion(f, pt(x, 450.0));
+    }
+    release(f);
+    f.double_roundtrip(id);
+    adopt_last_configure(f, id, p_surface);
+    let moved = window_position(f, n) - start;
+    assert_eq!(moved, Point::from((120, 0)), "precondition: n followed");
+    moved
+}
+
+/// The grab re-places a pushed neighbour from where the drag started on every
+/// motion, so the fill record follows each motion's own step; following the
+/// distance from the start would run ahead of a drag that wavers.
+#[test]
+fn a_filled_neighbour_pushed_by_a_wavering_drag_stays_filled_where_it_landed() {
+    let mut f = Fixture::new();
+    let (id, p_surface, _, n) = drag_beside_a_filled_neighbour(&mut f);
+    let filled = FillRecord::of(&mut f, &n).unwrap();
+
+    let moved = waver_out_to_920(&mut f, id, &p_surface, &n);
+
+    assert_eq!(FillRecord::of(&mut f, &n), Some(filled.moved_by(moved)));
+}
+
+#[test]
+fn a_filled_neighbour_pushed_by_a_wavering_drag_unfills_where_the_push_left_it() {
+    let mut f = Fixture::new();
+    let (id, p_surface, n_surface, n) = drag_beside_a_filled_neighbour(&mut f);
+    let filled = FillRecord::of(&mut f, &n).unwrap();
+    let moved = waver_out_to_920(&mut f, id, &p_surface, &n);
+
+    f.state().toggle_fill_window(&n);
+    f.double_roundtrip(id);
+    adopt_last_configure(&mut f, id, &n_surface);
+
+    assert_eq!(
+        (window_position(&mut f, &n), n.geometry().size),
+        (filled.pre_fill_position + moved, filled.pre_fill_size)
+    );
+}
+
 /// Map a client at (400, 300), fit it, and frame the viewport on it. Returns
 /// the client id, its surface, the server-side window, and a grab point inside
 /// the window's right edge.
@@ -892,6 +982,154 @@ fn client_resize_request_on_a_fitted_window_clears_the_client_maximized_state() 
         "the client's own resize request told it it is no longer maximized"
     );
     release(&mut f);
+}
+
+/// Press the left button over `surface` at canvas `at`: smithay's `ClickGrab`
+/// with the surface as its focus, the grab a client's move or resize request
+/// is checked against.
+fn press_on(f: &mut Fixture, surface: &WlSurface, at: Point<f64, Logical>) {
+    let pointer = f.state().seat.get_pointer().unwrap();
+    let focus = Some((FocusTarget(surface.clone()), Point::from((0.0, 0.0))));
+    pointer.motion(
+        f.state(),
+        focus,
+        &MotionEvent {
+            location: at,
+            serial: SERIAL_COUNTER.next_serial(),
+            time: 0,
+        },
+    );
+    pointer.button(
+        f.state(),
+        &ButtonEvent {
+            button: BTN_LEFT,
+            state: ButtonState::Pressed,
+            serial: SERIAL_COUNTER.next_serial(),
+            time: 0,
+        },
+    );
+}
+
+/// A client that repeats its resize request mid-drag gets the grab it already
+/// has: the second request would otherwise restart the drag from the window's
+/// resized rect while the press point stays put, growing it by the drag so far
+/// twice. The drag lands where a single request's does.
+#[test]
+fn a_repeated_resize_request_leaves_the_running_resize_alone() {
+    let mut f = Fixture::with_config(config_resize_binding());
+    f.add_output(1, (1920, 1080));
+    origin_view(&mut f);
+    let id = f.add_client();
+    let csurface = map_window(&mut f, id, "c", (400, 300));
+    let window = window_by_app_id(&mut f, "c").unwrap();
+    f.state().map_window(
+        StageWindow::Client(window.clone()),
+        Point::from((400, 300)),
+        true,
+    );
+    let ssurface = server_surface(&window);
+    press_on(&mut f, &ssurface, pt(400.0, 300.0));
+    let top_left = wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge::TopLeft;
+    f.client(id).window(&csurface).resize(top_left, 1);
+    f.double_roundtrip(id);
+    assert!(
+        matches!(resize_state(&ssurface), ResizeState::Resizing { .. }),
+        "precondition: the request installed the compositor's resize grab"
+    );
+
+    for (step, (drag_to, expected)) in [
+        (pt(300.0, 250.0), Point::from((300, 250))),
+        (pt(250.0, 200.0), Point::from((250, 200))),
+        (pt(200.0, 150.0), Point::from((200, 150))),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if step == 1 {
+            f.client(id).window(&csurface).resize(top_left, 1);
+            f.double_roundtrip(id);
+            assert!(
+                matches!(resize_state(&ssurface), ResizeState::Resizing { .. }),
+                "the repeated request must leave the resize running"
+            );
+        }
+        motion(&mut f, drag_to);
+        f.double_roundtrip(id);
+        adopt_last_configure(&mut f, id, &csurface);
+        let pos = f
+            .state()
+            .stage
+            .position_of(&StageWindow::Client(window.clone()))
+            .unwrap();
+        assert_eq!(
+            (
+                pos,
+                pos + Point::from((window.geometry().size.w, window.geometry().size.h))
+            ),
+            (expected, Point::from((800, 600))),
+            "step {step}: the dragged corner follows the pointer and the opposite one stays at (800, 600)"
+        );
+    }
+
+    release(&mut f);
+    f.double_roundtrip(id);
+    adopt_last_configure(&mut f, id, &csurface);
+    assert_eq!(
+        f.state()
+            .stage
+            .position_of(&StageWindow::Client(window.clone())),
+        Some(Point::from((200, 150))),
+        "the release leaves the window where a single request's drag does"
+    );
+}
+
+/// A repeated move request mid-drag must not restart the move from the moved
+/// position, which would carry the window the drag so far twice.
+#[test]
+fn a_repeated_move_request_moves_the_window_by_the_pointer_once() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    origin_view(&mut f);
+    let id = f.add_client();
+    let csurface = map_window(&mut f, id, "c", (400, 300));
+    let window = window_by_app_id(&mut f, "c").unwrap();
+    f.state().map_window(
+        StageWindow::Client(window.clone()),
+        Point::from((400, 300)),
+        true,
+    );
+    let ssurface = server_surface(&window);
+    let moving = |f: &mut Fixture| {
+        f.state()
+            .seat
+            .get_pointer()
+            .unwrap()
+            .with_grab(|_, g| g.is::<crate::grabs::MoveGrab>())
+            .unwrap_or(false)
+    };
+
+    press_on(&mut f, &ssurface, pt(500.0, 400.0));
+    f.client(id).window(&csurface).move_(1);
+    f.double_roundtrip(id);
+    assert!(moving(&mut f), "precondition: the request started a move");
+    motion(&mut f, pt(550.0, 430.0));
+
+    f.client(id).window(&csurface).move_(1);
+    f.double_roundtrip(id);
+    assert!(
+        moving(&mut f),
+        "the repeated request must leave the move running"
+    );
+    motion(&mut f, pt(600.0, 460.0));
+    release(&mut f);
+
+    assert_eq!(
+        f.state()
+            .stage
+            .position_of(&StageWindow::Client(window.clone())),
+        Some(Point::from((500, 360))),
+        "the window moves by the pointer's travel, once"
+    );
 }
 
 /// A resize that cannot start leaves the window untouched, per
@@ -1021,7 +1259,7 @@ fn press_over(f: &mut Fixture, window: &Window, loc: Point<f64, Logical>) {
 /// Config pinning `pin` to the screen at a known size, so the pinned half of
 /// the entry-point tests has a pin site to anchor against.
 fn config_pinned() -> Config {
-    Config::from_toml(
+    config(
         r#"
 [[window_rules]]
 app_id = "pin"
@@ -1029,7 +1267,6 @@ pinned_to_screen = true
 size = [400, 300]
 "#,
     )
-    .unwrap()
 }
 
 /// The whole invariant the pointer entry point establishes, plain and pinned.
@@ -1177,4 +1414,106 @@ fn client_resize_request_establishes_the_whole_resize_invariant() {
         );
         release(&mut f);
     }
+}
+
+/// Canvas != screen in both offset and scale, with a window at (400, 300) still
+/// on screen and the zoom above the pick-mode threshold.
+fn panned_and_zoomed_view(f: &mut Fixture) {
+    f.state().with_output_state(|os| {
+        os.zoom = 2.0;
+        os.camera = Point::from((300.0, 200.0));
+    });
+}
+
+/// The client's own `xdg_toplevel.resize` anchors the drag on the screen point
+/// the press landed at, and measures the drag in screen px over the grab's
+/// zoom: 60px left and 40px up on screen at zoom 2 grows a top-left drag by
+/// 30x20 canvas px, and the commit moves the window's corner by the same.
+#[test]
+fn a_client_requested_resize_measures_the_drag_through_the_camera_and_zoom() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let csurface = map_window(&mut f, id, "c", (400, 300));
+    let window = window_by_app_id(&mut f, "c").unwrap();
+    f.state().map_window(
+        StageWindow::Client(window.clone()),
+        Point::from((400, 300)),
+        true,
+    );
+    panned_and_zoomed_view(&mut f);
+
+    // The window's top-left corner is at screen (200, 200).
+    let press = to_canvas(&mut f, pt(210.0, 210.0));
+    let drag = to_canvas(&mut f, pt(150.0, 170.0));
+    press_over(&mut f, &window, press);
+    f.client(id).window(&csurface).resize(
+        wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge::TopLeft,
+        1,
+    );
+    f.double_roundtrip(id);
+    motion(&mut f, drag);
+    f.double_roundtrip(id);
+
+    let configured = f
+        .client(id)
+        .window(&csurface)
+        .configures_received
+        .last()
+        .unwrap()
+        .1
+        .size;
+    assert_eq!(configured, (430, 320));
+
+    adopt_last_configure(&mut f, id, &csurface);
+    assert_eq!(
+        f.state()
+            .stage
+            .position_of(&StageWindow::Client(window.clone())),
+        Some(Point::from((370, 280))),
+    );
+    release(&mut f);
+}
+
+/// A pinned window resized through the client's own request is measured in raw
+/// output-relative screen px (a pin ignores the camera and zoom), and the commit
+/// moves the pin site, not a canvas location.
+#[test]
+fn a_client_requested_resize_of_a_pin_measures_the_drag_in_screen_pixels() {
+    let mut f = Fixture::with_config(config_pinned());
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let csurface = map_window(&mut f, id, "pin", (400, 300));
+    let window = window_by_app_id(&mut f, "pin").unwrap();
+    let site = f.state().stage.pin_of(&window).unwrap().screen_pos;
+    panned_and_zoomed_view(&mut f);
+
+    let corner = pt(site.x as f64 + 5.0, site.y as f64 + 5.0);
+    let press = to_canvas(&mut f, corner);
+    let drag = to_canvas(&mut f, corner - pt(30.0, 20.0));
+    press_over(&mut f, &window, press);
+    f.client(id).window(&csurface).resize(
+        wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge::TopLeft,
+        1,
+    );
+    f.double_roundtrip(id);
+    motion(&mut f, drag);
+    f.double_roundtrip(id);
+
+    let configured = f
+        .client(id)
+        .window(&csurface)
+        .configures_received
+        .last()
+        .unwrap()
+        .1
+        .size;
+    assert_eq!(configured, (430, 320));
+
+    adopt_last_configure(&mut f, id, &csurface);
+    assert_eq!(
+        f.state().stage.pin_of(&window).unwrap().screen_pos,
+        site - Point::from((30, 20)),
+    );
+    release(&mut f);
 }

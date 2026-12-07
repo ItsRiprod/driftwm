@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use driftwm::config::Config;
+use driftwm::config::{Config, RestoreWindows};
 use driftwm::desktop_entry::DesktopEntryCache;
 use driftwm::session::{self, Origin, SessionEntry, SessionEnvelope, SessionOutput};
 use smithay::utils::{Point, Rectangle, SERIAL_COUNTER, Size};
@@ -23,34 +23,32 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 
 use crate::decorations::DecorationHit;
 use crate::input::DecoTarget;
-use crate::state::{CameraSeed, FocusTarget, StageWindow, SuspendedWindow, WRITE_DEBOUNCE};
+use crate::state::{
+    CameraSeed, FocusTarget, RelaunchCommand, StageWindow, SuspendedWindow, WRITE_DEBOUNCE,
+};
 
 use super::real::TempDir;
-use super::{Fixture, map_window, server_surface, window_by_app_id};
+use super::relaunch::{begin_window, finish_window};
+use super::{Fixture, TICK, config, map_window, server_surface, window_by_app_id};
 
-/// SSD-on config with `[session].restore_windows` set as asked.
+/// The default config with `[session].restore_windows` set as asked.
 fn config_restore(on: bool) -> Config {
-    Config::from_toml(&format!(
-        "[session]\nrestore_windows = {on}\n[decorations]\ndefault_mode = \"server\"\n"
-    ))
-    .unwrap()
+    config(&format!("[session]\nrestore_windows = {on}\n"))
 }
 
 fn config_camera_off() -> Config {
-    Config::from_toml("[session]\nrestore_camera = false\n").unwrap()
+    config("[session]\nrestore_camera = false\n")
 }
 
 /// `config_restore`'s TOML plus an extra `[[window_rules]]` block appended
 /// verbatim — as text, so a hot-reload can feed the compositor the same shape.
 fn restore_toml(on: bool, rules_toml: &str) -> String {
-    format!(
-        "[session]\nrestore_windows = {on}\n[decorations]\ndefault_mode = \"server\"\n{rules_toml}"
-    )
+    format!("[session]\nrestore_windows = {on}\n{rules_toml}")
 }
 
 /// `config_restore` plus an extra `[[window_rules]]` block appended verbatim.
 fn config_restore_with_rule(on: bool, rules_toml: &str) -> Config {
-    Config::from_toml(&restore_toml(on, rules_toml)).unwrap()
+    config(&restore_toml(on, rules_toml))
 }
 
 /// Seat a desktop-entry cache resolving each `stem` to a launchable identity.
@@ -123,6 +121,8 @@ fn entry(id: u64, app: &str, origin: Origin) -> SessionEntry {
         origin,
         csd: false,
         focused: false,
+        relaunch_command: None,
+        relaunch_label: None,
     }
 }
 
@@ -175,6 +175,324 @@ fn quit_serialize_round_trip() {
     assert_eq!(restored[1].1, Point::from((-300, 125)));
     assert_eq!(restored[1].0.size.get(), Size::from((200, 175)));
 
+    for (s, _) in restored {
+        f.state().dismiss_suspended(s.id);
+    }
+}
+
+#[test]
+fn relaunch_command_round_trips_through_the_session_file() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("session.json");
+    let cmd = vec![
+        "alpha".to_string(),
+        "--resume".to_string(),
+        "x y".to_string(),
+    ];
+    let command = RelaunchCommand::new(cmd.clone(), Some("notes".into())).unwrap();
+
+    {
+        let cache = TempDir::new();
+        let mut f = Fixture::with_config(config_restore(true));
+        f.add_output(1, (1920, 1080));
+        inject_cache(&mut f, &cache, &["alpha", "beta"]);
+        f.state().session_store.path = Some(path.clone());
+
+        let a = f.add_client();
+        map_at(&mut f, a, "alpha", (400, 300), (500, 500));
+        let b = f.add_client();
+        map_at(&mut f, b, "beta", (200, 200), (-300, 100));
+        let alpha = window_by_app_id(&mut f, "alpha").unwrap();
+        RelaunchCommand::set(&alpha, Some(command.clone()));
+
+        f.state().session_store_write_now();
+    }
+
+    let saved = session::read(&path);
+    assert_eq!(saved.entries[0].relaunch_command, Some(cmd));
+    assert_eq!(saved.entries[0].relaunch_label.as_deref(), Some("notes"));
+    assert_eq!(saved.entries[1].relaunch_command, None);
+    assert_eq!(saved.entries[1].relaunch_label, None);
+
+    let mut f = Fixture::with_config(config_restore(true));
+    f.add_output(1, (1920, 1080));
+    f.state().session_store.path = Some(path.clone());
+    f.state().load_session();
+
+    let restored = suspended_in_order(&mut f);
+    assert_eq!(*restored[0].0.relaunch_command.borrow(), Some(command));
+    assert_eq!(*restored[1].0.relaunch_command.borrow(), None);
+    for (s, _) in restored {
+        f.state().dismiss_suspended(s.id);
+    }
+}
+
+/// A relaunch command is enough to bring a window back, so one with no
+/// `.desktop` entry is saved under its bare app_id, and the next boot restores
+/// a stand-in that relaunches with the command.
+#[test]
+fn a_window_with_only_a_relaunch_command_is_saved_and_restored() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("session.json");
+    let argv = vec!["noentry".to_string(), "--resume".to_string()];
+    let command = RelaunchCommand::new(argv.clone(), None).unwrap();
+
+    {
+        let cache = TempDir::new();
+        let mut f = Fixture::with_config(config_restore(true));
+        f.add_output(1, (1920, 1080));
+        inject_cache(&mut f, &cache, &[]);
+        f.state().session_store.path = Some(path.clone());
+
+        let id = f.add_client();
+        map_at(&mut f, id, "noentry", (400, 300), (500, 500));
+        let window = window_by_app_id(&mut f, "noentry").unwrap();
+        RelaunchCommand::set(&window, Some(command.clone()));
+
+        f.state().session_store_write_now();
+    }
+
+    let saved = session::read(&path);
+    let [entry] = saved.entries.as_slice() else {
+        panic!("one saved window, got {:?}", saved.entries);
+    };
+    assert_eq!(
+        (
+            entry.app_id.as_str(),
+            entry.desktop_id.as_str(),
+            entry.display_name.as_str(),
+            entry.relaunch_command.clone(),
+        ),
+        ("noentry", "noentry", "noentry", Some(argv))
+    );
+
+    let cache = TempDir::new();
+    let mut f = Fixture::with_config(config_restore(true));
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &cache, &[]);
+    f.state().session_store.path = Some(path.clone());
+    f.state().load_session();
+
+    let restored = suspended_in_order(&mut f);
+    let [(stand_in, _)] = restored.as_slice() else {
+        panic!("one restored stand-in, got {}", restored.len());
+    };
+    assert_eq!(stand_in.identity.app_id, "noentry");
+    assert_eq!(*stand_in.relaunch_command.borrow(), Some(command));
+
+    f.state().take_relaunch_spawns_for_test();
+    assert!(f.state().relaunch_suspended(stand_in.id));
+    let spawned: Vec<String> = f
+        .state()
+        .take_relaunch_spawns_for_test()
+        .into_iter()
+        .map(|(command, _)| command)
+        .collect();
+    assert_eq!(spawned, ["'noentry' '--resume'"]);
+    f.state().dismiss_suspended(stand_in.id);
+}
+
+/// A window still waiting for its first placement has only a provisional rect,
+/// so the save leaves it out until it is on screen. The window mapped beside it
+/// is saved by the same writes.
+#[test]
+fn a_window_waiting_for_its_first_placement_is_saved_once_it_maps() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("session.json");
+    let cache = TempDir::new();
+    let mut f = Fixture::with_config(config_restore(true));
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &cache, &["alpha", "pending"]);
+    f.state().session_store.path = Some(path.clone());
+    let saved_apps = |path: &std::path::Path| -> Vec<String> {
+        session::read(path)
+            .entries
+            .into_iter()
+            .map(|e| e.app_id)
+            .collect()
+    };
+
+    let a = f.add_client();
+    map_at(&mut f, a, "alpha", (400, 300), (500, 500));
+    let p = f.add_client();
+    let surface = begin_window(&mut f, p, "pending");
+    f.state().session_store_write_now();
+    assert_eq!(
+        saved_apps(&path),
+        ["alpha"],
+        "the window waiting for its placement must not be saved, the mapped one must"
+    );
+
+    finish_window(&mut f, p, &surface, (300, 200));
+    f.state().session_store_write_now();
+    assert_eq!(
+        saved_apps(&path),
+        ["alpha", "pending"],
+        "the window must be saved once it is placed"
+    );
+}
+
+/// An entry whose `desktop_id` resolves through `inject_cache`, which matches
+/// the bare stem, carrying `relaunch_command` as written.
+fn entry_with_command(id: u64, app: &str, command: Vec<&str>) -> SessionEntry {
+    SessionEntry {
+        desktop_id: app.to_string(),
+        relaunch_command: Some(command.into_iter().map(String::from).collect()),
+        ..entry(id, app, Origin::Explicit)
+    }
+}
+
+/// A hand-edited relaunch command with nothing to run doesn't cost the window:
+/// it restores, relaunches from its `.desktop` entry, and the next write drops
+/// the command from the file.
+#[test]
+fn an_empty_relaunch_command_in_the_file_relaunches_from_the_desktop_entry() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("session.json");
+    let envelope = SessionEnvelope {
+        version: session::VERSION,
+        bookmarks: BTreeMap::new(),
+        saved_at: 0,
+        entries: vec![
+            entry_with_command(1, "alpha", vec![]),
+            entry_with_command(2, "beta", vec!["", "--resume"]),
+        ],
+        outputs: BTreeMap::new(),
+    };
+    session::write(&path, &envelope, false).unwrap();
+
+    let cache = TempDir::new();
+    let mut f = Fixture::with_config(config_restore(true));
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &cache, &["alpha", "beta"]);
+    f.state().session_store.path = Some(path.clone());
+    f.state().load_session();
+
+    let restored = suspended_in_order(&mut f);
+    assert_eq!(restored.len(), 2, "both windows are restored");
+    assert!(
+        restored
+            .iter()
+            .all(|(s, _)| s.relaunch_command.borrow().is_none())
+    );
+
+    f.state().session_store_write_now();
+    assert!(
+        session::read(&path)
+            .entries
+            .iter()
+            .all(|e| e.relaunch_command.is_none()),
+        "the next write drops the empty commands"
+    );
+
+    for (s, _) in &restored {
+        assert!(f.state().relaunch_suspended(s.id));
+    }
+    let spawned: Vec<String> = f
+        .state()
+        .take_relaunch_spawns_for_test()
+        .into_iter()
+        .map(|(command, _)| command)
+        .collect();
+    assert_eq!(spawned, ["'alpha'", "'beta'"]);
+    for (s, _) in restored {
+        f.state().dismiss_suspended(s.id);
+    }
+}
+
+/// A record carried forward unmaterialized is cleaned at load too, so the empty
+/// command doesn't outlive the next write while `restore_windows` is off.
+#[test]
+fn a_carried_entry_loses_its_empty_relaunch_command() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("session.json");
+    let carried = SessionEntry {
+        origin: Origin::Quit,
+        ..entry_with_command(1, "alpha", vec![""])
+    };
+    let envelope = SessionEnvelope {
+        version: session::VERSION,
+        bookmarks: BTreeMap::new(),
+        saved_at: 0,
+        entries: vec![carried],
+        outputs: BTreeMap::new(),
+    };
+    session::write(&path, &envelope, false).unwrap();
+
+    let mut f = Fixture::with_config(config_restore(false));
+    f.add_output(1, (1920, 1080));
+    f.state().session_store.path = Some(path.clone());
+    f.state().load_session();
+    assert!(
+        suspended_in_order(&mut f).is_empty(),
+        "precondition: the record is carried, not materialized"
+    );
+
+    f.state().session_store_write_now();
+    let after = session::read(&path);
+    assert_eq!(after.entries.len(), 1);
+    assert_eq!(after.entries[0].relaunch_command, None);
+}
+
+/// A label means nothing without a command, and an empty one is no label. A
+/// hand-edit leaving either loads as none, on a restored stand-in and on a
+/// record carried forward unmaterialized alike, and the next write drops it.
+#[test]
+fn a_stray_or_empty_relaunch_label_loads_as_none() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("session.json");
+    let stray = |id, app, origin| SessionEntry {
+        origin,
+        relaunch_command: None,
+        relaunch_label: Some("notes".into()),
+        ..entry(id, app, origin)
+    };
+    let empty = |id, app: &str, origin| SessionEntry {
+        origin,
+        relaunch_label: Some(String::new()),
+        ..entry_with_command(id, app, vec![app, "--resume"])
+    };
+    let envelope = SessionEnvelope {
+        version: session::VERSION,
+        bookmarks: BTreeMap::new(),
+        saved_at: 0,
+        entries: vec![
+            stray(1, "alpha", Origin::Explicit),
+            empty(2, "beta", Origin::Explicit),
+            stray(3, "gamma", Origin::Quit),
+            empty(4, "delta", Origin::Quit),
+        ],
+        outputs: BTreeMap::new(),
+    };
+    session::write(&path, &envelope, false).unwrap();
+
+    // Restore off: the explicit records materialize, the quit ones are carried.
+    let mut f = Fixture::with_config(config_restore(false));
+    f.add_output(1, (1920, 1080));
+    f.state().session_store.path = Some(path.clone());
+    f.state().load_session();
+
+    let restored = suspended_in_order(&mut f);
+    assert_eq!(restored.len(), 2);
+    assert_eq!(*restored[0].0.relaunch_command.borrow(), None);
+    assert_eq!(
+        *restored[1].0.relaunch_command.borrow(),
+        RelaunchCommand::new(vec!["beta".into(), "--resume".into()], None)
+    );
+
+    f.state().session_store_write_now();
+    let after = session::read(&path);
+    assert_eq!(after.entries.len(), 4);
+    assert!(
+        after.entries.iter().all(|e| e.relaunch_label.is_none()),
+        "the next write drops the stray and empty labels"
+    );
+    let delta = after.entries.iter().find(|e| e.app_id == "delta").unwrap();
+    assert_eq!(
+        delta.relaunch_command,
+        Some(vec!["delta".into(), "--resume".into()]),
+        "an empty label costs the carried record nothing else"
+    );
     for (s, _) in restored {
         f.state().dismiss_suspended(s.id);
     }
@@ -639,7 +957,7 @@ fn restore_flip_on_drops_carried_quit_for_relaunched_app() {
     map_at(&mut f, id, "onlyquit", (400, 300), (300, 300));
 
     // Config hot-reload flips restore on; the next flush records the live windows.
-    f.state().config.session.restore_windows = true;
+    f.state().config.session.restore_windows = RestoreWindows::StandIn;
     f.state().session_store_write_now();
 
     // The app is written exactly once (the live window), not duplicated by the
@@ -690,7 +1008,7 @@ fn restore_flip_on_preserves_unrelaunched_carried_quit() {
     map_at(&mut f, id, "appa", (400, 300), (300, 300));
 
     // Flip restore on, then quit.
-    f.state().config.session.restore_windows = true;
+    f.state().config.session.restore_windows = RestoreWindows::StandIn;
     f.state().session_store_write_now();
 
     let after = session::read(&path);
@@ -742,7 +1060,7 @@ fn durable_camera_seeds_fresh_boot() {
     f.state().load_session();
 
     // Fresh boot: no runtime entry for HEADLESS-1, so the durable seed applies.
-    let seed = f.state().saved_camera_state();
+    let seed = f.state().saved_camera_state_over(HashMap::new());
     let (output, _global) =
         super::headless::add_output_with_saved(f.state(), 1, (1920, 1080), &seed);
     let (camera, zoom) = {
@@ -751,6 +1069,220 @@ fn durable_camera_seeds_fresh_boot() {
     };
     assert_eq!(camera, Point::from((-1234.0, -5678.0)));
     assert_eq!(zoom, 0.75);
+}
+
+/// A fixture restoring cameras from the session file at `path`, loaded.
+fn camera_restoring(path: &std::path::Path) -> Fixture {
+    let mut f = Fixture::with_config(config_restore(false));
+    f.state().config.session.restore_camera = true;
+    f.state().session_store.path = Some(path.to_path_buf());
+    f.state().load_session();
+    f
+}
+
+fn park(output: &smithay::output::Output, view: SessionOutput) {
+    let mut os = crate::state::output_state(output);
+    os.camera = Point::from((view.camera[0], view.camera[1]));
+    os.camera_target = None;
+    os.zoom = view.zoom;
+    os.zoom_target = None;
+    os.zoom_animation_anchor = None;
+}
+
+fn view_of(output: &smithay::output::Output) -> SessionOutput {
+    let os = crate::state::output_state(output);
+    SessionOutput {
+        camera: [os.camera.x, os.camera.y],
+        zoom: os.zoom,
+    }
+}
+
+fn saved_view(path: &std::path::Path, name: &str) -> Option<SessionOutput> {
+    session::read(path).outputs.get(name).copied()
+}
+
+const VIEW_A: SessionOutput = SessionOutput {
+    camera: [-1234.0, -5678.0],
+    zoom: 0.75,
+};
+const VIEW_B: SessionOutput = SessionOutput {
+    camera: [2048.0, 512.0],
+    zoom: 0.5,
+};
+
+/// A monitor unplugged mid-session is saved at the view it was left at, not
+/// the one the file held at login, and the next login brings it back there.
+#[test]
+fn an_unplugged_monitor_is_saved_at_its_last_view() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("session.json");
+    let envelope = SessionEnvelope {
+        outputs: BTreeMap::from([("HEADLESS-2".to_string(), VIEW_A)]),
+        ..SessionEnvelope::empty()
+    };
+    session::write(&path, &envelope, false).unwrap();
+
+    {
+        let mut f = camera_restoring(&path);
+        f.add_output(1, (1920, 1080));
+        let out2 = f.hotplug_output(2, (1920, 1080));
+        assert_eq!(view_of(&out2), VIEW_A, "precondition: seeded from the file");
+        park(&out2, VIEW_B);
+
+        f.remove_output(&out2);
+        f.state().session_store_write_now();
+    }
+    assert_eq!(saved_view(&path, "HEADLESS-2"), Some(VIEW_B));
+
+    let mut f = camera_restoring(&path);
+    let back = f.hotplug_output(2, (1920, 1080));
+    assert_eq!(view_of(&back), VIEW_B);
+}
+
+#[test]
+fn a_monitor_first_seen_this_session_is_saved_after_its_unplug() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("session.json");
+    let mut f = camera_restoring(&path);
+    f.add_output(1, (1920, 1080));
+    let out2 = f.add_output(2, (1920, 1080));
+    park(&out2, VIEW_B);
+
+    f.remove_output(&out2);
+    f.state().session_store_write_now();
+
+    assert_eq!(saved_view(&path, "HEADLESS-2"), Some(VIEW_B));
+}
+
+#[test]
+fn a_monitor_unplugged_mid_flight_is_saved_at_its_landing() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("session.json");
+    let mut f = camera_restoring(&path);
+    f.add_output(1, (1920, 1080));
+    let out2 = f.add_output(2, (1920, 1080));
+    park(&out2, VIEW_A);
+    // Holding canvas (1000, 2000) at screen (960, 540) at zoom 0.25 puts the
+    // camera at (1000 - 960 / 0.25, 2000 - 540 / 0.25).
+    let landing = SessionOutput {
+        camera: [-2840.0, -160.0],
+        zoom: 0.25,
+    };
+    f.state().set_camera_anchor(
+        &out2,
+        Point::from((1000.0, 2000.0)),
+        Point::from((960.0, 540.0)),
+        landing.zoom,
+    );
+    f.state().tick_viewports(TICK);
+    let now = view_of(&out2);
+    assert!(
+        now != VIEW_A && now != landing,
+        "precondition: the flight is under way, at {now:?}"
+    );
+
+    f.remove_output(&out2);
+    f.state().session_store_write_now();
+
+    assert_eq!(saved_view(&path, "HEADLESS-2"), Some(landing));
+}
+
+#[test]
+fn a_connected_monitor_is_saved_at_its_live_view() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("session.json");
+    {
+        let mut f = camera_restoring(&path);
+        let out = f.add_output(1, (1920, 1080));
+        park(&out, VIEW_B);
+        f.state().session_store_write_now();
+    }
+    assert_eq!(saved_view(&path, "HEADLESS-1"), Some(VIEW_B));
+
+    let mut f = camera_restoring(&path);
+    let back = f.hotplug_output(1, (1920, 1080));
+    assert_eq!(view_of(&back), VIEW_B);
+}
+
+/// Guard: the last monitor's placeholder stays mapped, so the file follows
+/// its live view, moved after the unplug included.
+#[test]
+fn the_last_monitor_unplugged_is_saved_at_its_placeholders_live_view() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("session.json");
+    let mut f = camera_restoring(&path);
+    let out = f.add_output(1, (1920, 1080));
+    park(&out, VIEW_A);
+    f.remove_output(&out);
+    park(&out, VIEW_B);
+
+    f.state().session_store_write_now();
+
+    assert_eq!(saved_view(&path, "HEADLESS-1"), Some(VIEW_B));
+    // Retires the placeholder, which teardown counts as a leak.
+    f.hotplug_output(1, (1920, 1080));
+}
+
+/// The last monitor's placeholder goes once another monitor replaces it, and
+/// the file still keeps the view that monitor was left at.
+#[test]
+fn the_last_monitor_replaced_by_another_is_saved_at_its_last_view() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("session.json");
+    let mut f = camera_restoring(&path);
+    let out = f.add_output(1, (1920, 1080));
+    park(&out, VIEW_B);
+    f.remove_output(&out);
+    f.hotplug_output(2, (1920, 1080));
+
+    f.state().session_store_write_now();
+
+    assert_eq!(saved_view(&path, "HEADLESS-1"), Some(VIEW_B));
+}
+
+#[test]
+fn the_last_monitor_plugged_back_in_is_saved_at_its_placeholders_view() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("session.json");
+    let mut f = camera_restoring(&path);
+    let out = f.add_output(1, (1920, 1080));
+    park(&out, VIEW_A);
+    f.remove_output(&out);
+    park(&out, VIEW_B);
+    f.hotplug_output(1, (1920, 1080));
+
+    f.state().session_store_write_now();
+
+    assert_eq!(saved_view(&path, "HEADLESS-1"), Some(VIEW_B));
+}
+
+/// Another monitor replacing the last one starts where it would have, and the
+/// retired monitor keeps the view its placeholder reached, in the session file
+/// and for its own return.
+#[test]
+fn a_monitor_replacing_the_last_one_leaves_it_at_its_placeholders_view() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("session.json");
+    let mut f = camera_restoring(&path);
+    let out = f.add_output(1, (1920, 1080));
+    park(&out, VIEW_A);
+    f.remove_output(&out);
+    park(&out, VIEW_B);
+
+    let other = f.hotplug_output(2, (1920, 1080));
+    assert_eq!(
+        view_of(&other),
+        SessionOutput {
+            camera: [-960.0, -540.0],
+            zoom: 1.0,
+        },
+        "a monitor never seen before starts at the default view"
+    );
+    f.state().session_store_write_now();
+    assert_eq!(saved_view(&path, "HEADLESS-1"), Some(VIEW_B));
+
+    let back = f.hotplug_output(1, (1920, 1080));
+    assert_eq!(view_of(&back), VIEW_B);
 }
 
 /// The runtime state file publishes each output's viewport centre, so a seed
@@ -889,8 +1421,7 @@ fn v1_session_entry_converts_body_to_frame_on_load() {
     )
     .unwrap();
 
-    let mut f =
-        Fixture::with_config(Config::from_toml("[decorations]\nborder_width = 4\n").unwrap());
+    let mut f = Fixture::with_config(config("[decorations]\nborder_width = 4\n"));
     f.add_output(1, (1920, 1080));
     f.state().session_store.path = Some(path.clone());
     f.state().load_session();
@@ -937,13 +1468,14 @@ fn v2_session_entry_round_trips_unchanged() {
             origin: Origin::Explicit,
             csd: false,
             focused: false,
+            relaunch_command: None,
+            relaunch_label: None,
         }],
         outputs: BTreeMap::new(),
     };
     session::write(&path, &envelope, false).unwrap();
 
-    let mut f =
-        Fixture::with_config(Config::from_toml("[decorations]\nborder_width = 4\n").unwrap());
+    let mut f = Fixture::with_config(config("[decorations]\nborder_width = 4\n"));
     f.add_output(1, (1920, 1080));
     f.state().session_store.path = Some(path.clone());
     f.state().load_session();
@@ -1024,7 +1556,7 @@ fn invalid_zoom_seed_is_ignored_and_reserializes_sane() {
     );
 
     // The output connects with the default centered camera/zoom.
-    let seed = f.state().saved_camera_state();
+    let seed = f.state().saved_camera_state_over(HashMap::new());
     let (output, _global) =
         super::headless::add_output_with_saved(f.state(), 1, (1920, 1080), &seed);
     let (camera, zoom) = {
@@ -1087,7 +1619,9 @@ fn restore_camera_off_skips_seed_but_materializes_windows() {
         "the durable camera is carried for the write side even with restore off"
     );
     assert!(
-        !f.state().saved_camera_state().contains_key("HEADLESS-1"),
+        !f.state()
+            .saved_camera_state_over(HashMap::new())
+            .contains_key("HEADLESS-1"),
         "restore off withholds the durable seed from a connecting output"
     );
     // The saved window still came back.
@@ -1098,7 +1632,7 @@ fn restore_camera_off_skips_seed_but_materializes_windows() {
     // The output connects at its default centered camera, not the saved one:
     // the real connect path seeds from `saved_camera_state`, which gates the
     // durable seed off.
-    let seed = f.state().saved_camera_state();
+    let seed = f.state().saved_camera_state_over(HashMap::new());
     let (output, _global) =
         super::headless::add_output_with_saved(f.state(), 1, (1920, 1080), &seed);
     let (camera, zoom) = {
@@ -1833,11 +2367,7 @@ fn a_teardown_that_kills_clients_leaves_the_saved_session_intact() {
     let tmp = TempDir::new();
     let path = tmp.path().join("session.json");
 
-    let config = Config::from_toml(
-        "[session]\nrestore_windows = true\nrestore_bookmarks = true\n\
-         [decorations]\ndefault_mode = \"server\"\n",
-    )
-    .unwrap();
+    let config = config("[session]\nrestore_windows = true\nrestore_bookmarks = true\n");
     let mut f = Fixture::with_config(config);
     let output = f.add_output(1, (1920, 1080));
     // Without a resolvable identity for every app, `live_window_entry` records
@@ -2065,9 +2595,7 @@ fn csd_flag_round_trips_through_session() {
     let path = tmp.path().join("session.json");
 
     {
-        let mut f = Fixture::with_config(
-            Config::from_toml("[decorations]\ndefault_mode = \"client\"\n").unwrap(),
-        );
+        let mut f = Fixture::with_config(config("[decorations]\ndefault_mode = \"client\"\n"));
         f.add_output(1, (1920, 1080));
         inject_cache(&mut f, &cache, &["myapp"]);
         f.state().session_store.path = Some(path.clone());
@@ -2100,9 +2628,12 @@ fn csd_flag_round_trips_through_session() {
         "the file records the CSD-origin stand-in"
     );
 
-    // A fresh compositor (whose own default is SSD) materializes it CSD-origin:
-    // the flag rides on the entry, not the restoring config.
-    let mut f = Fixture::with_config(config_restore(true));
+    // A fresh compositor whose default leaves decorations to the compositor
+    // still materializes it CSD-origin: the flag rides on the entry, not the
+    // restoring config.
+    let mut f = Fixture::with_config(config(
+        "[session]\nrestore_windows = true\n[decorations]\ndefault_mode = \"minimal\"\n",
+    ));
     f.add_output(1, (1920, 1080));
     f.state().session_store.path = Some(path.clone());
     f.state().load_session();
