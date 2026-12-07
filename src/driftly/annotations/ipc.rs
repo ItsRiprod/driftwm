@@ -123,7 +123,16 @@ impl DriftWm {
 
     fn annotate(&mut self, request: Request) -> Result<Response, String> {
         match request {
-            Request::Set { items } => self.annotations.set(items)?,
+            Request::Set { items } => {
+                let revision = self.annotations.set(items)?;
+                self.mark_all_dirty();
+                return Ok(Response::Revision { revision });
+            }
+            Request::Patch { base, patch } => {
+                let revision = self.annotations.patch(base, patch)?;
+                self.mark_all_dirty();
+                return Ok(Response::Revision { revision });
+            }
             Request::Select { ids } => self.annotations.select(ids)?,
             Request::Ui { scale, code_theme } => {
                 if !(scale.is_finite() && (0.25..=8.0).contains(&scale)) {

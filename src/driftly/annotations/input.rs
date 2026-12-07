@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use driftly_core::edit::{self, Handle};
 use driftly_core::model::{Anchor, Id, Point, Rect, Shape};
 use driftly_core::protocol::{Change, Event, Pick, PickMode, Picked, SelectMode, WindowRef};
@@ -101,7 +103,8 @@ impl ItemGrab {
                 item.shape = change.shape.clone();
             }
         }
-        data.emit_annotation(&Event::Changed { changes });
+        let revision = data.annotations.revise();
+        data.emit_annotation(&Event::Changed { changes, revision });
     }
 
     fn finish_marquee(
@@ -371,6 +374,7 @@ impl DriftWm {
             .annotations
             .item(id)
             .and_then(|item| self.annotation_shape(item))
+            .map(Cow::into_owned)
         else {
             return false;
         };
@@ -395,7 +399,7 @@ impl DriftWm {
                     let item = self.annotations.item(*id)?;
                     Some(Drag {
                         id: *id,
-                        shape: self.annotation_shape(item)?,
+                        shape: self.annotation_shape(item)?.into_owned(),
                     })
                 })
                 .collect()

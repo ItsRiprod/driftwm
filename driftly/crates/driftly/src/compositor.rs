@@ -133,7 +133,10 @@ fn exchange(
 
 impl Compositor {
     pub fn connect() -> Result<Self, String> {
-        let writer = connect()?;
+        Self::over(connect()?)
+    }
+
+    pub fn over(writer: UnixStream) -> Result<Self, String> {
         writer
             .set_read_timeout(Some(REPLY_TIMEOUT))
             .map_err(|e| e.to_string())?;

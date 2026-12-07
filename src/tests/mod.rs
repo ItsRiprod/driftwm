@@ -174,6 +174,15 @@ fn park_view(f: &mut Fixture, camera: Point<f64, Logical>, zoom: f64) {
 
 /// Fails on any warning: a warning means the loader dropped, clamped or ignored
 /// a value, so the test would not run on the config it wrote.
+pub(crate) fn fonts() {
+    driftwm::text::warm_fonts(|| {});
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !driftwm::text::fonts_ready() {
+        assert!(std::time::Instant::now() < deadline, "fonts never loaded");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn config(toml: &str) -> Config {
     let (config, warnings) = Config::from_toml_collect(toml).unwrap();
     assert!(warnings.is_empty(), "test config warns: {warnings:#?}");

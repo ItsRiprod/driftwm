@@ -123,7 +123,8 @@ out-of-range input with a message and changes nothing.
 
 | Request | Effect |
 |---|---|
-| `set { items }` | replace the whole list; caches of unchanged items are kept |
+| `set { items }` | replace the whole list; caches of unchanged items are kept; answered with `revision { revision }` |
+| `patch { base, put, remove, order }` | change the list held at revision `base` (`driftly_core::patch::Patch`): `put` adds or replaces items by id, `remove` drops ids, `order` is the full id order and is required when an id is new, left out the order stays; refused whole when `base` is not the current revision or any part does not fit; answered with `revision { revision }` |
 | `select { ids }` | the selected items; one shows its outline and handles, several share one dashed outline and show no handles |
 | `ui { scale, code_theme }` | size of handles and the pick hint; the theme of fenced code blocks |
 | `pick { pick: { token, mode, hint } }` | start a pick session; the result arrives as an event |
@@ -163,10 +164,18 @@ Events, each a line `{"Annotation": ...}`: `picked { token, picked }`, `pick_can
 `clicked { id }` on a plain press on an item, `selected { ids, mode }` from the selection gestures
 (a plain click off every annotation sends `replace` with no ids), `deleted { ids }` when
 `close-window` runs with the pointer over an annotation,
-`changed { changes: [{ id, shape }] }` at the end of a drag or reshape (one event for every item
-the drag moved), `edited { id, text }` when typing ends, `workspace { name }` when a bar
+`changed { changes: [{ id, shape }], revision }` at the end of a drag or reshape (one event for every item
+the drag moved), `edited { id, text, revision }` when typing ends, `workspace { name }` when a bar
 activates a workspace, `config_reloaded` when a changed `driftly.lua` has been applied.
 The token lets the daemon ignore the cancellation of a pick it has already replaced.
+
+The revision counts every change to the item list: each `set` and `patch`, and the two changes
+the compositor makes itself, a dropped drag (`changed`) and committed text (`edited`), which carry
+the revision they produced. The daemon keeps a copy of the list the compositor holds
+(`driftly/crates/driftly/src/published.rs`): the first list goes as `set`, later ones as a
+`patch` against that copy, and nothing is sent when nothing changed. An event whose revision is
+the copy's plus one is applied to the copy; one at or below it was already overwritten by a later
+list and is ignored; any other gap, and any refused patch, makes the next list go as `set`.
 
 Stand-ins (`src/driftly/annotations/standins.rs`, served from `ipc.rs`):
 
@@ -334,6 +343,21 @@ Drawing notes from slice 2:
   `(cover(min(d, d_prev)) - cover(d_prev)) / (1 - alpha * cover(d_prev))`. The division is what
   makes two anti-aliased pieces composite to the same pixel as one shape, for opaque and
   translucent strokes alike; without it thick curves show a seam at every joint.
+- the outline of a rect, frame or ellipse is one element: the fill shader with `u_ring` set draws
+  `abs(d) - width / 2` of the area's signed distance, instead of one stroke piece per side and
+  corner step. `Outline::ring` names the area; the stroke pieces stay for open paths only.
+- an item whose bounds miss the view is not drawn. The bounds grow by the largest chip (title,
+  badge, label) the item last drew, recorded in `chip_reach`; an item with a caption that has
+  not drawn yet is always drawn once so its chip size is known. Editing and selected items are
+  never skipped.
+- caches are keyed by integers: an output keeps an `OutputCache` of elements keyed by
+  `(item, part, index)` and of the element count each item drew, outputs that are gone are
+  dropped after each frame, and a chip's label is kept per owner `(item, part)` and redrawn only
+  when its text, size, color or scale changes, so the number of captions on screen has no limit
+- arrow routes are computed once per output and frame (`annotations::layers`), around obstacles
+  gathered once, and shared by the below and above passes
+- the daemon's undo steps hold `Arc<Object>`: a step shares every object that did not change
+  with the step before it, so a long history of small edits on a big board stays small
 - annotations take the pointer in a window's invisible resize border, where an arrow end attached
   to that window sits (`annotations::shows_at`)
 

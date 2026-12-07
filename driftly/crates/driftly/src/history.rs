@@ -1,4 +1,7 @@
-use driftly_core::model::Rect;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use driftly_core::model::{Id, Rect};
 
 use crate::board::Object;
 
@@ -13,8 +16,23 @@ pub struct Placeholder {
 }
 
 struct Step {
-    objects: Vec<Object>,
+    objects: Vec<Arc<Object>>,
     placeholders: Vec<Placeholder>,
+}
+
+fn shared(objects: &[Object], like: &[Arc<Object>]) -> Vec<Arc<Object>> {
+    let known: HashMap<Id, &Arc<Object>> = like.iter().map(|object| (object.id, object)).collect();
+    objects
+        .iter()
+        .map(|object| match known.get(&object.id) {
+            Some(same) if ***same == *object => Arc::clone(same),
+            _ => Arc::new(object.clone()),
+        })
+        .collect()
+}
+
+fn owned(objects: Vec<Arc<Object>>) -> Vec<Object> {
+    objects.into_iter().map(Arc::unwrap_or_clone).collect()
 }
 
 pub struct Redone {
@@ -30,7 +48,9 @@ pub struct History {
 }
 
 impl History {
-    pub fn record(&mut self, objects: Vec<Object>) {
+    pub fn record(&mut self, objects: &[Object]) {
+        let like = self.undo.last().map_or(&[][..], |step| &step.objects);
+        let objects = shared(objects, like);
         self.undo.push(Step {
             objects,
             placeholders: Vec::new(),
@@ -62,7 +82,7 @@ impl History {
 
     pub fn undo(
         &mut self,
-        current: Vec<Object>,
+        current: &[Object],
         dismiss: impl FnOnce(&[u64]) -> Result<Vec<u64>, String>,
     ) -> Result<(Vec<Object>, Vec<u64>), String> {
         let windows: Vec<u64> = self
@@ -85,15 +105,15 @@ impl History {
             .filter(|placeholder| dismissed.contains(&placeholder.window))
             .collect();
         self.redo.push(Step {
-            objects: current,
+            objects: shared(current, &step.objects),
             placeholders,
         });
-        Ok((step.objects, dismissed))
+        Ok((owned(step.objects), dismissed))
     }
 
     pub fn redo(
         &mut self,
-        current: Vec<Object>,
+        current: &[Object],
         mut create: impl FnMut(&Placeholder) -> Result<u64, String>,
     ) -> Result<Redone, String> {
         let mut step = self.redo.pop().ok_or("nothing to redo")?;
@@ -107,7 +127,11 @@ impl History {
                         .iter_mut()
                         .flat_map(|step| step.objects.iter_mut());
                     for object in step.objects.iter_mut().chain(later) {
-                        object.rewire(placeholder.window, window);
+                        let mut rewired = Object::clone(object);
+                        rewired.rewire(placeholder.window, window);
+                        if rewired != **object {
+                            *object = Arc::new(rewired);
+                        }
                     }
                     created.push(Placeholder {
                         window,
@@ -122,11 +146,11 @@ impl History {
             .map(|placeholder| placeholder.window)
             .collect();
         self.undo.push(Step {
-            objects: current,
+            objects: shared(current, &step.objects),
             placeholders: created,
         });
         Ok(Redone {
-            objects: step.objects,
+            objects: owned(step.objects),
             reopened,
             missing,
         })
@@ -187,13 +211,13 @@ mod tests {
     fn undoing_a_paste_closes_its_dormant_placeholders_and_redo_reopens_them_with_marks_rebound() {
         let mut history = History::default();
         let before = vec![mark(1, None)];
-        history.record(before.clone());
+        history.record(&before);
         history.created(vec![placeholder(40), placeholder(41)]);
         let pasted = vec![mark(1, None), mark(2, Some(40)), mark(3, Some(41))];
 
         let mut asked = Vec::new();
         let (restored, closed) = history
-            .undo(pasted.clone(), |ids| {
+            .undo(&pasted, |ids| {
                 asked = ids.to_vec();
                 Ok(vec![41])
             })
@@ -204,7 +228,7 @@ mod tests {
 
         let mut opened = Vec::new();
         let redone = history
-            .redo(restored, |placeholder| {
+            .redo(&restored, |placeholder| {
                 opened.push(placeholder.window);
                 Ok(77)
             })
@@ -219,7 +243,7 @@ mod tests {
         );
 
         let (_, closed) = history
-            .undo(redone.objects, |ids| Ok(ids.to_vec()))
+            .undo(&redone.objects, |ids| Ok(ids.to_vec()))
             .unwrap();
         assert_eq!(closed, vec![77], "the next undo closes the new placeholder");
     }
@@ -227,18 +251,18 @@ mod tests {
     #[test]
     fn redo_rebinds_later_steps_too_and_reports_what_it_cannot_reopen() {
         let mut history = History::default();
-        history.record(Vec::new());
+        history.record(&[]);
         history.created(vec![placeholder(40), placeholder(50)]);
         let pasted = vec![mark(1, Some(40)), mark(2, Some(50))];
-        history.record(pasted.clone());
+        history.record(&pasted);
         let edited = vec![mark(1, Some(40))];
 
-        let (back, _) = history.undo(edited, |_| Ok(Vec::new())).unwrap();
-        let (_, closed) = history.undo(back, |ids| Ok(ids.to_vec())).unwrap();
+        let (back, _) = history.undo(&edited, |_| Ok(Vec::new())).unwrap();
+        let (_, closed) = history.undo(&back, |ids| Ok(ids.to_vec())).unwrap();
         assert_eq!(closed, vec![40, 50]);
 
         let redone = history
-            .redo(Vec::new(), |placeholder| match placeholder.window {
+            .redo(&[], |placeholder| match placeholder.window {
                 40 => Ok(90),
                 _ => Err("not installed".into()),
             })
@@ -248,7 +272,7 @@ mod tests {
             vec![("editor".into(), "not installed".into())]
         );
         assert_eq!(bound(&redone.objects), vec![Some(90), Some(50)]);
-        let again = history.redo(redone.objects, |_| Ok(0)).unwrap();
+        let again = history.redo(&redone.objects, |_| Ok(0)).unwrap();
         assert_eq!(
             bound(&again.objects),
             vec![Some(90)],
@@ -257,11 +281,36 @@ mod tests {
     }
 
     #[test]
+    fn steps_share_every_object_that_did_not_change() {
+        let mut history = History::default();
+        let mut board: Vec<Object> = (1..=3).map(|id| mark(id, None)).collect();
+        history.record(&board);
+        board[1].width = 9.0;
+        history.record(&board);
+        let [first, second] = &history.undo[..] else {
+            panic!("two steps");
+        };
+        let same: Vec<bool> = first
+            .objects
+            .iter()
+            .zip(&second.objects)
+            .map(|(a, b)| Arc::ptr_eq(a, b))
+            .collect();
+        assert_eq!(same, vec![true, false, true]);
+        board[2].width = 7.0;
+        let (restored, _) = history.undo(&board, |_| Ok(Vec::new())).unwrap();
+        let redo = &history.redo[0].objects;
+        assert!(Arc::ptr_eq(&redo[0], &history.undo[0].objects[0]));
+        assert_eq!(restored[1].width, 9.0);
+        assert_eq!(redo[2].width, 7.0);
+    }
+
+    #[test]
     fn a_failed_dismissal_keeps_the_step() {
         let mut history = History::default();
-        history.record(Vec::new());
+        history.record(&[]);
         history.created(vec![placeholder(40)]);
-        assert!(history.undo(Vec::new(), |_| Err("gone".into())).is_err());
+        assert!(history.undo(&[], |_| Err("gone".into())).is_err());
         assert_eq!(history.depth(), (1, 0));
     }
 }

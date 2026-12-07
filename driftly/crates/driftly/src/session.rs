@@ -21,6 +21,7 @@ use crate::config::Config;
 use crate::daemon::Responder;
 use crate::frame::{self, Frame, View};
 use crate::history::{History, Placeholder};
+use crate::published::Published;
 use crate::snapshot::{self, Resolution};
 
 const DUPLICATE_OFFSET: f64 = 24.0;
@@ -88,6 +89,7 @@ pub struct Session {
     config_error: Option<String>,
     warnings: Vec<String>,
     compositor: Compositor,
+    published: Published,
     store: Store<Board>,
     saved: Store<Snapshot>,
     board: Board,
@@ -296,6 +298,7 @@ impl Session {
             config_error,
             warnings: Vec::new(),
             compositor,
+            published: Published::default(),
             store: Store::new(crate::paths::boards_dir()),
             saved: Store::new(crate::paths::saved_frames_dir()),
             board: Board::default(),
@@ -401,7 +404,7 @@ impl Session {
     }
 
     fn checkpoint(&mut self) {
-        self.history.record(self.board.objects.clone());
+        self.history.record(&self.board.objects);
         self.dirty = true;
     }
 
@@ -479,7 +482,7 @@ impl Session {
             .copied()
             .filter(|id| items.iter().any(|item| item.id == *id))
             .collect();
-        self.compositor.request(&Request::Set { items })?;
+        self.published.publish(&mut self.compositor, items)?;
         self.compositor.request(&Request::Select { ids: shown })?;
         self.mirror();
         Ok(())
@@ -1621,7 +1624,7 @@ impl Session {
 
     fn undo(&mut self) -> Result<Value, String> {
         let compositor = &mut self.compositor;
-        let (objects, closed) = self.history.undo(self.board.objects.clone(), |ids| {
+        let (objects, closed) = self.history.undo(&self.board.objects, |ids| {
             match compositor.request(&Request::Dismiss { ids: ids.to_vec() })? {
                 Response::Dismissed { ids } => Ok(ids),
                 _ => Err("bad reply from driftwm".into()),
@@ -1637,18 +1640,16 @@ impl Session {
 
     fn redo(&mut self) -> Result<Value, String> {
         let compositor = &mut self.compositor;
-        let redone =
-            self.history
-                .redo(self.board.objects.clone(), |placeholder| {
-                    match compositor.request(&Request::Standin {
-                        app_id: placeholder.app_id.clone(),
-                        rect: placeholder.rect,
-                        csd: placeholder.csd,
-                    })? {
-                        Response::Standin { id } => Ok(id),
-                        _ => Err("bad reply from driftwm".into()),
-                    }
-                })?;
+        let redone = self.history.redo(&self.board.objects, |placeholder| {
+            match compositor.request(&Request::Standin {
+                app_id: placeholder.app_id.clone(),
+                rect: placeholder.rect,
+                csd: placeholder.csd,
+            })? {
+                Response::Standin { id } => Ok(id),
+                _ => Err("bad reply from driftwm".into()),
+            }
+        })?;
         if !redone.reopened.is_empty() {
             self.windows = self.fetch_windows()?;
         }
@@ -2465,10 +2466,16 @@ impl Session {
                 self.sync()
             }
             Event::Deleted { ids } => self.remove(ids).map(drop),
-            Event::Edited { id, text } => self.edited(id, text),
+            Event::Edited { id, text, revision } => {
+                self.published.edited(id, &text, revision);
+                self.edited(id, text)
+            }
             Event::Workspace { name } => self.workspace(&name),
             Event::ConfigReloaded => self.reload_config(),
-            Event::Changed { changes } => self.changed(changes),
+            Event::Changed { changes, revision } => {
+                self.published.changed(&changes, revision);
+                self.changed(changes)
+            }
             Event::Picked { token, picked } => {
                 if let Some(pending) = self.pending.take_if(|pending| pending.token == token) {
                     let result = self.picked(pending.action, picked);
@@ -2540,7 +2547,7 @@ impl Session {
             hidden: false,
         });
         self.save();
-        let _ = self.compositor.request(&Request::Set { items: Vec::new() });
+        let _ = self.published.publish(&mut self.compositor, Vec::new());
     }
 }
 

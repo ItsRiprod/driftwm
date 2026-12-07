@@ -11,8 +11,9 @@ pub mod rewrite;
 pub mod standins;
 pub mod text;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::RawFd;
 use std::os::unix::net::UnixStream;
 use std::time::Instant;
@@ -22,6 +23,7 @@ use driftly_core::model::{
     Anchor, Id, Item, Layer, MAX_ITEMS, Point, Rect, Shape, bounds_of, validate_items,
 };
 use driftly_core::outline::{Path, distance_to_path};
+use driftly_core::patch::Patch;
 use driftly_core::protocol::{Pick, Resolved, WindowRef};
 use driftly_core::route::{self, End, Obstacle, Plan, Routed, Target};
 use smithay::backend::renderer::gles::GlesPixelProgram;
@@ -43,8 +45,10 @@ pub const LASER_ID: u64 = u64::MAX - 2;
 pub const ACCENT: [u8; 4] = [10, 132, 255, 255];
 const HIT_REACH: f64 = 4.0;
 const HANDLE_REACH: f64 = 9.0;
+const OVERDRAW: f64 = 8.0;
+const ANTIALIAS_PX: f64 = 2.0;
 
-pub type ElementKey = (String, u64, u8, u32);
+pub type ElementKey = (Id, u8, u32);
 
 pub fn placed(size: [f64; 2], at: Point) -> Rect {
     Rect::new(
@@ -66,11 +70,56 @@ pub struct Shaders {
 }
 
 #[derive(Default)]
+pub struct OutputCache {
+    pub elements: HashMap<ElementKey, (PixelShaderElement, Vec<u32>)>,
+    pub counts: HashMap<(Id, u8), u32>,
+}
+
+impl OutputCache {
+    fn retain(&mut self, keep: &impl Fn(Id) -> bool) {
+        self.elements.retain(|(id, ..), _| keep(*id));
+        self.counts.retain(|(id, _), _| keep(*id));
+    }
+}
+
+#[derive(Default)]
 pub struct RenderCache {
     pub shaders: Option<Option<Shaders>>,
-    pub elements: HashMap<ElementKey, (PixelShaderElement, Vec<u32>)>,
-    pub counts: HashMap<(String, u64, u8), u32>,
+    pub outputs: HashMap<String, OutputCache>,
     pub labels: text::Labels,
+}
+
+impl RenderCache {
+    pub fn retain(&mut self, keep: impl Fn(Id) -> bool) {
+        for output in self.outputs.values_mut() {
+            output.retain(&keep);
+        }
+    }
+
+    pub fn parts(
+        &mut self,
+        output: &str,
+    ) -> (Option<&Shaders>, &mut OutputCache, &mut text::Labels) {
+        if !self.outputs.contains_key(output) {
+            self.outputs
+                .insert(output.to_string(), OutputCache::default());
+        }
+        let drawn = self
+            .outputs
+            .get_mut(output)
+            .expect("the output cache was just made");
+        (
+            self.shaders.as_ref().and_then(Option::as_ref),
+            drawn,
+            &mut self.labels,
+        )
+    }
+}
+
+pub struct Painted {
+    pub id: Id,
+    pub label: Option<Rect>,
+    pub chip_reach: [f64; 2],
 }
 
 pub struct Drag {
@@ -120,8 +169,10 @@ pub struct Annotations {
     pub last_click: Option<(Id, Instant)>,
     pub clipboard: String,
     pub label_rects: HashMap<Id, Rect>,
+    pub chip_reach: HashMap<Id, [f64; 2]>,
     pub texts: RefCell<editor::Texts>,
     pub render: RenderCache,
+    pub revision: u64,
     subscribers: Vec<(RawFd, UnixStream)>,
 }
 
@@ -142,45 +193,80 @@ impl Default for Annotations {
             last_click: None,
             clipboard: String::new(),
             label_rects: HashMap::new(),
+            chip_reach: HashMap::new(),
             texts: RefCell::new(editor::Texts::default()),
             render: RenderCache::default(),
+            revision: 0,
             subscribers: Vec::new(),
         }
     }
 }
 
+fn unreserved(items: &[Item]) -> Result<(), String> {
+    if items.iter().any(|item| item.id >= RESERVED_IDS) {
+        return Err(format!("item ids must be below {RESERVED_IDS}"));
+    }
+    Ok(())
+}
+
 impl Annotations {
-    pub fn set(&mut self, items: Vec<Item>) -> Result<(), String> {
+    pub fn set(&mut self, items: Vec<Item>) -> Result<u64, String> {
         validate_items(&items)?;
-        if items.iter().any(|item| item.id >= RESERVED_IDS) {
-            return Err(format!("item ids must be below {RESERVED_IDS}"));
+        unreserved(&items)?;
+        let before: HashMap<Id, &Item> = self.items.iter().map(|item| (item.id, item)).collect();
+        let changed: HashSet<Id> = items
+            .iter()
+            .filter(|item| before.get(&item.id) != Some(item))
+            .map(|item| item.id)
+            .collect();
+        Ok(self.replace(items, &changed))
+    }
+
+    pub fn patch(&mut self, base: u64, patch: Patch) -> Result<u64, String> {
+        if base != self.revision {
+            return Err(format!(
+                "the items are at revision {}, not {base}",
+                self.revision
+            ));
         }
-        let previous = std::mem::take(&mut self.items);
-        let unchanged = |id: Id| {
-            let new = items.iter().find(|item| item.id == id);
-            new.is_some() && new == previous.iter().find(|item| item.id == id)
-        };
-        self.render
-            .elements
-            .retain(|(_, id, _, _), _| *id >= RESERVED_IDS || unchanged(*id));
-        self.render
-            .counts
-            .retain(|(_, id, _), _| *id >= RESERVED_IDS || unchanged(*id));
+        unreserved(&patch.put)?;
+        let mut items = std::mem::take(&mut self.items);
+        match patch.apply(&mut items) {
+            Ok(changed) => Ok(self.replace(items, &changed)),
+            Err(error) => {
+                self.items = items;
+                Err(error)
+            }
+        }
+    }
+
+    pub fn revise(&mut self) -> u64 {
+        self.revision += 1;
+        self.revision
+    }
+
+    fn replace(&mut self, items: Vec<Item>, changed: &HashSet<Id>) -> u64 {
+        let exists: HashSet<Id> = items.iter().map(|item| item.id).collect();
+        let unchanged = |id: Id| exists.contains(&id) && !changed.contains(&id);
+        self.render.retain(|id| id >= RESERVED_IDS || unchanged(id));
         self.label_rects.retain(|id, _| unchanged(*id));
-        let exists = |id: &Id| items.iter().any(|item| item.id == *id);
-        self.selected.retain(exists);
-        self.drag.retain(|drag| exists(&drag.id));
+        self.chip_reach.retain(|id, _| unchanged(*id));
+        self.selected.retain(|id| exists.contains(id));
+        self.drag.retain(|drag| exists.contains(&drag.id));
         if self
             .editing
             .as_ref()
-            .is_some_and(|editing| !exists(&editing.id))
+            .is_some_and(|editing| !exists.contains(&editing.id))
         {
             self.editing = None;
         }
-        self.texts.borrow_mut().retain(|id| exists(&id));
+        self.texts.borrow_mut().retain(|id| exists.contains(&id));
+        self.render
+            .labels
+            .retain(|id| id >= RESERVED_IDS || exists.contains(&id));
         self.items = items;
         self.drop_chrome();
-        Ok(())
+        self.revise()
     }
 
     pub fn select(&mut self, ids: Vec<Id>) -> Result<(), String> {
@@ -212,13 +298,23 @@ impl Annotations {
         if self.hidden { &[] } else { &self.items }
     }
 
+    pub fn remember(&mut self, painted: Vec<Painted>) {
+        for Painted {
+            id,
+            label,
+            chip_reach,
+        } in painted
+        {
+            match label {
+                Some(rect) => self.label_rects.insert(id, rect),
+                None => self.label_rects.remove(&id),
+            };
+            self.chip_reach.insert(id, chip_reach);
+        }
+    }
+
     pub fn drop_chrome(&mut self) {
-        self.render
-            .elements
-            .retain(|(_, id, _, _), _| *id < RESERVED_IDS);
-        self.render
-            .counts
-            .retain(|(_, id, _), _| *id < RESERVED_IDS);
+        self.render.retain(|id| id < RESERVED_IDS);
     }
 
     pub fn item(&self, id: Id) -> Option<&Item> {
@@ -307,25 +403,29 @@ impl DriftWm {
         }
     }
 
-    pub(crate) fn annotation_shape(&self, item: &Item) -> Option<Shape> {
-        let mut shape = self.annotations.local_shape(item).clone();
-        if let Shape::Frame {
-            rect, around, pad, ..
-        } = &mut shape
-            && !around.is_empty()
-        {
-            *rect = around
-                .iter()
-                .filter_map(|id| self.annotation_window_frame(*id))
-                .reduce(|a, b| a.union(&b))?
-                .inflate(*pad, *pad);
+    pub(crate) fn annotation_shape<'a>(&'a self, item: &'a Item) -> Option<Cow<'a, Shape>> {
+        let shape = self.annotations.local_shape(item);
+        let Shape::Frame { around, pad, .. } = shape else {
+            return Some(Cow::Borrowed(shape));
+        };
+        if around.is_empty() {
+            return Some(Cow::Borrowed(shape));
         }
-        Some(shape)
+        let union = around
+            .iter()
+            .filter_map(|id| self.annotation_window_frame(*id))
+            .reduce(|a, b| a.union(&b))?
+            .inflate(*pad, *pad);
+        let mut resolved = shape.clone();
+        if let Shape::Frame { rect, .. } = &mut resolved {
+            *rect = union;
+        }
+        Some(Cow::Owned(resolved))
     }
 
     pub(crate) fn annotation_canvas_shape(&self, item: &Item) -> Option<Shape> {
         let origin = self.annotation_origin(item)?;
-        let mut shape = self.annotation_shape(item)?;
+        let mut shape = self.annotation_shape(item)?.into_owned();
         shape.translate(origin[0], origin[1]);
         Some(shape)
     }
@@ -400,6 +500,10 @@ impl DriftWm {
     }
 
     pub(crate) fn annotation_wires(&self) -> HashMap<Id, Routed> {
+        self.annotation_wires_around(&self.annotation_obstacles())
+    }
+
+    pub(crate) fn annotation_wires_around(&self, obstacles: &[Obstacle]) -> HashMap<Id, Routed> {
         let planned: Vec<(Id, Plan)> = self
             .annotations
             .items
@@ -413,7 +517,7 @@ impl DriftWm {
             return HashMap::new();
         }
         let plans: Vec<Plan> = planned.iter().map(|(_, plan)| *plan).collect();
-        let routed = route::route_all(&plans, &self.annotation_obstacles());
+        let routed = route::route_all(&plans, obstacles);
         planned.into_iter().map(|(id, _)| id).zip(routed).collect()
     }
 
@@ -434,6 +538,26 @@ impl DriftWm {
             bounds = bounds.union(&label.translate(origin[0], origin[1]));
         }
         Some(bounds)
+    }
+
+    pub(crate) fn annotation_in_view(
+        &self,
+        item: &Item,
+        wires: &HashMap<Id, Routed>,
+        view: &Rect,
+        zoom: f64,
+    ) -> bool {
+        if self.annotations.is_editing(item.id) || self.annotations.chrome().contains(&item.id) {
+            return true;
+        }
+        let [width, height] = match self.annotations.chip_reach.get(&item.id) {
+            Some(reach) => *reach,
+            None if item.shape.has_caption() => return true,
+            None => [0.0; 2],
+        };
+        let slack = OVERDRAW + ANTIALIAS_PX / zoom;
+        self.annotation_bounds(item, wires)
+            .is_none_or(|bounds| bounds.inflate(width + slack, height + slack).overlaps(view))
     }
 
     pub(crate) fn annotation_query(&self) -> Vec<Resolved> {

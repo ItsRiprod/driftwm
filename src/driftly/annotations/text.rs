@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 
 use cosmic_text::{Attrs, Buffer, Color, Family, Shaping};
+use driftly_core::model::Id;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::utils::Transform;
-
-const MAX_LABELS: usize = 128;
 
 pub struct Label {
     pub buffer: MemoryRenderBuffer,
@@ -13,9 +12,16 @@ pub struct Label {
     pub height: f64,
 }
 
+struct Source {
+    text: String,
+    font_size: u32,
+    color: [u8; 4],
+    scale: i32,
+}
+
 #[derive(Default)]
 pub struct Labels {
-    cache: HashMap<(String, u32, [u8; 4], i32), Label>,
+    owned: HashMap<(Id, u8), (Source, Label)>,
 }
 
 fn raster(text: &str, font_size: f64, color: [u8; 4], scale: i32) -> Option<Label> {
@@ -77,19 +83,63 @@ fn raster(text: &str, font_size: f64, color: [u8; 4], scale: i32) -> Option<Labe
 impl Labels {
     pub fn get(
         &mut self,
+        owner: (Id, u8),
         text: &str,
         font_size: f64,
         color: [u8; 4],
         scale: i32,
     ) -> Option<&Label> {
-        let key = (text.to_string(), (font_size as f32).to_bits(), color, scale);
-        if !self.cache.contains_key(&key) {
-            if self.cache.len() >= MAX_LABELS {
-                self.cache.clear();
-            }
+        let font_size_bits = (font_size as f32).to_bits();
+        let current = self.owned.get(&owner).is_some_and(|(source, _)| {
+            source.text == text
+                && source.font_size == font_size_bits
+                && source.color == color
+                && source.scale == scale
+        });
+        if !current {
             let label = raster(text, font_size, color, scale)?;
-            self.cache.insert(key.clone(), label);
+            let source = Source {
+                text: text.to_string(),
+                font_size: font_size_bits,
+                color,
+                scale,
+            };
+            self.owned.insert(owner, (source, label));
         }
-        self.cache.get(&key)
+        self.owned.get(&owner).map(|(_, label)| label)
+    }
+
+    pub fn retain(&mut self, keep: impl Fn(Id) -> bool) {
+        self.owned.retain(|(id, _), _| keep(*id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::fonts;
+
+    #[test]
+    fn every_owner_keeps_its_label_however_many_there_are() {
+        fonts();
+        let mut labels = Labels::default();
+        let white = [255; 4];
+        for id in 0..300 {
+            assert!(
+                labels
+                    .get((id, 2), &format!("frame {id}"), 16.0, white, 1)
+                    .is_some()
+            );
+        }
+        assert_eq!(labels.owned.len(), 300);
+        let short = labels.get((7, 2), "f", 16.0, white, 1).unwrap().width;
+        let long = labels
+            .get((7, 2), "a much longer title", 16.0, white, 1)
+            .unwrap()
+            .width;
+        assert!(long > short, "a new title replaces the old raster");
+        assert_eq!(labels.owned.len(), 300);
+        labels.retain(|id| id < 100);
+        assert_eq!(labels.owned.len(), 100);
     }
 }

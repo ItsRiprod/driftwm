@@ -6,6 +6,7 @@ mod daemon;
 mod frame;
 mod history;
 mod paths;
+mod published;
 mod session;
 mod snapshot;
 mod window;

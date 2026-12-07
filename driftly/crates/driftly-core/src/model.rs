@@ -70,6 +70,13 @@ impl Rect {
             && other.bottom() <= self.bottom()
     }
 
+    pub fn overlaps(&self, other: &Rect) -> bool {
+        self.x <= other.right()
+            && other.x <= self.right()
+            && self.y <= other.bottom()
+            && other.y <= self.bottom()
+    }
+
     pub fn union(&self, other: &Rect) -> Self {
         let x = self.x.min(other.x);
         let y = self.y.min(other.y);
@@ -282,6 +289,14 @@ fn point_in_range(p: &Point) -> bool {
 }
 
 impl Shape {
+    pub fn has_caption(&self) -> bool {
+        match self {
+            Shape::Frame { title, slot, .. } => !title.is_empty() || slot.is_some(),
+            Shape::Connector { label, .. } => !label.is_empty(),
+            _ => false,
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Shape::Rect { .. } => "rect",
@@ -552,15 +567,20 @@ impl Item {
 }
 
 pub fn validate_items(items: &[Item]) -> Result<(), String> {
-    if items.len() > MAX_ITEMS {
+    validate_ids(items.iter().map(|item| item.id))?;
+    items.iter().try_for_each(Item::validate)
+}
+
+pub fn validate_ids(ids: impl Iterator<Item = Id>) -> Result<(), String> {
+    let mut ids: Vec<Id> = ids.collect();
+    if ids.len() > MAX_ITEMS {
         return Err(format!("at most {MAX_ITEMS} items"));
     }
-    let mut ids: Vec<Id> = items.iter().map(|item| item.id).collect();
     ids.sort_unstable();
     if ids.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err("two items share an id".into());
     }
-    items.iter().try_for_each(Item::validate)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -599,6 +619,38 @@ mod tests {
                 font_size: 16.0,
             },
         }
+    }
+
+    #[test]
+    fn only_titled_or_numbered_frames_and_labeled_arrows_carry_a_caption() {
+        let frame = |title: &str, slot| Shape::Frame {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            title: title.into(),
+            fill: false,
+            around: Vec::new(),
+            pad: 0.0,
+            slot,
+        };
+        let arrow = |label: &str| Shape::Connector {
+            from: Anchor::Point([0.0, 0.0]),
+            to: Anchor::Point([9.0, 9.0]),
+            route: Route::Straight,
+            heads: Heads::End,
+            dashed: false,
+            label: label.into(),
+        };
+        assert!(frame("Docs", None).has_caption());
+        assert!(frame("", Some(3)).has_caption());
+        assert!(!frame("", None).has_caption());
+        assert!(arrow("calls").has_caption());
+        assert!(!arrow("").has_caption());
+        assert!(
+            !Shape::Rect {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                fill: true
+            }
+            .has_caption()
+        );
     }
 
     #[test]

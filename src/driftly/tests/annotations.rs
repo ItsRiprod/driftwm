@@ -6,6 +6,7 @@ use driftly_core::edit::Handle;
 use driftly_core::model::{
     Anchor, Color, Heads, Item, Layer, NoteStyle, Rect, Route, Shape, Style,
 };
+use driftly_core::patch::Patch;
 use driftly_core::protocol::{
     Change, CodeTheme, Event, Pick, PickMode, Request, Response, SelectMode,
 };
@@ -20,7 +21,7 @@ use driftwm::canvas::{CanvasPos, canvas_to_screen};
 use driftwm::config::Action;
 
 use super::input_backend::{key_press, key_release};
-use super::{Fixture, map_window, motion, tick_until_settled, window_by_app_id};
+use super::{Fixture, fonts, map_window, motion, tick_until_settled, window_by_app_id};
 
 fn rect(id: u64, layer: Layer, x: f64, y: f64) -> Item {
     Item {
@@ -76,6 +77,37 @@ fn a_bad_list_is_refused_and_the_shown_one_stays() {
     assert!(f.state().annotations.select(vec![9]).is_err());
     assert!(f.state().annotations.select(vec![1, 1]).is_err());
     assert_eq!(f.state().annotations.items, good);
+}
+
+#[test]
+fn a_patch_applies_only_on_top_of_the_revision_it_was_made_from() {
+    let (mut f, ..) = scene();
+    let items: Vec<Item> = (1..=3)
+        .map(|id| rect(id, Layer::Below, id as f64 * 100.0, 0.0))
+        .collect();
+    let base = f.state().annotations.set(items.clone()).unwrap();
+    let moved = rect(2, Layer::Below, 900.0, 0.0);
+    let put = |item: &Item| Patch {
+        put: vec![item.clone()],
+        ..Patch::default()
+    };
+    assert!(f.state().annotations.patch(base - 1, put(&moved)).is_err());
+    let reserved = Patch {
+        put: vec![rect(u64::MAX, Layer::Below, 0.0, 0.0)],
+        order: Some(vec![1, 2, 3, u64::MAX]),
+        ..Patch::default()
+    };
+    assert!(f.state().annotations.patch(base, reserved).is_err());
+    assert_eq!(f.state().annotations.items, items);
+    assert_eq!(f.state().annotations.revision, base);
+
+    let next = f.state().annotations.patch(base, put(&moved)).unwrap();
+    assert_eq!(next, base + 1);
+    assert_eq!(
+        f.state().annotations.items,
+        vec![items[0].clone(), moved, items[2].clone()]
+    );
+    assert!(f.state().annotations.patch(base, put(&items[1])).is_err());
 }
 
 #[test]
@@ -342,15 +374,6 @@ fn note(id: u64, text: &str) -> Item {
         style: NoteStyle::Plain,
     };
     item
-}
-
-fn fonts() {
-    driftwm::text::warm_fonts(|| {});
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !driftwm::text::fonts_ready() {
-        assert!(std::time::Instant::now() < deadline, "fonts never loaded");
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
 }
 
 fn editing(text: &str) -> (Fixture, UnixStream, BufReader<UnixStream>) {
@@ -813,7 +836,8 @@ fn deleting_the_note_being_typed_reports_its_text_first() {
         vec![
             Event::Edited {
                 id: 1,
-                text: "abc".into()
+                text: "abc".into(),
+                revision: 2,
             },
             Event::Deleted { ids: vec![1] }
         ]
@@ -869,7 +893,8 @@ fn dragging_a_member_moves_the_whole_selection_in_one_change_and_arrows_follow()
                     moved(&items[0], 100.0, 50.0),
                     moved(&items[1], 100.0, 50.0),
                     moved(&items[4], 100.0, 50.0),
-                ]
+                ],
+                revision: 2,
             }
         ]
     );
@@ -887,7 +912,8 @@ fn dragging_a_member_moves_the_whole_selection_in_one_change_and_arrows_follow()
     assert_eq!(
         after.last(),
         Some(&Event::Changed {
-            changes: vec![moved(&items[2], 0.0, 50.0)]
+            changes: vec![moved(&items[2], 0.0, 50.0)],
+            revision: 3,
         }),
         "an item outside the selection moves alone"
     );
@@ -948,9 +974,10 @@ fn a_multi_selection_draws_one_outline_and_no_handles() {
             .state()
             .annotations
             .render
-            .elements
-            .keys()
-            .map(|(_, id, ..)| *id)
+            .outputs
+            .values()
+            .flat_map(|output| output.elements.keys())
+            .map(|(id, ..)| *id)
             .filter(|id| *id >= RESERVED_IDS)
             .collect();
         keys.sort_unstable();
@@ -1041,6 +1068,193 @@ fn a_numbered_frame_wears_its_number_on_a_badge() {
     let output_name = output.name();
     f.state().render.remove_output(&output_name);
     super::gl::uninstall(&mut f);
+}
+
+fn composed(
+    f: &mut Fixture,
+    output: &smithay::output::Output,
+    pixels: bool,
+) -> (usize, Option<Vec<u8>>) {
+    use smithay::utils::{Physical, Scale, Size};
+
+    let mut backend = f
+        .state()
+        .backend
+        .take()
+        .expect("the fixture has a renderer");
+    let composed = {
+        let renderer = backend.renderer();
+        let elements = crate::render::compose_frame(f.state(), renderer, output, Vec::new());
+        let image = pixels.then(|| {
+            let refs: Vec<&crate::render::OutputRenderElements> = elements.iter().collect();
+            crate::render::render_elements_to_rgba(
+                renderer,
+                Size::<i32, Physical>::from((1920, 1080)),
+                Scale::from(1.0),
+                &refs,
+            )
+            .expect("render the frame")
+        });
+        (elements.len(), image)
+    };
+    f.state().backend = Some(backend);
+    composed
+}
+
+fn gl_scene() -> Option<(Fixture, smithay::output::Output)> {
+    let renderer = super::gl::surfaceless_renderer("whiteboard drawing")?;
+    let mut f = Fixture::with_config(super::config("[background]\ntype = \"none\"\n"));
+    let output = f.add_output(1, (1920, 1080));
+    super::gl::install(&mut f, renderer);
+    f.state().set_camera(Point::from((0.0, 0.0)));
+    Some((f, output))
+}
+
+fn end_gl_scene(mut f: Fixture, output: &smithay::output::Output) {
+    let output_name = output.name();
+    f.state().render.remove_output(&output_name);
+    super::gl::uninstall(&mut f);
+}
+
+fn outlined(id: u64, x: f64, y: f64) -> Item {
+    let mut item = rect(id, Layer::Below, x, y);
+    item.shape = Shape::Rect {
+        rect: Rect::new(x, y, 200.0, 100.0),
+        fill: false,
+    };
+    item
+}
+
+#[test]
+#[ignore = "needs Mesa surfaceless EGL; run with --include-ignored"]
+fn a_box_outline_is_one_ring_drawn_on_its_edge() {
+    let _gl = super::gl::lock();
+    let Some((mut f, output)) = gl_scene() else {
+        return;
+    };
+    let (empty, _) = composed(&mut f, &output, false);
+    f.state()
+        .annotations
+        .set(vec![outlined(1, 400.0, 400.0)])
+        .unwrap();
+    let (drawn, image) = composed(&mut f, &output, true);
+    assert_eq!(drawn - empty, 1, "the whole outline is a single element");
+    let image = image.unwrap();
+    let pixel = |x: usize, y: usize| {
+        let at = (y * 1920 + x) * 4;
+        [image[at], image[at + 1], image[at + 2], image[at + 3]]
+    };
+    let [r, g, b, a] = pixel(500, 400);
+    assert!(
+        a > 200 && r > 200 && g > 160 && b < 80,
+        "the top edge is inked: {:?}",
+        [r, g, b, a]
+    );
+    assert!(
+        pixel(500, 450)[3] < 10,
+        "the inside of an unfilled box is clear"
+    );
+    assert!(pixel(399, 399)[3] < 10, "the corner is rounded off");
+    assert!(pixel(500, 420)[3] < 10, "the ring is only the stroke wide");
+    end_gl_scene(f, &output);
+}
+
+#[test]
+#[ignore = "needs Mesa surfaceless EGL; run with --include-ignored"]
+fn an_item_off_screen_is_not_drawn_until_the_view_reaches_it() {
+    let _gl = super::gl::lock();
+    let Some((mut f, output)) = gl_scene() else {
+        return;
+    };
+    let (empty, _) = composed(&mut f, &output, false);
+    let near = rect(1, Layer::Below, 100.0, 100.0);
+    let far = outlined(2, 50_000.0, 100.0);
+    f.state().annotations.set(vec![near.clone()]).unwrap();
+    let (only_near, _) = composed(&mut f, &output, false);
+    assert_eq!(
+        only_near - empty,
+        2,
+        "a filled box is its ring and its fill"
+    );
+    f.state().annotations.set(vec![near, far]).unwrap();
+    let (both, _) = composed(&mut f, &output, false);
+    assert_eq!(
+        both, only_near,
+        "the far box costs nothing while it is away"
+    );
+    f.state().set_camera(Point::from((49_900.0, 0.0)));
+    let (there, _) = composed(&mut f, &output, false);
+    assert_eq!(there - empty, 1, "only the far box once the view is on it");
+    end_gl_scene(f, &output);
+}
+
+#[test]
+#[ignore = "needs Mesa surfaceless EGL; run with --include-ignored"]
+fn an_unplugged_output_leaves_nothing_drawn_behind() {
+    let _gl = super::gl::lock();
+    let Some((mut f, output)) = gl_scene() else {
+        return;
+    };
+    let second = f.add_output(2, (1920, 1080));
+    f.state()
+        .annotations
+        .set(vec![rect(1, Layer::Below, 100.0, 100.0)])
+        .unwrap();
+    composed(&mut f, &output, false);
+    composed(&mut f, &second, false);
+    let cached = |f: &mut Fixture| {
+        let mut names: Vec<String> = f
+            .state()
+            .annotations
+            .render
+            .outputs
+            .keys()
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(cached(&mut f), vec![output.name(), second.name()]);
+    f.remove_output(&second);
+    composed(&mut f, &output, false);
+    assert_eq!(cached(&mut f), vec![output.name()]);
+    end_gl_scene(f, &output);
+}
+
+#[test]
+#[ignore = "needs Mesa surfaceless EGL; run with --include-ignored"]
+fn a_frame_below_the_view_is_drawn_while_its_title_reaches_in() {
+    fonts();
+    let _gl = super::gl::lock();
+    let Some((mut f, output)) = gl_scene() else {
+        return;
+    };
+    let (empty, _) = composed(&mut f, &output, false);
+    let frame = |y| {
+        let mut item = rect(1, Layer::Below, 0.0, 0.0);
+        item.shape = Shape::Frame {
+            rect: Rect::new(400.0, y, 600.0, 300.0),
+            title: "Docs".into(),
+            fill: false,
+            around: Vec::new(),
+            pad: 0.0,
+            slot: None,
+        };
+        item
+    };
+    f.state().annotations.set(vec![frame(1090.0)]).unwrap();
+    composed(&mut f, &output, false);
+    let (peeking, _) = composed(&mut f, &output, false);
+    assert_eq!(
+        peeking - empty,
+        3,
+        "the ring, the title text and its backing still draw"
+    );
+    f.state().annotations.set(vec![frame(1600.0)]).unwrap();
+    composed(&mut f, &output, false);
+    let (gone, _) = composed(&mut f, &output, false);
+    assert_eq!(gone, empty, "a frame well below the view draws nothing");
+    end_gl_scene(f, &output);
 }
 
 #[test]
@@ -1515,7 +1729,8 @@ fn clicking_a_drawn_box_toggles_its_task_without_selecting_or_editing_the_note()
         received(&mut events),
         [Event::Edited {
             id: 1,
-            text: toggled.into()
+            text: toggled.into(),
+            revision: 2,
         }]
     );
     let checked = box_on(&mut f, 1).expect("a checked box is drawn");

@@ -1222,13 +1222,7 @@ where
     let (annotations_above, annotations_below) = if output_fullscreen {
         (Vec::new(), Vec::new())
     } else {
-        let mut layer = |layer| {
-            annotations::layer_elements(state, renderer, output, layer, camera, zoom, scale)
-        };
-        (
-            layer(driftly_core::model::Layer::Above),
-            layer(driftly_core::model::Layer::Below),
-        )
+        annotations::layers(state, renderer, output, camera, zoom, scale)
     };
     let overlay_prefix = cursor_elements.len();
     let top_prefix = overlay_prefix + overlay_elements.len();

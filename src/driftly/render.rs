@@ -7,7 +7,7 @@ use driftly_core::model::{
     Anchor, Color, Heads, Id, Item, Layer, NoteStyle, Point as CorePoint, Rect, Shape, Style,
     bounds_of,
 };
-use driftly_core::outline::{self, Path};
+use driftly_core::outline::{self, Fill, Outline, Path};
 use driftly_core::protocol::PickMode;
 use driftly_core::route::{self, Routed};
 use driftly_core::tools;
@@ -29,9 +29,10 @@ use super::bridge::GlesBridge;
 use super::elements::PixelSnapRescaleElement;
 use super::{DriftRenderer, OutputRenderElements, WindowRenderAnimation, WindowTransformElement};
 use crate::driftly::annotations::editor::{Look, TextKind, Texts};
+use crate::driftly::annotations::text::Labels;
 use crate::driftly::annotations::{
-    ACCENT, Annotations, Candidate, ElementKey, LASER_ID, PICK_ID, RenderCache, SELECTION_ID,
-    Shaders,
+    ACCENT, Annotations, Candidate, ElementKey, LASER_ID, OutputCache, PICK_ID, Painted,
+    SELECTION_ID, Shaders,
 };
 use crate::state::{DriftWm, output_logical_size};
 
@@ -67,6 +68,7 @@ const PART_PREVIEW: u8 = 7;
 const PART_HEAD: u8 = 8;
 const PART_LABEL: u8 = 9;
 const PART_BADGE: u8 = 10;
+const PART_RING: u8 = 11;
 
 const OUTLINE_SELECTION: u32 = 0;
 const OUTLINE_CANDIDATE: u32 = 1;
@@ -75,48 +77,67 @@ const OUTLINE_MARQUEE: u32 = 3;
 const OUTLINE_CHOSEN: u32 = 4;
 const CHOSEN_SHOWN: usize = 7;
 
-fn uniform(name: &'static str, type_: UniformType) -> UniformName<'static> {
-    UniformName {
-        name: Cow::Borrowed(name),
-        type_,
-    }
+type Layout = &'static [(&'static str, usize)];
+
+const STROKE_UNIFORMS: Layout = &[
+    ("u_seg", 4),
+    ("u_prev", 4),
+    ("u_has_prev", 1),
+    ("u_half_width", 1),
+    ("u_aa_scale", 1),
+    ("u_color", 4),
+    ("u_dash", 3),
+];
+const FILL_UNIFORMS: Layout = &[
+    ("u_rect", 4),
+    ("u_ring", 1),
+    ("u_radius", 1),
+    ("u_ellipse", 1),
+    ("u_aa_scale", 1),
+    ("u_color", 4),
+];
+const HEAD_UNIFORMS: Layout = &[("u_ab", 4), ("u_c", 2), ("u_aa_scale", 1), ("u_color", 4)];
+
+fn declared(layout: Layout) -> Vec<UniformName<'static>> {
+    layout
+        .iter()
+        .map(|&(name, size)| UniformName {
+            name: Cow::Borrowed(name),
+            type_: match size {
+                1 => UniformType::_1f,
+                2 => UniformType::_2f,
+                3 => UniformType::_3f,
+                _ => UniformType::_4f,
+            },
+        })
+        .collect()
+}
+
+fn uniforms(layout: Layout, values: &[f32]) -> Vec<Uniform<'static>> {
+    let mut rest = values;
+    layout
+        .iter()
+        .map(|&(name, size)| {
+            let (value, after) = rest.split_at(size);
+            rest = after;
+            match *value {
+                [a] => Uniform::new(name, a),
+                [a, b] => Uniform::new(name, (a, b)),
+                [a, b, c] => Uniform::new(name, (a, b, c)),
+                [a, b, c, d] => Uniform::new(name, (a, b, c, d)),
+                _ => unreachable!("uniforms have one to four components"),
+            }
+        })
+        .collect()
 }
 
 pub(super) fn prepare(state: &mut DriftWm, renderer: &mut GlesRenderer) {
     if state.annotations.render.shaders.is_some() {
         return;
     }
-    let stroke = renderer.compile_custom_pixel_shader(
-        STROKE_SRC,
-        &[
-            uniform("u_seg", UniformType::_4f),
-            uniform("u_prev", UniformType::_4f),
-            uniform("u_has_prev", UniformType::_1f),
-            uniform("u_half_width", UniformType::_1f),
-            uniform("u_aa_scale", UniformType::_1f),
-            uniform("u_color", UniformType::_4f),
-            uniform("u_dash", UniformType::_3f),
-        ],
-    );
-    let fill = renderer.compile_custom_pixel_shader(
-        FILL_SRC,
-        &[
-            uniform("u_rect", UniformType::_4f),
-            uniform("u_radius", UniformType::_1f),
-            uniform("u_ellipse", UniformType::_1f),
-            uniform("u_aa_scale", UniformType::_1f),
-            uniform("u_color", UniformType::_4f),
-        ],
-    );
-    let head = renderer.compile_custom_pixel_shader(
-        HEAD_SRC,
-        &[
-            uniform("u_ab", UniformType::_4f),
-            uniform("u_c", UniformType::_2f),
-            uniform("u_aa_scale", UniformType::_1f),
-            uniform("u_color", UniformType::_4f),
-        ],
-    );
+    let stroke = renderer.compile_custom_pixel_shader(STROKE_SRC, &declared(STROKE_UNIFORMS));
+    let fill = renderer.compile_custom_pixel_shader(FILL_SRC, &declared(FILL_UNIFORMS));
+    let head = renderer.compile_custom_pixel_shader(HEAD_SRC, &declared(HEAD_UNIFORMS));
     state.annotations.render.shaders = Some(match (stroke, fill, head) {
         (Ok(stroke), Ok(fill), Ok(head)) => Some(Shaders { stroke, fill, head }),
         (stroke, fill, head) => {
@@ -202,43 +223,46 @@ struct Chip<'a> {
 
 struct Painter<'a, R: DriftRenderer> {
     target: &'a mut Vec<OutputRenderElements<R>>,
-    cache: &'a mut RenderCache,
+    shaders: Option<&'a Shaders>,
+    drawn: &'a mut OutputCache,
+    labels: &'a mut Labels,
     texts: &'a RefCell<Texts>,
     editing: Option<Id>,
     renderer: &'a mut R,
-    output: &'a str,
     scale: Scale<f64>,
     text_scale: i32,
+    chip_reach: [f64; 2],
 }
 
 impl<R: DriftRenderer> Painter<'_, R> {
+    #[allow(clippy::too_many_arguments)]
     fn shader(
         &mut self,
         key: ElementKey,
         program: &GlesPixelProgram,
+        layout: Layout,
         area: Rectangle<i32, Logical>,
         values: &[f32],
-        uniforms: Vec<Uniform<'static>>,
         placement: &Placement,
     ) {
-        let mut bits: Vec<u32> = values.iter().map(|value| value.to_bits()).collect();
-        bits.extend([area.loc.x, area.loc.y, area.size.w, area.size.h].map(|v| v as u32));
-        let entry = self.cache.elements.entry(key).or_insert_with(|| {
+        let bits = || values.iter().map(|value| value.to_bits());
+        let entry = self.drawn.elements.entry(key).or_insert_with(|| {
             (
                 PixelShaderElement::new(
                     program.clone(),
                     area,
                     None,
                     1.0,
-                    uniforms.clone(),
+                    uniforms(layout, values),
                     Kind::Unspecified,
                 ),
-                bits.clone(),
+                bits().collect(),
             )
         });
-        if entry.1 != bits {
-            entry.1 = bits;
-            entry.0.update_uniforms(uniforms);
+        if !entry.1.iter().copied().eq(bits()) {
+            entry.1.clear();
+            entry.1.extend(bits());
+            entry.0.update_uniforms(uniforms(layout, values));
         }
         entry.0.resize(area, None);
         let element = GlesBridge(RescaleRenderElement::from_element(
@@ -268,22 +292,18 @@ impl<R: DriftRenderer> Painter<'_, R> {
         dash: Option<[f64; 2]>,
         placement: &Placement,
     ) {
-        let Some(Some(shaders)) = &self.cache.shaders else {
+        let Some(shaders) = self.shaders else {
             return;
         };
-        let program = shaders.stroke.clone();
         let half = width / 2.0;
         let color = premultiplied(color);
         let origin = placement.origin;
         let place = |p: CorePoint| [origin.x + p[0], origin.y + p[1]];
         let pieces = outline::pieces(path);
         let count = pieces.len() as u32;
-        let slot = (self.output.to_string(), id, part);
-        let before = self.cache.counts.insert(slot, count).unwrap_or(0);
+        let before = self.drawn.counts.insert((id, part), count).unwrap_or(0);
         for stale in count..before {
-            self.cache
-                .elements
-                .remove(&(self.output.to_string(), id, part, stale));
+            self.drawn.elements.remove(&(id, part, stale));
         }
         for (index, piece) in pieces.into_iter().enumerate() {
             let (a, b) = (place(piece.segment.a), place(piece.segment.b));
@@ -329,24 +349,12 @@ impl<R: DriftRenderer> Painter<'_, R> {
                 dash[1],
                 dash[2],
             ];
-            let uniforms = vec![
-                Uniform::new("u_seg", (la[0], la[1], lb[0], lb[1])),
-                Uniform::new(
-                    "u_prev",
-                    (previous[0], previous[1], previous[2], previous[3]),
-                ),
-                Uniform::new("u_has_prev", has_previous),
-                Uniform::new("u_half_width", half_width),
-                Uniform::new("u_aa_scale", aa),
-                Uniform::new("u_color", (color[0], color[1], color[2], color[3])),
-                Uniform::new("u_dash", (dash[0], dash[1], dash[2])),
-            ];
             self.shader(
-                (self.output.to_string(), id, part, index as u32),
-                &program,
+                (id, part, index as u32),
+                &shaders.stroke,
+                STROKE_UNIFORMS,
                 local.area,
                 &values,
-                uniforms,
                 placement,
             );
         }
@@ -364,23 +372,52 @@ impl<R: DriftRenderer> Painter<'_, R> {
         color: [u8; 4],
         placement: &Placement,
     ) {
-        let Some(Some(shaders)) = &self.cache.shaders else {
+        let area = Fill {
+            rect,
+            radius,
+            ellipse,
+        };
+        self.area(id, part, index, &area, 0.0, color, placement);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn area(
+        &mut self,
+        id: Id,
+        part: u8,
+        index: u32,
+        area: &Fill,
+        ring: f64,
+        color: [u8; 4],
+        placement: &Placement,
+    ) {
+        let Some(shaders) = self.shaders else {
             return;
         };
-        let program = shaders.fill.clone();
         let origin = placement.origin;
+        let rect = area.rect;
         let min = [origin.x + rect.x, origin.y + rect.y];
         let max = [min[0] + rect.w, min[1] + rect.h];
-        let local = Local::new(min, max, self.scale, placement.zoom);
+        let local = Local::new(
+            [min[0] - ring, min[1] - ring],
+            [max[0] + ring, max[1] + ring],
+            self.scale,
+            placement.zoom,
+        );
         let (low, high) = (local.point(min), local.point(max));
         let color = premultiplied(color);
-        let ellipse = if ellipse { 1.0 } else { 0.0 };
-        let (radius, aa) = (local.length(radius), local.px as f32);
+        let ellipse = if area.ellipse { 1.0 } else { 0.0 };
+        let (radius, ring, aa) = (
+            local.length(area.radius),
+            local.length(ring),
+            local.px as f32,
+        );
         let values = [
             low[0],
             low[1],
             high[0] - low[0],
             high[1] - low[1],
+            ring,
             radius,
             ellipse,
             aa,
@@ -389,21 +426,55 @@ impl<R: DriftRenderer> Painter<'_, R> {
             color[2],
             color[3],
         ];
-        let uniforms = vec![
-            Uniform::new("u_rect", (values[0], values[1], values[2], values[3])),
-            Uniform::new("u_radius", radius),
-            Uniform::new("u_ellipse", ellipse),
-            Uniform::new("u_aa_scale", aa),
-            Uniform::new("u_color", (color[0], color[1], color[2], color[3])),
-        ];
         self.shader(
-            (self.output.to_string(), id, part, index),
-            &program,
+            (id, part, index),
+            &shaders.fill,
+            FILL_UNIFORMS,
             local.area,
             &values,
-            uniforms,
             placement,
         );
+    }
+
+    fn outline(
+        &mut self,
+        id: Id,
+        stroke_part: u8,
+        outline: &Outline,
+        style: &Style,
+        placement: &Placement,
+    ) {
+        match &outline.ring {
+            Some(ring) => self.area(
+                id,
+                PART_RING,
+                0,
+                ring,
+                style.width / 2.0,
+                style.color.0,
+                placement,
+            ),
+            None => self.stroke(
+                id,
+                stroke_part,
+                &outline.path,
+                style.color.0,
+                style.width,
+                None,
+                placement,
+            ),
+        }
+        if let Some(fill) = &outline.fill {
+            self.area(
+                id,
+                PART_FILL,
+                0,
+                fill,
+                0.0,
+                style.color.with_alpha(FILL_OPACITY).0,
+                placement,
+            );
+        }
     }
 
     fn buffer(
@@ -482,7 +553,8 @@ impl<R: DriftRenderer> Painter<'_, R> {
             )?;
             (buffer, frame.w, frame.h, LIVE_PAD)
         } else {
-            let label = self.cache.labels.get(
+            let label = self.labels.get(
+                (chip.id, chip.part),
                 chip.text,
                 chip.font_size,
                 chip.text_color,
@@ -491,6 +563,10 @@ impl<R: DriftRenderer> Painter<'_, R> {
             (label.buffer.clone(), label.width, label.height, chip.pad)
         };
         let (width, height) = (width + 2.0 * pad[0], height + 2.0 * pad[1]);
+        self.chip_reach = [
+            self.chip_reach[0].max(width),
+            self.chip_reach[1].max(height),
+        ];
         let [x, y] = at(width, height);
         let back = Rect::new(x, y, width, height);
         self.buffer(&buffer, [x + pad[0], y + pad[1]], placement)?;
@@ -596,12 +672,10 @@ impl<R: DriftRenderer> Painter<'_, R> {
             ),
         ] {
             if points.len() < 2 {
-                self.cache
-                    .counts
-                    .remove(&(self.output.to_string(), LASER_ID, part));
-                self.cache.elements.retain(|(output, id, kind, _), _| {
-                    !(output == self.output && *id == LASER_ID && *kind == part)
-                });
+                let drawn = self.drawn.counts.remove(&(LASER_ID, part)).unwrap_or(0);
+                for index in 0..drawn {
+                    self.drawn.elements.remove(&(LASER_ID, part, index));
+                }
                 continue;
             }
             let path = Path {
@@ -672,27 +746,7 @@ impl<R: DriftRenderer> Painter<'_, R> {
             );
         }
         let outline = outline::outline(shape)?;
-        self.stroke(
-            id,
-            PART_STROKE,
-            &outline.path,
-            style.color.0,
-            style.width,
-            None,
-            placement,
-        );
-        if let Some(fill) = outline.fill {
-            self.fill(
-                id,
-                PART_FILL,
-                0,
-                fill.rect,
-                fill.radius,
-                fill.ellipse,
-                style.color.with_alpha(FILL_OPACITY).0,
-                placement,
-            );
-        }
+        self.outline(id, PART_STROKE, &outline, style, placement);
         title_rect
     }
 
@@ -704,10 +758,9 @@ impl<R: DriftRenderer> Painter<'_, R> {
         color: [u8; 4],
         placement: &Placement,
     ) {
-        let Some(Some(shaders)) = &self.cache.shaders else {
+        let Some(shaders) = self.shaders else {
             return;
         };
-        let program = shaders.head.clone();
         let origin = placement.origin;
         let placed = corners.map(|p| [origin.x + p[0], origin.y + p[1]]);
         let bounds = bounds_of(&placed);
@@ -723,18 +776,12 @@ impl<R: DriftRenderer> Painter<'_, R> {
         let values = [
             a[0], a[1], b[0], b[1], c[0], c[1], aa, color[0], color[1], color[2], color[3],
         ];
-        let uniforms = vec![
-            Uniform::new("u_ab", (a[0], a[1], b[0], b[1])),
-            Uniform::new("u_c", (c[0], c[1])),
-            Uniform::new("u_aa_scale", aa),
-            Uniform::new("u_color", (color[0], color[1], color[2], color[3])),
-        ];
         self.shader(
-            (self.output.to_string(), id, PART_HEAD, index),
-            &program,
+            (id, PART_HEAD, index),
+            &shaders.head,
+            HEAD_UNIFORMS,
             local.area,
             &values,
-            uniforms,
             placement,
         );
     }
@@ -872,6 +919,7 @@ impl<R: DriftRenderer> Painter<'_, R> {
     }
 
     fn item(&mut self, scene: &mut Scene, item: &Item, shape: &Shape, placement: &Placement) {
+        self.chip_reach = [0.0; 2];
         let selected = (scene.selected == [item.id]).then_some(scene.ui);
         let label = match (shape, scene.wires.get(&item.id)) {
             (Shape::Connector { .. }, Some(routed)) => {
@@ -900,19 +948,16 @@ impl<R: DriftRenderer> Painter<'_, R> {
                 self.shape(item.id, shape, &item.style, placement)
             }
         };
-        match label {
-            Some(rect) => {
-                scene.label_rects.insert(item.id, rect);
-            }
-            None => {
-                scene.label_rects.remove(&item.id);
-            }
-        }
+        scene.painted.push(Painted {
+            id: item.id,
+            label,
+            chip_reach: self.chip_reach,
+        });
     }
 }
 
 struct Scene<'a> {
-    label_rects: &'a mut HashMap<Id, Rect>,
+    painted: Vec<Painted>,
     wires: &'a HashMap<Id, Routed>,
     covered: &'a [Rect],
     selected: &'a [Id],
@@ -930,38 +975,48 @@ pub(super) fn push_attached<R: DriftRenderer>(
     scale: Scale<f64>,
     text_scale: i32,
 ) {
-    let items: Vec<(Item, Shape)> = annotations
+    if !annotations
+        .shown()
+        .iter()
+        .any(|item| item.layer == Layer::Attached(window))
+    {
+        return;
+    }
+    let mut cache = std::mem::take(&mut annotations.render);
+    let items: Vec<(&Item, &Shape)> = annotations
         .shown()
         .iter()
         .rev()
         .filter(|item| item.layer == Layer::Attached(window))
-        .map(|item| (item.clone(), annotations.local_shape(item).clone()))
+        .map(|item| (item, annotations.local_shape(item)))
         .collect();
-    if items.is_empty() {
-        return;
-    }
     let wires = HashMap::new();
-    let selected = annotations.chrome().to_vec();
     let mut scene = Scene {
-        label_rects: &mut annotations.label_rects,
+        painted: Vec::new(),
         wires: &wires,
         covered: &[],
-        selected: &selected,
+        selected: annotations.chrome(),
         ui: annotations.ui_scale,
     };
+    let (shaders, drawn, labels) = cache.parts(output);
     let mut painter = Painter {
         target,
-        cache: &mut annotations.render,
+        shaders,
+        drawn,
+        labels,
         texts: &annotations.texts,
         editing: annotations.editing.as_ref().map(|editing| editing.id),
         renderer,
-        output,
         scale,
         text_scale,
+        chip_reach: [0.0; 2],
     };
-    for (item, shape) in &items {
+    for (item, shape) in items {
         painter.item(&mut scene, item, shape, placement);
     }
+    let painted = scene.painted;
+    annotations.render = cache;
+    annotations.remember(painted);
 }
 
 fn pick_overlay<R: DriftRenderer>(
@@ -1008,27 +1063,7 @@ fn pick_overlay<R: DriftRenderer>(
                 }
             });
             if let Some(outline) = shape.as_ref().and_then(outline::outline) {
-                painter.stroke(
-                    PICK_ID,
-                    PART_PREVIEW,
-                    &outline.path,
-                    style.color.0,
-                    style.width,
-                    None,
-                    canvas,
-                );
-                if let Some(fill) = outline.fill {
-                    painter.fill(
-                        PICK_ID,
-                        PART_FILL,
-                        0,
-                        fill.rect,
-                        fill.radius,
-                        fill.ellipse,
-                        style.color.with_alpha(FILL_OPACITY).0,
-                        canvas,
-                    );
-                }
+                painter.outline(PICK_ID, PART_PREVIEW, &outline, style, canvas);
             }
         }
         PickMode::Connect {
@@ -1112,35 +1147,92 @@ fn pick_overlay<R: DriftRenderer>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn layer_elements<R: DriftRenderer>(
+pub(super) fn layers<R: DriftRenderer>(
     state: &mut DriftWm,
     renderer: &mut R,
     output: &Output,
-    layer: Layer,
     camera: Point<f64, Logical>,
     zoom: f64,
     scale: Scale<f64>,
+) -> (Vec<OutputRenderElements<R>>, Vec<OutputRenderElements<R>>) {
+    let obstacles = state.annotation_obstacles();
+    let wires = if state.annotations.hidden {
+        HashMap::new()
+    } else {
+        state.annotation_wires_around(&obstacles)
+    };
+    let covered: Vec<Rect> = obstacles.iter().map(|obstacle| obstacle.rect).collect();
+    let view = View {
+        output,
+        camera,
+        zoom,
+        scale,
+    };
+    let layers = (
+        layer_elements(state, renderer, &view, Layer::Above, &wires, &[]),
+        layer_elements(state, renderer, &view, Layer::Below, &wires, &covered),
+    );
+    forget_gone_outputs(state);
+    layers
+}
+
+fn forget_gone_outputs(state: &mut DriftWm) {
+    if state.annotations.render.outputs.len() <= state.space.outputs().count() {
+        return;
+    }
+    let live: Vec<String> = state.space.outputs().map(Output::name).collect();
+    state
+        .annotations
+        .render
+        .outputs
+        .retain(|name, _| live.contains(name));
+}
+
+struct View<'a> {
+    output: &'a Output,
+    camera: Point<f64, Logical>,
+    zoom: f64,
+    scale: Scale<f64>,
+}
+
+fn layer_elements<R: DriftRenderer>(
+    state: &mut DriftWm,
+    renderer: &mut R,
+    view: &View,
+    layer: Layer,
+    wires: &HashMap<Id, Routed>,
+    covered: &[Rect],
 ) -> Vec<OutputRenderElements<R>> {
-    let items: Vec<(Item, Shape)> = state
+    let View {
+        output,
+        camera,
+        zoom,
+        scale,
+    } = *view;
+    let size = output_logical_size(output);
+    let visible = Rect::new(
+        camera.x,
+        camera.y,
+        f64::from(size.w) / zoom,
+        f64::from(size.h) / zoom,
+    );
+    let mut cache = std::mem::take(&mut state.annotations.render);
+    let items: Vec<(&Item, Cow<Shape>)> = state
         .annotations
         .shown()
         .iter()
         .rev()
-        .filter(|item| item.layer == layer)
-        .filter_map(|item| Some((item.clone(), state.annotation_shape(item)?)))
+        .filter(|item| item.layer == layer && state.annotation_in_view(item, wires, &visible, zoom))
+        .filter_map(|item| Some((item, state.annotation_shape(item)?)))
         .collect();
     let picking = layer == Layer::Above && state.annotations.pick.is_some();
     let pointing = layer == Layer::Above && state.annotations.laser.is_some();
-    let wires = if state.annotations.hidden {
-        HashMap::new()
-    } else {
-        state.annotation_wires()
-    };
     let group = (layer == Layer::Above)
-        .then(|| state.annotation_group_bounds(&wires))
+        .then(|| state.annotation_group_bounds(wires))
         .flatten();
     let marquee = state.annotations.marquee.filter(|_| layer == Layer::Above);
     if items.is_empty() && !picking && !pointing && group.is_none() && marquee.is_none() {
+        state.annotations.render = cache;
         return Vec::new();
     }
     let placement = Placement {
@@ -1150,34 +1242,26 @@ pub(super) fn layer_elements<R: DriftRenderer>(
     };
     let output_name = output.name();
     let text_scale = state.decoration_scale;
-    let covered: Vec<Rect> = if layer == Layer::Below {
-        state
-            .annotation_obstacles()
-            .into_iter()
-            .map(|obstacle| obstacle.rect)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut cache = std::mem::take(&mut state.annotations.render);
-    let mut label_rects = std::mem::take(&mut state.annotations.label_rects);
     let mut scene = Scene {
-        label_rects: &mut label_rects,
-        wires: &wires,
-        covered: &covered,
+        painted: Vec::new(),
+        wires,
+        covered,
         selected: state.annotations.chrome(),
         ui: state.annotations.ui_scale,
     };
     let mut elements = Vec::new();
+    let (shaders, drawn, labels) = cache.parts(&output_name);
     let mut painter = Painter {
         target: &mut elements,
-        cache: &mut cache,
+        shaders,
+        drawn,
+        labels,
         texts: &state.annotations.texts,
         editing: state.annotations.editing.as_ref().map(|editing| editing.id),
         renderer,
-        output: &output_name,
         scale,
         text_scale,
+        chip_reach: [0.0; 2],
     };
     if layer == Layer::Above
         && let Some(laser) = &state.annotations.laser
@@ -1212,7 +1296,8 @@ pub(super) fn layer_elements<R: DriftRenderer>(
     for (item, shape) in &items {
         painter.item(&mut scene, item, shape, &placement);
     }
+    let painted = scene.painted;
     state.annotations.render = cache;
-    state.annotations.label_rects = label_rects;
+    state.annotations.remember(painted);
     elements
 }

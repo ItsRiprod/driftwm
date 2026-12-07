@@ -23,6 +23,7 @@ pub struct Fill {
 pub struct Outline {
     pub path: Path,
     pub fill: Option<Fill>,
+    pub ring: Option<Fill>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -79,34 +80,43 @@ fn ellipse(rect: &Rect) -> Vec<Point> {
 pub fn outline(shape: &Shape) -> Option<Outline> {
     Some(match shape {
         Shape::Connector { .. } | Shape::Note { .. } => return None,
-        Shape::Rect { rect, fill } | Shape::Frame { rect, fill, .. } => Outline {
-            path: Path {
-                points: rounded_rect(rect),
-                closed: true,
-            },
-            fill: fill.then(|| Fill {
+        Shape::Rect { rect, fill } | Shape::Frame { rect, fill, .. } => {
+            let area = Fill {
                 rect: *rect,
                 radius: corner_radius(rect),
                 ellipse: false,
-            }),
-        },
-        Shape::Ellipse { rect, fill } => Outline {
-            path: Path {
-                points: ellipse(rect),
-                closed: true,
-            },
-            fill: fill.then_some(Fill {
+            };
+            Outline {
+                path: Path {
+                    points: rounded_rect(rect),
+                    closed: true,
+                },
+                fill: fill.then_some(area),
+                ring: Some(area),
+            }
+        }
+        Shape::Ellipse { rect, fill } => {
+            let area = Fill {
                 rect: *rect,
                 radius: 0.0,
                 ellipse: true,
-            }),
-        },
+            };
+            Outline {
+                path: Path {
+                    points: ellipse(rect),
+                    closed: true,
+                },
+                fill: fill.then_some(area),
+                ring: Some(area),
+            }
+        }
         Shape::Underline { from, to } => Outline {
             path: Path {
                 points: vec![*from, *to],
                 closed: false,
             },
             fill: None,
+            ring: None,
         },
         Shape::Freehand { points } => Outline {
             path: Path {
@@ -118,6 +128,7 @@ pub fn outline(shape: &Shape) -> Option<Outline> {
                 closed: false,
             },
             fill: None,
+            ring: None,
         },
     })
 }
@@ -229,6 +240,29 @@ mod tests {
         assert_eq!(outline.fill.map(|f| f.radius), Some(CORNER_RADIUS));
         let tiny = Rect::new(0.0, 0.0, 6.0, 40.0);
         assert_eq!(corner_radius(&tiny), 3.0);
+    }
+
+    #[test]
+    fn closed_shapes_are_rings_around_their_area_and_strokes_are_not() {
+        let rect = Rect::new(10.0, 20.0, 100.0, 50.0);
+        let boxed = outline(&Shape::Rect { rect, fill: false }).unwrap();
+        assert_eq!(boxed.fill, None);
+        assert_eq!(
+            boxed.ring,
+            Some(Fill {
+                rect,
+                radius: CORNER_RADIUS,
+                ellipse: false
+            })
+        );
+        let oval = outline(&Shape::Ellipse { rect, fill: true }).unwrap();
+        assert_eq!(oval.ring, oval.fill);
+        assert!(oval.ring.is_some_and(|ring| ring.ellipse));
+        let pen = outline(&Shape::Freehand {
+            points: vec![[0.0, 0.0], [5.0, 5.0]],
+        })
+        .unwrap();
+        assert_eq!(pen.ring, None);
     }
 
     #[test]

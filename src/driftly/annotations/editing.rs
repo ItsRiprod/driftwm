@@ -149,7 +149,8 @@ impl DriftWm {
         };
         let text: String = text.chars().take(item.shape.text_limit()).collect();
         item.shape.set_text(text.clone());
-        self.emit_annotation(&Event::Edited { id, text });
+        let revision = self.annotations.revise();
+        self.emit_annotation(&Event::Edited { id, text, revision });
     }
 
     fn with_edited<R>(&self, f: impl FnOnce(&mut super::editor::TextView) -> R) -> Option<R> {

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Anchor, Heads, Id, Item, Point, Rect, Route, Shape, Style};
+use crate::patch::Patch;
 use crate::tiling::Direction;
 use crate::tools::Tool;
 
@@ -35,6 +36,11 @@ pub enum CodeTheme {
 pub enum Request {
     Set {
         items: Vec<Item>,
+    },
+    Patch {
+        base: u64,
+        #[serde(flatten)]
+        patch: Patch,
     },
     Select {
         ids: Vec<Id>,
@@ -129,6 +135,9 @@ pub enum PickMode {
 #[serde(rename_all = "snake_case")]
 pub enum Response {
     Done,
+    Revision {
+        revision: u64,
+    },
     Items {
         items: Vec<Resolved>,
     },
@@ -231,8 +240,8 @@ pub enum Event {
     Clicked { id: Id },
     Selected { ids: Vec<Id>, mode: SelectMode },
     Deleted { ids: Vec<Id> },
-    Changed { changes: Vec<Change> },
-    Edited { id: Id, text: String },
+    Changed { changes: Vec<Change>, revision: u64 },
+    Edited { id: Id, text: String, revision: u64 },
     Workspace { name: String },
     ConfigReloaded,
 }
@@ -266,6 +275,20 @@ mod tests {
         );
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
         assert_eq!(serde_json::to_string(&Request::Query).unwrap(), "\"query\"");
+        let patch = Request::Patch {
+            base: 4,
+            patch: Patch {
+                remove: vec![2],
+                ..Patch::default()
+            },
+        };
+        let text = serde_json::to_string(&patch).unwrap();
+        assert_eq!(text, "{\"patch\":{\"base\":4,\"put\":[],\"remove\":[2]}}");
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), patch);
+        assert_eq!(
+            serde_json::to_string(&Response::Revision { revision: 5 }).unwrap(),
+            "{\"revision\":{\"revision\":5}}"
+        );
         assert_eq!(serde_json::to_string(&Request::View).unwrap(), "\"view\"");
     }
 
@@ -398,6 +421,7 @@ mod tests {
                     },
                 },
             ],
+            revision: 6,
         };
         let text = serde_json::to_string(&changed).unwrap();
         assert!(
