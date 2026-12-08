@@ -655,7 +655,8 @@ mod tests {
 
     #[test]
     fn a_line_hangs_after_its_list_marker_quote_prefix_or_code_indent() {
-        let hangs = |text: &str| spans(text, None, CodeTheme::default(), &mut Cache::default()).hangs;
+        let hangs =
+            |text: &str| spans(text, None, CodeTheme::default(), &mut Cache::default()).hangs;
         assert_eq!(hangs("plain\n# Title"), [0, 0]);
         assert_eq!(hangs("- item\n12. step\n- [ ] task"), [2, 4, 6]);
         assert_eq!(hangs("> quoted\n> - nested"), [2, 4]);
@@ -867,7 +868,11 @@ mod tests {
     fn a_dashed_block_after_the_start_stays_a_rule_and_text() {
         let text = "intro\n\n---\nkept: visible\n---";
         assert_eq!(frontmatter(text), None);
-        assert!(spans(text, None, CodeTheme::default(), &mut Cache::default()).folded.is_empty());
+        assert!(
+            spans(text, None, CodeTheme::default(), &mut Cache::default())
+                .folded
+                .is_empty()
+        );
         assert!(hidden(text, None, 3).is_empty());
         assert_eq!(
             frontmatter("---\n\n---\nx"),
@@ -962,7 +967,12 @@ mod tests {
                 .collapsed
                 .is_empty()
         );
-        let listed = spans("- a\n  ```\n  b\n  ```", None, CodeTheme::default(), &mut Cache::default());
+        let listed = spans(
+            "- a\n  ```\n  b\n  ```",
+            None,
+            CodeTheme::default(),
+            &mut Cache::default(),
+        );
         assert_eq!(
             (listed.panels[0].column, listed.panels[0].collapsed.clone()),
             (2, vec![1, 3])

@@ -2425,6 +2425,7 @@ fn the_wheel_scrolls_the_note_being_typed_in_and_pans_the_canvas_elsewhere() {
 
     let item = sized(1, &numbered(40), Some(200.0), Some(120.0));
     let (mut f, _server, _events) = editing_item(item);
+    f.state().set_camera(Point::from((0.0, 0.0)));
     let (mouse, pad) = (FakeDevice::mouse(), FakeDevice::touchpad());
     let (camera, zoom) = (f.state().camera(), f.state().zoom());
     pointer_to(&mut f, &mouse, Point::from((150.0, 150.0)));
@@ -2446,6 +2447,7 @@ fn a_pan_that_slides_onto_the_note_being_typed_in_keeps_panning() {
 
     let item = sized(1, &numbered(40), Some(200.0), Some(120.0));
     let (mut f, _server, _events) = editing_item(item);
+    f.state().set_camera(Point::from((0.0, 0.0)));
     let pad = FakeDevice::touchpad();
     pointer_to(&mut f, &pad, Point::from((900.0, 700.0)));
     trackpad_scroll(&mut f, &pad);
@@ -2458,13 +2460,31 @@ fn a_pan_that_slides_onto_the_note_being_typed_in_keeps_panning() {
     assert_eq!(line_with(&finish(&mut f), 'Y'), Some(0));
 }
 
+#[test]
+fn front_matter_folding_above_the_window_leaves_the_rows_in_view_where_they_are() {
+    use super::input_backend::{FakeDevice, pointer_to, wheel_notch_down};
+
+    let text = format!("---\nname: a\nkind: b\nmore: c\n---\n{}", numbered(40));
+    let (mut f, _server, _events) = editing_item(sized(1, &text, Some(200.0), Some(200.0)));
+    f.state().set_camera(Point::from((0.0, 0.0)));
+    let mouse = FakeDevice::mouse();
+    let frame = bounds_of(&mut f, 0);
+    let at = (frame.x + 8.0, frame.y + 90.0);
+    pointer_to(&mut f, &mouse, Point::from(at));
+    wheel_notch_down(&mut f, &mouse);
+    wheel_notch_down(&mut f, &mouse);
+    type_at(&mut f, at, Keysym::Y);
+    type_at(&mut f, at, Keysym::Z);
+    let typed = finish(&mut f);
+    let clicked = line_with(&typed, 'Y').unwrap();
+    assert!(clicked > 6, "{typed}");
+    assert_eq!(line_with(&typed, 'Z'), Some(clicked), "{typed}");
+}
+
 const SCROLLED: &str = "- [ ] first";
 
 fn scrolled_board() -> (Fixture, UnixStream, BufReader<UnixStream>) {
-    let text = format!(
-        "{SCROLLED}\n{}\n- [ ] task\n```sh\necho hi",
-        numbered(30)
-    );
+    let text = format!("{SCROLLED}\n{}\n- [ ] task\n```sh\necho hi", numbered(30));
     let (mut f, server, events) = editing_item(sized(1, &text, Some(200.0), Some(120.0)));
     press(&mut f, ctrl(), Keysym::End);
     (f, server, events)
@@ -2478,6 +2498,7 @@ fn a_code_row_and_a_box_take_their_clicks_where_they_are_drawn_when_scrolled() {
     let typed = finish(&mut f);
     assert_eq!(typed.lines().count(), 34, "{typed}");
     assert!(typed.lines().last().unwrap().contains('Z'), "{typed}");
+    events.get_ref().set_nonblocking(true).unwrap();
     received(&mut events);
     let task = box_on(&mut f, 31).expect("the scrolled box is drawn");
     assert!(click(&mut f, task));
@@ -2522,7 +2543,10 @@ fn a_note_keeps_its_scroll_after_typing_and_clamps_it_when_the_text_shrinks() {
     finish(&mut f);
     assert!(box_on(&mut f, 31).is_some(), "the scroll outlives typing");
     retexted(&mut f, &format!("{SCROLLED}\nshort"));
-    assert!(box_on(&mut f, 0).is_some(), "the scroll is clamped to the text");
+    assert!(
+        box_on(&mut f, 0).is_some(),
+        "the scroll is clamped to the text"
+    );
     assert!(bounds_of(&mut f, 0).h < 120.0);
 }
 
@@ -2530,7 +2554,10 @@ fn a_note_keeps_its_scroll_after_typing_and_clamps_it_when_the_text_shrinks() {
 fn a_note_scrolled_to_its_bottom_stays_there_when_text_is_appended() {
     let (mut f, _server, _events) = scrolled_board();
     let text = finish(&mut f);
-    retexted(&mut f, &format!("{text}\n```\n{}\n- [ ] appended", numbered(8)));
+    retexted(
+        &mut f,
+        &format!("{text}\n```\n{}\n- [ ] appended", numbered(8)),
+    );
     assert!(box_on(&mut f, 43).is_some(), "the appended end is in view");
     assert!(box_on(&mut f, 31).is_none());
 }

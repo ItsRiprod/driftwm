@@ -293,7 +293,9 @@ impl DriftWm {
                     let at = state.seat.get_pointer().unwrap().current_location();
                     let scrolled = state.annotations.grab_active
                         && state
-                            .with_edited(|view| view.drag_scroll(at.x - origin[0], at.y - origin[1]))
+                            .with_edited(|view| {
+                                view.drag_scroll(at.x - origin[0], at.y - origin[1])
+                            })
                             .unwrap_or(false);
                     if !scrolled {
                         if let Some(editing) = &mut state.annotations.editing {

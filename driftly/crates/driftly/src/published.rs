@@ -24,12 +24,18 @@ fn parts(items: &[Item]) -> Result<Vec<Vec<Item>>, String> {
     let mut parts = vec![Vec::new()];
     let mut used = 0;
     for item in items {
-        let size = serde_json::to_string(item).map_err(|e| e.to_string())?.len() + 1;
+        let size = serde_json::to_string(item)
+            .map_err(|e| e.to_string())?
+            .len()
+            + 1;
         if used + size > room && parts.last().is_some_and(|part| !part.is_empty()) {
             parts.push(Vec::new());
             used = 0;
         }
-        parts.last_mut().expect("parts start with one").push(item.clone());
+        parts
+            .last_mut()
+            .expect("parts start with one")
+            .push(item.clone());
         used += size;
     }
     Ok(parts)
@@ -308,7 +314,9 @@ mod tests {
         let mut published = Published::default();
         published.publish(&mut compositor, items.clone()).unwrap();
         let refreshed: Vec<Item> = (1..=40).map(|id| linked(id, "y")).collect();
-        published.publish(&mut compositor, refreshed.clone()).unwrap();
+        published
+            .publish(&mut compositor, refreshed.clone())
+            .unwrap();
         let held = held.lock().unwrap();
         let sets = held.heard.iter().filter(|heard| **heard == "set").count();
         assert_eq!(sets, 2, "{:?}", held.heard);

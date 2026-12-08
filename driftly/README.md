@@ -70,7 +70,7 @@ window's top-left corner, Y downward.
 | `driftly set [ID] --route --heads --dashed --solid` | an arrow's route, heads and line |
 | `driftly set [ID] --size S` | a note's text size |
 | `driftly set [ID] --style plain\|sticky` | a note's look: plain text or a paper card |
-| `driftly set [ID] --wrap W\|auto --max-height H\|auto` | a note's wrap width and height cap in canvas units (48 to 4000); `auto` returns it to as wide as its longest line or to showing all of it |
+| `driftly set [ID] --wrap W\|auto --max-height H\|auto` | a note's wrap width and height cap in canvas units (48 to 4000); `auto` returns it to as wide as its longest line or to showing all of it up to 4000, past which it scrolls |
 | `driftly label TEXT [--id ID]` | a frame's title or an arrow's label, without typing in place; refuses a selection of several |
 | `driftly laser [on\|off]` | a red dot with a fading trail under the pointer |
 | `driftly lock` / `unlock` / `toggle lock` | annotations ignore the pointer; drawing commands still work and no longer dim the screen |
@@ -114,8 +114,14 @@ Several at once:
   all of them and no handles (a group moves, it is not reshaped or scaled).
 - A selected note has three handles: the right one sets its wrap width, the bottom one its
   height cap, the corner both. Double-click a handle to return what it sets to auto. A note
-  taller than its cap is cut there and fades out at the bottom; while you type in it, it shows
-  all of its text.
+  taller than its cap is cut there and stays cut while you type in it: it scrolls to keep the
+  cursor two rows inside, and fades out at the top when there is more above and at the bottom
+  when there is more below. The wheel or trackpad scrolls the note you are typing in while the
+  pointer is over it and no modifier is held; everywhere else, and over any other note, it pans
+  or zooms the canvas as usual, and a pan that slides onto the note keeps panning. Dragging a
+  selection past the top or bottom edge scrolls along. A note keeps where it was scrolled to
+  after typing ends, until driftwm restarts; one scrolled to its end stays at its end when its
+  text grows.
 - While annotations are locked these gestures go to driftwm as usual.
 
 Actions menu: a right-click on an annotation opens a small panel at the pointer with what can be
@@ -133,7 +139,8 @@ failed entry says why in a desktop notification. A right-click on open canvas, w
 or while typing goes on to driftwm and the window under it as before.
 
 While typing: Enter starts a new line in a note and finishes a title or label (Ctrl+Enter
-finishes a note); arrows, Home and End move, with Ctrl by word and with Shift selecting; Ctrl+A
+finishes a note); arrows, Home and End move, with Ctrl by word and with Shift selecting; Page Up
+and Page Down move by the height of a capped note; Ctrl+A
 selects all; Ctrl+C, Ctrl+X and Ctrl+V use the clipboard; a click in the text places the cursor
 and a drag selects. Your driftwm key bindings keep working. The focused application gets no keys
 until typing ends. A note made over a window attaches to it.
@@ -555,8 +562,8 @@ renamed to `NAME.json.unreadable-TIMESTAMP`, never overwritten.
 - A wrapped list item or quote line breaks its first row up to one indent earlier than its other
   rows.
 - A note's Markdown shows tables and images as source, and links do not react to clicks.
-- A note shows at most 8192 pixels of its height (and width); typing below that is not visible.
-- A note holds up to 4000 characters, a linked note up to 8192; a longer file cannot be linked
+- A note shows at most 8192 pixels of its width.
+- A note holds up to 4000 characters, a linked note up to 65536; a longer file cannot be linked
   and makes a linked note broken.
 - Linked files are found by the path they were linked with; two paths to one file are two links.
 - Nothing watches linked files; a change on disk shows at the next read.

@@ -183,7 +183,11 @@ The revision counts every change to the item list: each `set` and `patch`, and t
 the compositor makes itself, a dropped drag (`changed`) and committed text (`edited`), which carry
 the revision they produced. The daemon keeps a copy of the list the compositor holds
 (`driftly/crates/driftly/src/published.rs`): the first list goes as `set`, later ones as a
-`patch` against that copy, and nothing is sent when nothing changed. An event whose revision is
+`patch` against that copy, and nothing is sent when nothing changed. driftwm drops a command line
+longer than 1 MiB (`MAX_COMMAND_SIZE` in `src/ipc/mod.rs`, mirrored as `MAX_REQUEST` in
+`driftly-core` protocol), so a list or patch whose encoded line would pass it goes in parts
+instead: a `set` with the first items that fit, then `patch` puts of the rest, each carrying the
+order of everything sent so far, so the last one carries the whole order. An event whose revision is
 the copy's plus one is applied to the copy; one at or below it was already overwritten by a later
 list and is ignored; any other gap, and any refused patch, makes the next list go as `set`.
 
@@ -265,9 +269,15 @@ Ownership rules:
 
 Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `editing.rs`):
 
-- one cosmic-text `Editor` per note, and one per title or label while it is typed into, rastered
-  into a `MemoryRenderBuffer` at the decoration scale only when text, cursor, selection, wrap
-  width, height cap or typing state change
+- one cosmic-text `Editor` per note, and one per title or label once it has been typed into,
+  rastered into a `MemoryRenderBuffer` at the decoration scale only when text, cursor, selection,
+  wrap width, height cap, scroll offset or typing state change. A view lives as long as its item:
+  typing starts and ends on the same view (`TextView::begin` puts the cursor at the end, or on the
+  first row in the window when the end is scrolled out), and a new text from the daemon (a
+  refresh, an undo, any patch) is applied to it by `TextView::retext`, which keeps the lines that
+  the old and new text share at their start and end, with their shaping, and replaces only the
+  lines between. A change of font size, scale, theme or grammar readiness builds a new view and
+  carries the scroll over
 - keys reach it through `annotation_key` in the keyboard filter; a key your driftwm config binds
   is left alone, modifier keys pass through, everything else is intercepted, so the focused
   application sees nothing and keyboard focus never moves
@@ -280,11 +290,15 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
   `Texts::view` never rebuilds a view that is typed into, so the typed text wins when typing ends.
   That is why typing starts only from the daemon (`edit`), which reads a linked note first
 - a note's raster is at most 8192 physical pixels high and wide (`MAX_RASTER` in `editor.rs`),
-  typed into or not, so a long note never asks for a texture the GPU refuses
+  typed into or not, so a long note never asks for a texture the GPU refuses; a note's window
+  (below) is clamped to fit it
 - code blocks are found once per text by `code::blocks` (`src/driftly/annotations/code.rs`): each
   block's fence lines, the byte range of every body line without its quote or list prefix, and its
   language. Painting, the panel and code editing all read this one list
-- code is colored on every text change (not on cursor moves) by syntect
+- code is colored on every text change (not on cursor moves) by syntect, through a per-view
+  `highlight::Cache` keyed by theme, language, readiness and the block's body lines: a text change
+  colors again only the blocks whose lines changed (syntect's state runs through a whole block,
+  so a block is the unit), and a block no longer in the text is dropped
   (`src/driftly/annotations/highlight.rs`, pure-Rust regex, bundled grammars and themes), each
   body line's colors set as cosmic-text attribute spans; the grammars load once on a worker thread
   at startup and code draws in the theme's foreground until they land, then the view rebuilds
@@ -359,11 +373,36 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
   no shift. Known limit: the first row of a hanging line also wraps at the narrower width, so it can
   break up to one indent early. Up and Down move by glyph index in cosmic-text 0.19, not by x, so
   the shift does not change them
-- a `max_height` cuts the frame there unless the note is being typed in; the raster stops at the
-  cut and its last one and a half rows fade out (all four channels, the buffer is premultiplied).
-  Query bounds, hits, arrow ends and the selection outline all come from that frame. The wrap
-  width, the cap and the typing state are part of the raster's cache key, and a change of wrap or
-  cap only lays the view out again, without reshaping
+- a note shows a window of its text: `max_height`, or `MAX_NOTE` (4000) when it is auto, cuts the
+  frame there, typed into or not. The window is cosmic-text's own: the buffer height is the
+  window (`TextView::window_px`, constant for a fit and scale, since a height change lays out
+  every line again) and the offset is `Buffer::set_scroll`, so `layout_runs` yields only the rows
+  in the window and drawing, marks, code panels, `hit` and Page Up/Down all work in window
+  coordinates; rows outside it are neither drawn nor clickable. `lay_out` shapes with
+  `prune = false` (pruning drops the shaping of every line outside the window) and lays every
+  line out itself, so the full height and width come from the cached layouts, not from
+  `layout_runs`. It runs once per change (`laid`); the hang pass relays only the lines whose layout
+  was dropped (an edit, new attributes, a changed hang column, a new buffer width) and reads the
+  shift of the others from their cached first row. The raster is the window: the top fades when
+  there is more above, the bottom when there is more below (one and a half rows, all four
+  channels, the buffer is premultiplied). Query bounds, hits, arrow ends and the selection
+  outline all come from that frame. The wrap width, the cap, the window, the offset and the
+  typing state are part of the raster's cache key, and a change of wrap or cap only lays the view
+  out again, without reshaping
+- the scroll offset lives in the view, in canvas units, runtime only. Keys, edits and paste keep
+  the cursor row two rows inside the window (`follow`); a click or drag scrolls only as far as the
+  cursor row needs to be inside it, and a drag
+  past the top or bottom edge scrolls one row per 16 ms tick on a calloop timer
+  (`Editing::drag`) while the button is held. A text that shrinks clamps the offset; a view
+  scrolled to its end (`bottom`) stays at the end when the text grows. Moving the cursor into or
+  out of a block that reveals or folds (front matter, code fences, Markdown marks) changes the
+  height of rows above the window, so `reveal` keeps one line still across it (`anchor`): the
+  cursor line when it is in the window, else the first line in view
+- the wheel and trackpad reach a note through `annotation_scroll`, called in `on_pointer_axis`
+  after the context is resolved: it takes the scroll only while a note is typed in, the pointer
+  is over it, no modifier is held, no pan began within the last 150 ms (`recent_pan`) and the text
+  is taller than the window; a finger scroll moves it as far as it would pan the canvas, a wheel
+  notch three rows. Everything else reaches the canvas bindings as before
 - a selected note that is not being typed in has three handles from `edit::note_handles` on its
   drawn frame: right sets `wrap`, bottom sets `max_height`, the corner both (`edit::reshape`
   measures from the note's corner). A drag ends in one `changed` event, one undo step. A
@@ -465,7 +504,7 @@ Small hook calls in upstream files; everything else is in new files under `src/d
 | `src/ipc/mod.rs` | route `Annotate` to `annotations::ipc::serve`; report a closed connection; `write_reply` and `write_line` made `pub(crate)` |
 | `src/ipc/client.rs` | print the new response |
 | `src/render/mod.rs` | compile shaders; push attached items before each window, and before each stand-in's chrome; the `above` and `below` buckets and the blur prefix |
-| `src/input/pointer.rs` | `annotation_button` first in `on_pointer_button` |
+| `src/input/pointer.rs` | `annotation_button` first in `on_pointer_button`; `annotation_scroll` in `on_pointer_axis` once `recent_pan` and the context are known |
 | `src/input/keyboard.rs` | `annotation_key` in the key filter (Escape and Enter during a pick, every key while typing or while the actions menu is open) |
 | `src/text.rs` | `with_text_engine`; the three buffer setters in `shape_line` without the font system argument, as cosmic-text 0.19 takes them |
 | `src/handlers/mod.rs` | `send_selection` for text copied out of a note; a foreign-toplevel `activate` (rofi's window switcher, a taskbar) goes through `activate_window_on_active_output`, which reveals the window on the pointer's output unless it is pinned or fullscreen, where it stays output-local |
@@ -499,7 +538,7 @@ Small hook calls in upstream files; everything else is in new files under `src/d
     in flight, so a hung network share parks only its own thread and its own notes
   - a check compares the file's modified time, size and inode with the stamp of the last read or
     write and reads only when one differs; a file that is not UTF-8, not a regular file or longer
-    than `MAX_FILE_TEXT` (8192 characters) is broken and not read (`Fault::Unusable`; a file that
+    than `MAX_FILE_TEXT` (65536 characters) is broken and not read (`Fault::Unusable`; a file that
     is gone is `Fault::Missing`). A write runs the same checks on the file before replacing it,
     so a file that changed into one the daemon cannot hold is never overwritten. One trailing
     newline is taken off on reading and put back on writing

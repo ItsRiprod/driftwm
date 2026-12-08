@@ -576,7 +576,7 @@ mod tests {
         assert!(links.unsaved().is_empty(), "the stale text is dropped");
         assert_eq!(
             links.broken(&path),
-            Some("the file is longer than 8192 characters")
+            Some(format!("the file is longer than {MAX_FILE_TEXT} characters").as_str())
         );
         assert_eq!(links.write(&path, "again".into()), None);
         assert!(links.unsaved().is_empty());

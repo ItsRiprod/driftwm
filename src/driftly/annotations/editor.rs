@@ -467,6 +467,7 @@ pub struct TextView {
     widest: f32,
     laid: bool,
     offset: f64,
+    bottom: bool,
     highlights: Cache,
     ground: Ground,
     panels: Vec<Panel>,
@@ -532,6 +533,7 @@ impl TextView {
                 widest: 0.0,
                 laid: false,
                 offset: 0.0,
+                bottom: false,
                 highlights: Cache::default(),
                 ground: Ground {
                     ink: [u8::MAX; 4],
@@ -594,10 +596,39 @@ impl TextView {
             self.editor.set_selection(Selection::None);
         }
         let line = self.cursor_line().filter(|_| editing);
-        if line != self.revealed {
-            self.revealed = line;
-            self.laid_out_again();
+        if line == self.revealed {
+            return;
         }
+        let anchor = self.anchor();
+        self.revealed = line;
+        self.laid_out_again();
+        if let Some((line, from)) = anchor
+            && self.lay_out().is_some()
+            && let Some(top) = self.tops.get(line).copied()
+        {
+            self.scrolled_to(top - from);
+        }
+    }
+
+    fn anchor(&self) -> Option<(usize, f32)> {
+        if !self.laid {
+            return None;
+        }
+        let at = self.scrolled();
+        let visible = |line: usize| {
+            self.tops
+                .get(line)
+                .is_some_and(|top| *top >= at && *top < at + self.window_px())
+        };
+        let cursor = self.editor.cursor().line;
+        let line = match visible(cursor) {
+            true => cursor,
+            false => self
+                .tops
+                .partition_point(|top| *top <= at)
+                .saturating_sub(1),
+        };
+        Some((line, self.tops.get(line)? - at))
     }
 
     fn fit(&mut self, fit: Fit) {
@@ -650,16 +681,15 @@ impl TextView {
                     (hangs, tops, widest)
                 })
             })?;
-            let scale = self.scale as f32;
-            let span = |content: f32| (content - window).max(0.0);
-            let (before, after) = (span(self.content()), span(tops.last().copied().unwrap_or(0.0)));
-            let at = self.offset as f32 * scale;
-            let stuck = before > 0.0 && at >= before - 0.5;
-            self.offset = f64::from(if stuck { after } else { at.min(after) } / scale);
             (self.hangs, self.tops, self.widest) = (hangs, tops, widest);
             self.laid = true;
+            let at = match self.bottom {
+                true => f32::MAX,
+                false => self.scrolled(),
+            };
+            self.scrolled_to(at);
         }
-        let at = (self.offset * f64::from(self.scale)) as f32;
+        let at = self.scrolled();
         let editor = &mut self.editor;
         driftwm::text::with_text_engine(|fs, _| {
             editor.with_buffer_mut(|buffer| {
@@ -687,9 +717,15 @@ impl TextView {
         .flatten()
     }
 
+    fn scrolled(&self) -> f32 {
+        (self.offset * f64::from(self.scale)) as f32
+    }
+
     fn scrolled_to(&mut self, at: f32) -> bool {
         let max = (self.content() - self.window_px()).max(0.0);
-        let offset = f64::from(at.clamp(0.0, max) / self.scale as f32);
+        let at = at.clamp(0.0, max);
+        self.bottom = max > 0.0 && at >= max - 0.5;
+        let offset = f64::from(at / self.scale as f32);
         let moved = offset != self.offset;
         if moved {
             self.offset = offset;
@@ -703,7 +739,8 @@ impl TextView {
             return;
         };
         let margin = margin * line_height;
-        let at = (self.offset as f32 * self.scale as f32)
+        let at = self
+            .scrolled()
             .max(bottom + margin - self.window_px())
             .min(top - margin);
         self.scrolled_to(at);
@@ -719,7 +756,7 @@ impl TextView {
         let Some((top, bottom, _)) = self.cursor_rows() else {
             return;
         };
-        let at = self.offset as f32 * self.scale as f32;
+        let at = self.scrolled();
         if top < at || bottom > at + self.window_px() {
             let first = self.editor.with_buffer(|buffer| buffer.hit(0.0, 0.0));
             if let Some(first) = first {
@@ -925,9 +962,11 @@ impl TextView {
                 .take_while(|(line, new)| same(line, new))
                 .count();
             let defaults = Attrs::new().family(Family::SansSerif);
-            let fresh = lines[start..lines.len() - end].iter().map(|(text, ending)| {
-                BufferLine::new(*text, *ending, AttrsList::new(&defaults), Shaping::Advanced)
-            });
+            let fresh = lines[start..lines.len() - end]
+                .iter()
+                .map(|(text, ending)| {
+                    BufferLine::new(*text, *ending, AttrsList::new(&defaults), Shaping::Advanced)
+                });
             let old = buffer.lines.len();
             buffer.lines.splice(start..old - end, fresh);
         });
@@ -1061,7 +1100,9 @@ impl TextView {
 
     fn measure(&mut self) -> Option<(f32, f32)> {
         self.lay_out()?;
-        let line = self.editor.with_buffer(|buffer| buffer.metrics().line_height);
+        let line = self
+            .editor
+            .with_buffer(|buffer| buffer.metrics().line_height);
         Some((self.right().max(2.0), self.content().max(line)))
     }
 
@@ -1204,7 +1245,14 @@ impl TextView {
             });
             if above || below {
                 let span = editor.with_buffer(|buffer| buffer.metrics().line_height) * FADE_ROWS;
-                fade(&mut pixels, width, height, span.round() as i32, above, below);
+                fade(
+                    &mut pixels,
+                    width,
+                    height,
+                    span.round() as i32,
+                    above,
+                    below,
+                );
             }
             MemoryRenderBuffer::from_slice(
                 &pixels,
@@ -1254,9 +1302,12 @@ impl Texts {
             Some(_) if editing => {}
             Some((false, true)) => self.views.get_mut(&id)?.retext(source),
             _ => {
-                let offset = self.views.get(&id).map_or(0.0, |view| view.offset);
+                let scroll = self
+                    .views
+                    .get(&id)
+                    .map_or((0.0, false), |view| (view.offset, view.bottom));
                 let mut view = TextView::new(source)?;
-                view.offset = offset;
+                (view.offset, view.bottom) = scroll;
                 self.views.insert(id, view);
             }
         }
@@ -1272,5 +1323,50 @@ impl Texts {
 
     pub fn retain(&mut self, keep: impl Fn(Id) -> bool) {
         self.views.retain(|id, _| keep(*id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unshaped(view: &TextView) -> Vec<usize> {
+        view.editor.with_buffer(|buffer| {
+            buffer
+                .lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.shape_opt().is_none())
+                .map(|(index, _)| index)
+                .collect()
+        })
+    }
+
+    #[test]
+    fn an_incremental_update_reshapes_only_the_changed_lines() {
+        crate::tests::fonts();
+        let mut texts = Texts::default();
+        let typeset = Typeset {
+            kind: TextKind::Markdown,
+            fit: Fit::default(),
+        };
+        let shown = |texts: &mut Texts, text: &str| {
+            let view = texts.view(1, text, &typeset, 16.0, 1, false).unwrap();
+            let fresh = unshaped(view);
+            view.extent();
+            assert_eq!(view.text(), text);
+            fresh
+        };
+        let before = (0..20)
+            .map(|row| format!("row {row}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(shown(&mut texts, &before).len(), 20);
+        let retyped = before.replace("row 7", "row seven");
+        assert_eq!(shown(&mut texts, &retyped), [7]);
+        let grown = retyped.replace("row 12", "row 12\nnew\nrows");
+        assert_eq!(shown(&mut texts, &grown), [13, 14]);
+        let shrunk = grown.replace("row 3\nrow 4\n", "");
+        assert_eq!(shown(&mut texts, &shrunk), Vec::<usize>::new());
     }
 }

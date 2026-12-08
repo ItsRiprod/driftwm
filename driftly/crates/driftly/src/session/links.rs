@@ -941,11 +941,17 @@ mod tests {
         let objects = vec![note(1, "old", Some(&path)), note(2, "plain", None)];
         assert_eq!(
             refuse(&links, &objects, 1, "edit"),
-            Err("cannot edit: the file is longer than 8192 characters".to_string())
+            Err(format!(
+                "cannot edit: the file is longer than {} characters",
+                driftly_core::model::MAX_FILE_TEXT
+            ))
         );
         assert_eq!(
             refuse(&links, &objects, 1, "tick a box"),
-            Err("cannot tick a box: the file is longer than 8192 characters".to_string())
+            Err(format!(
+                "cannot tick a box: the file is longer than {} characters",
+                driftly_core::model::MAX_FILE_TEXT
+            ))
         );
         assert_eq!(refuse(&links, &objects, 2, "edit"), Ok(()));
         let mut missing = Links::default();
