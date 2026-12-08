@@ -58,24 +58,24 @@ fn fitted(area: &Rect, size: [f64; 2]) -> [f64; 2] {
     [size[0].min(area.w.floor()), size[1].min(area.h.floor())]
 }
 
-pub fn free_spot(area: &Rect, window: &Rect, taken: &[Rect], gap: f64) -> Rect {
-    if inside(area, window) && taken.iter().all(|rect| apart(window, rect, gap)) {
-        return *window;
-    }
-    let [w, h] = fitted(area, [window.w, window.h]);
-    let middle = center(area);
-    let mut xs = vec![area.x, area.right() - w, middle[0] - w / 2.0];
-    let mut ys = vec![area.y, area.bottom() - h, middle[1] - h / 2.0];
+pub fn nearest_free(
+    area: &Rect,
+    [w, h]: [f64; 2],
+    taken: &[Rect],
+    gap: f64,
+    toward: Point,
+) -> Option<Rect> {
+    let mut xs = vec![area.x, area.right() - w, toward[0] - w / 2.0];
+    let mut ys = vec![area.y, area.bottom() - h, toward[1] - h / 2.0];
     for rect in taken {
         xs.extend([rect.right() + gap, rect.x - gap - w, rect.x]);
         ys.extend([rect.bottom() + gap, rect.y - gap - h, rect.y]);
     }
     let away = |rect: &Rect| {
         let c = center(rect);
-        (c[0] - middle[0]).hypot(c[1] - middle[1])
+        (c[0] - toward[0]).hypot(c[1] - toward[1])
     };
-    let best = xs
-        .iter()
+    xs.iter()
         .flat_map(|x| {
             ys.iter()
                 .map(move |y| Rect::new(x.round(), y.round(), w, h))
@@ -86,8 +86,16 @@ pub fn free_spot(area: &Rect, window: &Rect, taken: &[Rect], gap: f64) -> Rect {
                 .total_cmp(&away(b))
                 .then(a.y.total_cmp(&b.y))
                 .then(a.x.total_cmp(&b.x))
-        });
-    best.unwrap_or_else(|| {
+        })
+}
+
+pub fn free_spot(area: &Rect, window: &Rect, taken: &[Rect], gap: f64) -> Rect {
+    if inside(area, window) && taken.iter().all(|rect| apart(window, rect, gap)) {
+        return *window;
+    }
+    let [w, h] = fitted(area, [window.w, window.h]);
+    let middle = center(area);
+    nearest_free(area, [w, h], taken, gap, middle).unwrap_or_else(|| {
         let offset = CASCADE * taken.len() as f64;
         let x = (middle[0] - w / 2.0 + offset)
             .min(area.right() - w)
@@ -378,6 +386,41 @@ mod tests {
         assert!(
             inside(&area, &last),
             "the cascade stays in the frame: {last:?}"
+        );
+    }
+
+    #[test]
+    fn the_nearest_free_spot_is_the_one_closest_to_the_point_it_aims_at() {
+        let area = Rect::new(0.0, 0.0, 1000.0, 600.0);
+        assert_eq!(
+            nearest_free(&area, [200.0, 100.0], &[], 10.0, [500.0, 300.0]),
+            Some(Rect::new(400.0, 250.0, 200.0, 100.0)),
+            "with nothing in the way it is centered on the point"
+        );
+        assert_eq!(
+            nearest_free(&area, [200.0, 100.0], &[], 10.0, [20.0, 20.0]),
+            Some(Rect::new(0.0, 0.0, 200.0, 100.0)),
+            "near an edge it stays inside the area"
+        );
+        let taken = [Rect::new(300.0, 200.0, 300.0, 200.0)];
+        assert_eq!(
+            nearest_free(&area, [200.0, 100.0], &taken, 10.0, [580.0, 300.0]),
+            Some(Rect::new(610.0, 250.0, 200.0, 100.0)),
+            "a window under the point pushes it flush beside the nearer side"
+        );
+    }
+
+    #[test]
+    fn nothing_is_free_for_a_window_bigger_than_the_area() {
+        let area = Rect::new(0.0, 0.0, 1000.0, 600.0);
+        assert_eq!(
+            nearest_free(&area, [1200.0, 300.0], &[], 10.0, [500.0, 300.0]),
+            None
+        );
+        assert_eq!(
+            nearest_free(&area, [400.0, 300.0], &[area], 10.0, [500.0, 300.0]),
+            None,
+            "nor in an area that is already full"
         );
     }
 

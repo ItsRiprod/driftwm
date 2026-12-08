@@ -45,7 +45,7 @@ Where a new window opens when no window rule positions it:
 
 - `"auto"` — docked beside the focused window, or the nearest one in view; falls back to "center" when nothing fits or after you clear focus by clicking empty canvas
 - `"center"` — at the focus_placement point; the camera follows it
-- `"cursor"` — centered on the cursor, kept inside the usable area; the camera stays put unless zoom.reset_on_new_window zooms it
+- `"cursor"` — centered on the cursor, kept inside the usable area and slid to the nearest spot where it covers no other window (inside the whiteboard frame under the cursor when it fits there); the camera stays put unless zoom.reset_on_new_window zooms it
 
 ### `autostart`
 

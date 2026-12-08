@@ -144,7 +144,6 @@ impl DriftWm {
             window,
             root,
             applied,
-            pending.anchor.as_ref(),
             has_size && adopted_sid.is_none() && !hidden_for_adopt,
         );
         let forced_size = applied
@@ -501,6 +500,7 @@ impl DriftWm {
                 && matches!(self.config.window_placement, WindowPlacement::Cursor)
             {
                 self.cursor_placement_pos(size, chrome)
+                    .map(|pos| self.opening_spot(window, pos, size, chrome))
             } else {
                 None
             };

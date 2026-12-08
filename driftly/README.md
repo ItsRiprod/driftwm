@@ -269,10 +269,13 @@ means that number). Frame keys work with the board hidden or locked, and only mo
 monitor. A window is in a frame when more than half of it is inside.
 
 Frames tile on their own (`auto_tile`, on by default), and the compositor does it, so a window
-never shows anywhere but in its place. A window that opens while the focused window is in a frame
-takes half of that window's space, split across its longer side: it is told that size before it is
-first shown, and the view stays where it is. A window that keeps its own size sits in the middle of
-its half. When a window in a frame closes or is sent away, the windows that exactly border one of
+never shows anywhere but in its place. A window that opens while the pointer is over a window in a
+frame takes half of that window's space, split across its longer side: it is told that size before
+it is first shown, and the view stays where it is. The window under the pointer counts, not the
+focused one, and a window being dragged is never split. A window that keeps its own size sits in
+the middle of its half. With `window_placement = "cursor"`, a window that splits nothing opens at
+the pointer and slides to the nearest spot where it covers no other window, inside the frame under
+the pointer when it fits there. When a window in a frame closes or is sent away, the windows that exactly border one of
 its sides grow into the hole; the window it was split from is preferred. Dialogs (a window with a
 parent, or of a fixed size), widgets, placeholders, pinned and fullscreen windows are never tiled,
 and neither is a window whose window rule sets its `position`.

@@ -1,3 +1,5 @@
+mod opening;
+
 use std::collections::HashMap;
 
 use driftly_core::model::{Id, Rect, Shape};
@@ -6,12 +8,11 @@ use driftly_core::tiling::{self, Direction};
 use smithay::desktop::Window;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ObjectId;
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Point, Size};
+use smithay::utils::{Logical, Point, Size};
 use smithay::wayland::seat::WaylandFocus;
 
 use crate::state::{DriftWm, StageWindow, resize_constraints};
-use driftwm::config::AppliedWindowRule;
+use driftwm::canvas::Chrome;
 use driftwm::stage::ElementId;
 use driftwm::window_ext::{WindowExt, is_dialog};
 
@@ -47,6 +48,21 @@ fn area(rect: &Rect) -> f64 {
     rect.w * rect.h
 }
 
+fn frame_rect(chrome: Chrome, loc: Point<i32, Logical>, size: Size<i32, Logical>) -> Rect {
+    let at = chrome.frame_loc(loc);
+    let size = chrome.frame_size(size);
+    Rect::new(
+        f64::from(at.x),
+        f64::from(at.y),
+        f64::from(size.w),
+        f64::from(size.h),
+    )
+}
+
+fn content_at(chrome: Chrome, rect: &Rect) -> Point<i32, Logical> {
+    chrome.content_loc(Point::from((rect.x.round() as i32, rect.y.round() as i32)))
+}
+
 impl DriftWm {
     fn tile_frames(&self) -> Vec<Rect> {
         self.annotations
@@ -73,16 +89,32 @@ impl DriftWm {
         }
     }
 
-    fn tile_frame_of(&self, rect: &Rect) -> Option<Rect> {
+    fn smallest_frame(&self, holds: impl Fn(&Rect) -> bool) -> Option<Rect> {
         self.tile_frames()
             .into_iter()
-            .filter(|frame| tiling::majority(frame, rect))
+            .filter(|frame| holds(frame))
             .min_by(|a, b| area(a).total_cmp(&area(b)))
+    }
+
+    fn tile_frame_of(&self, rect: &Rect) -> Option<Rect> {
+        self.smallest_frame(|frame| tiling::majority(frame, rect))
+    }
+
+    fn tile_frame_at(&self, at: Point<f64, Logical>) -> Option<Rect> {
+        self.smallest_frame(|frame| frame.contains([at.x, at.y]))
     }
 
     fn tile_inner(&self, rect: &Rect) -> Rect {
         let pad = self.tiling.padding.min(rect.w / 4.0).min(rect.h / 4.0);
         rect.inflate(-pad, -pad)
+    }
+
+    fn tile_area(&self, frame: Option<Rect>, view: Rect) -> (Rect, Rect) {
+        let gap = self.tiling.gap;
+        match frame {
+            Some(frame) => (self.tile_inner(&frame), frame),
+            None => (view.inflate(-gap, -gap), view),
+        }
     }
 
     fn tile_placed(&self, element: &StageWindow) -> bool {
@@ -104,14 +136,10 @@ impl DriftWm {
     }
 
     fn tile_rect(&self, element: &StageWindow) -> Option<Rect> {
-        let chrome = self.element_chrome(element);
-        let at = chrome.frame_loc(self.stage.position_of(element)?);
-        let size = chrome.frame_size(self.requested_element_size(element));
-        Some(Rect::new(
-            f64::from(at.x),
-            f64::from(at.y),
-            f64::from(size.w),
-            f64::from(size.h),
+        Some(frame_rect(
+            self.element_chrome(element),
+            self.stage.position_of(element)?,
+            self.requested_element_size(element),
         ))
     }
 
@@ -120,7 +148,7 @@ impl DriftWm {
         self.tiling.opening.get(&surface.id()).copied()
     }
 
-    fn tile_members(&self, frame: &Rect, except: Option<u64>) -> Vec<(u64, Rect, bool)> {
+    fn tile_occupied(&self, except: Option<u64>) -> Vec<(u64, Rect, bool)> {
         self.stage
             .windows()
             .filter(|element| !element.is_widget())
@@ -134,7 +162,14 @@ impl DriftWm {
                 }
                 Some((id, self.tile_rect(element)?, self.tiles(element)))
             })
-            .filter(|(id, rect, _)| Some(*id) != except && tiling::majority(frame, rect))
+            .filter(|(id, ..)| Some(*id) != except)
+            .collect()
+    }
+
+    fn tile_members(&self, frame: &Rect, except: Option<u64>) -> Vec<(u64, Rect, bool)> {
+        self.tile_occupied(except)
+            .into_iter()
+            .filter(|(_, rect, _)| tiling::majority(frame, rect))
             .collect()
     }
 
@@ -157,7 +192,7 @@ impl DriftWm {
         let frame = Size::from((rect.w.round() as i32, rect.h.round() as i32));
         let wanted = chrome.content_size(frame);
         let size = resize_constraints(&element, chrome).clamp(wanted.w, wanted.h);
-        let loc = chrome.content_loc(Point::from((rect.x.round() as i32, rect.y.round() as i32)));
+        let loc = content_at(chrome, rect);
         self.resize_element_to(&element, Size::from(size), loc, false, None);
         if let StageWindow::Client(window) = &element {
             self.pointer_follows(window);
@@ -190,72 +225,6 @@ impl DriftWm {
         let others = self.tiles_in(&frame, Some(id));
         let grown = tiling::heirs(rect, &others, partner, self.tiling.gap);
         self.tile_all(&grown);
-    }
-
-    fn tile_claim(
-        &mut self,
-        window: &Window,
-        root: &WlSurface,
-        rule: Option<&AppliedWindowRule>,
-        anchor: Option<&StageWindow>,
-    ) -> Option<Rect> {
-        if !self.tiling.auto
-            || is_dialog(window)
-            || self.stage.is_fullscreen(window)
-            || self.stage.is_fit(window)
-            || self.pending_fullscreen.contains_key(root)
-            || self.pending_fit.contains(root)
-            || rule.is_some_and(|rule| {
-                rule.widget.is_some()
-                    || rule.pinned_to_screen
-                    || rule.position.is_some()
-                    || rule.fullscreen == Some(true)
-            })
-        {
-            return None;
-        }
-        let anchor = anchor?;
-        if !self.tiles(anchor) {
-            return None;
-        }
-        let slot = self.tile_rect(anchor)?;
-        self.tile_frame_of(&slot)?;
-        let anchor = self.stage.id_of(anchor)?.0;
-        let id = self.stage.id_of(window)?.0;
-        Some(self.tile_pair(anchor, &slot, id))
-    }
-
-    pub(crate) fn tile_opening(
-        &mut self,
-        window: &Window,
-        root: &WlSurface,
-        rule: Option<AppliedWindowRule>,
-        anchor: Option<&StageWindow>,
-        placing: bool,
-    ) -> (Option<AppliedWindowRule>, bool) {
-        let slot = match self.tiling.opening.remove(&root.id()) {
-            Some(slot) if placing => slot,
-            Some(slot) => {
-                if let Some(id) = self.stage.id_of(window) {
-                    self.tile_vacate(id.0, &slot);
-                }
-                return (rule, false);
-            }
-            None if placing => {
-                let Some(slot) = self.tile_claim(window, root, rule.as_ref(), anchor) else {
-                    return (rule, false);
-                };
-                self.tiling.opening.insert(root.id(), slot);
-                slot
-            }
-            None => return (rule, false),
-        };
-        let at = Point::from((slot.x.round() as i32, slot.y.round() as i32));
-        let size = Size::from((slot.w.round() as i32, slot.h.round() as i32));
-        let mut rule = rule.unwrap_or_default();
-        rule.size = Some((size.w, size.h));
-        rule.position = Some(driftwm::canvas::internal_to_rule(at, size));
-        (Some(rule), true)
     }
 
     pub(crate) fn tile_closing(&mut self, window: &Window, fullscreen: bool) {
@@ -330,13 +299,9 @@ impl DriftWm {
             .ok_or("no window that can move is focused")?;
         let output = self.active_output().ok_or("driftwm has no output")?;
         let (_, view, zoom) = self.annotation_area(&output);
-        let gap = self.tiling.gap;
-        let (area, scope) = match self.tile_frame_of(&from) {
-            Some(frame) => (self.tile_inner(&frame), frame),
-            None => (view.inflate(-gap, -gap), view),
-        };
+        let (area, scope) = self.tile_area(self.tile_frame_of(&from), view);
         let others = self.tiles_in(&scope, Some(window));
-        let (rect, rest) = tiling::shove(&area, &from, &others, direction, gap, zoom);
+        let (rect, rest) = tiling::shove(&area, &from, &others, direction, self.tiling.gap, zoom);
         self.tile_to(window, &rect);
         self.tile_all(&rest);
         Ok(Response::Shoved {

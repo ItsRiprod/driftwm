@@ -30,7 +30,7 @@ reference, at any z position.
 | `driftly-core` | Rust | `driftly/crates/driftly-core` in this repo, no smithay | item model, IPC types, anchor resolution, connector routing, hit-testing, reveal timing, the tiling geometry (`tiling`); text measurement is passed in by the caller |
 | `driftly-config` | Rust | `driftly/crates/driftly-config` in this repo, no smithay | evaluates `driftly.lua` (mlua, Lua 5.4 vendored), the `dl` API and the built-in `driftly.whiteboard` and `driftly.frames` modules |
 | annotation glue (bin crate) | Rust | the compositor (`src/driftly/annotations`, `src/driftly/render.rs`, `src/driftly/shaders`) | render elements, text layout, input hit-testing and grabs, keyboard intercept for note editing, pick sessions, IPC dispatch, effects |
-| tiling glue (bin crate) | Rust | the compositor (`src/driftly/tiling.rs`) | where windows sit inside a frame: a new window's half, the hole a closed one leaves, send, shove and grid |
+| tiling glue (bin crate) | Rust | the compositor (`src/driftly/tiling/`) | where windows sit inside a frame: the hole a closed one leaves, send, shove and grid (`mod.rs`); where a new window opens: the half of the window under the pointer, or the free spot nearest the pointer (`opening.rs`) |
 | config glue (lib and bin crate) | Rust | the compositor (`src/driftly/config.rs`, `src/driftly/config_watch.rs`) | turns `driftly.lua` into driftwm's config, hot reload |
 | `driftly` | Rust | `driftly/crates/driftly` in this repo | board, persistence, undo, selection, pen, whiteboard settings, CLI |
 
@@ -202,22 +202,33 @@ Stand-ins (`src/driftly/annotations/standins.rs`, served from `ipc.rs`):
 - marks attached to a stand-in are pushed before its chrome in `compose_frame`; pick candidates,
   arrow ends and arrow routing see stand-ins like windows
 
-Tiling (`src/driftly/tiling.rs`, geometry in `driftly_core::tiling`):
+Tiling (`src/driftly/tiling/`, geometry in `driftly_core::tiling`):
 
 - a window is in a frame when more than half of its visual frame is inside; of several frames the
   smallest wins. A window's rectangle is its position plus the size last asked of it
   (`requested_element_size`), so a second change made before the client repaints starts from the
   first one's result
-- opening: at a window's first sized commit `tile_opening` runs right after its window rules are
-  resolved. When the window that had the focus at `new_toplevel` (`MapPending::anchor`, passed in by
-  `place_if_pending`) tiles and is in a frame, that window is resized to one half and the new one is given the other as a window
-  rule `size` and `position` laid over its own rule. driftwm's rule path does the rest: it
-  configures the size, waits for the next commit and maps the window centered on the half, so the
-  window is never drawn at another place or size. The half is kept in `opening` between the two
-  commits. A tiled window is raised and focused without `navigate_to_window`, so camera and zoom
-  stay
+- opening (`opening.rs`): at a window's first sized commit `tile_opening` runs right after its
+  window rules are resolved. When the window under the pointer (`hovered`: the topmost canvas
+  element at the cursor through `topmost_under` and `shows_at`, skipping the window being placed)
+  tiles and is in a frame, that window is resized to one half and the new one is given the other
+  as a window rule `size` and `position` laid over its own rule. driftwm's rule path does the
+  rest: it configures the size, waits for the next commit and maps the window centered on the
+  half, so the window is never drawn at another place or size. The half is kept in `opening`
+  between the two commits. A tiled window is raised and focused without `navigate_to_window`, so
+  camera and zoom stay. The focus at `new_toplevel` (`MapPending::anchor`) plays no part: it stays
+  upstream's, for auto placement and the fullscreen tuck
+- nothing is hovered while the session is locked, while `pointer_over` is not `Canvas` (a pinned
+  window or a screen layer is under the pointer), or when the window under the pointer is under
+  an interactive move or resize
 - not tiled on opening: a dialog, a widget, a window adopted into a stand-in, a fullscreen, fit or
   pinned one, and a window whose rule sets `position`
+- spot on opening: with `window_placement = "cursor"` a window that does not split goes through
+  `opening_spot` from `canvas_spawn`'s cursor branch, so rule positions, parents and the
+  fullscreen tuck keep their precedence. The area is the frame under the cursor, then the usable
+  view (`tile_area`, the same frame-or-view area a shove uses); the obstacles are every placed
+  window and reserved half (`tile_occupied`); `nearest_free` picks the free spot nearest the
+  cursor without resizing, and when no area has one the window stays at the cursor
 - closing: `tile_closing` in `toplevel_destroyed`, after the suspend conversion returned (a window
   that becomes a stand-in keeps its place) and before the window leaves the stage. The windows
   that border the closed one grow into it (`heirs`), the one it was split from first. A window
@@ -431,7 +442,7 @@ Drawing notes from slice 2:
 ### Hooks in driftwm
 
 Small hook calls in upstream files; everything else is in new files under `src/driftly/`
-(`activation.rs`, `annotations/`, `render.rs`, `tiling.rs`, three shaders in `shaders/`,
+(`activation.rs`, `annotations/`, `render.rs`, `tiling/`, three shaders in `shaders/`,
 `config.rs`, `config_watch.rs`, `virtual_pointer.rs`, and `tests/activation.rs`,
 `tests/annotations.rs`, `tests/tiling.rs`, `tests/focus_warp.rs` and `tests/virtual_pointer.rs`).
 
@@ -448,7 +459,7 @@ Small hook calls in upstream files; everything else is in new files under `src/d
 | `src/config/toml.rs` | the default config path is `driftly.lua`, after `--config` and `DRIFTWM_CONFIG` |
 | `src/state/reload.rs` | a reload goes through `Config::reload_from`, which keeps the running config when the file is missing or broken |
 | `src/state/mod.rs`, `src/state/init.rs` | the `annotations` and `tiling` fields |
-| `src/state/map_pending.rs` | `tile_opening` in `place_if_pending` after the window rules are resolved; `tiled` joins the cases that raise and focus without `navigate_to_window` |
+| `src/state/map_pending.rs` | `tile_opening` in `place_if_pending` after the window rules are resolved; `tiled` joins the cases that raise and focus without `navigate_to_window`; in `canvas_spawn` the cursor branch's position goes through `opening_spot` |
 | `src/handlers/xdg_shell.rs` | `tile_closing` in `toplevel_destroyed` |
 | `src/ipc/protocol.rs` | `Request::Annotate`, `Response::Annotations` |
 | `src/ipc/mod.rs` | route `Annotate` to `annotations::ipc::serve`; report a closed connection; `write_reply` and `write_line` made `pub(crate)` |
