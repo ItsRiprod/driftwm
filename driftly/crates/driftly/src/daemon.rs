@@ -1,10 +1,11 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant};
 
 use driftly_core::protocol::Event;
 
@@ -16,6 +17,8 @@ use crate::session::Session;
 const AUTOSAVE: Duration = Duration::from_millis(300);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_COMMAND: u64 = 1 << 20;
+const FLUSH: Duration = Duration::from_secs(3);
+const SETTLE: Duration = Duration::from_millis(150);
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -24,16 +27,55 @@ extern "C" fn on_signal(_: libc::c_int) {
 }
 
 #[derive(Clone)]
-pub struct Responder(Arc<UnixStream>);
+pub enum Responder {
+    Client(Arc<UnixStream>),
+    Notify,
+}
 
 impl Responder {
     pub fn send(&self, reply: &Reply) {
-        let Ok(mut line) = serde_json::to_vec(reply) else {
-            return;
+        match self {
+            Self::Client(stream) => {
+                let Ok(mut line) = serde_json::to_vec(reply) else {
+                    return;
+                };
+                line.push(b'\n');
+                let mut stream: &UnixStream = stream;
+                let _ = stream.write_all(&line);
+            }
+            Self::Notify => {
+                if let Reply::Err(error) = reply {
+                    let _ = crate::desktop::launch(notification(error));
+                }
+            }
+        }
+    }
+}
+
+pub fn notification(error: &str) -> std::process::Command {
+    let mut command = std::process::Command::new("notify-send");
+    command
+        .args(["-a", "driftly", "--", "driftly", error])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+fn flush(session: &mut Session, rx: &Receiver<Msg>) {
+    let deadline = Instant::now() + FLUSH;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let wait = match session.writing() {
+            true => left,
+            false => left.min(SETTLE),
         };
-        line.push(b'\n');
-        let mut stream: &UnixStream = &self.0;
-        let _ = stream.write_all(&line);
+        match rx.recv_timeout(wait) {
+            Ok(Msg::Linked(path, outcome)) => session.linked(path, outcome),
+            Ok(Msg::Event(event @ Event::Edited { .. })) => session.event(event),
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) if session.writing() => {}
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+        }
     }
 }
 
@@ -42,16 +84,19 @@ pub enum Msg {
     Event(Event),
     Windows(StateInfo),
     CompositorGone(String),
+    Linked(String, crate::linked::Outcome),
+    Portal(u64, Result<Option<String>, String>),
 }
 
 fn serve(stream: UnixStream, tx: &Sender<Msg>) {
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
-    let responder = Responder(Arc::new(stream));
+    let stream = Arc::new(stream);
     let mut line = String::new();
-    let limited = std::io::Read::take(&*responder.0, MAX_COMMAND);
+    let limited = std::io::Read::take(&*stream, MAX_COMMAND);
     if BufReader::new(limited).read_line(&mut line).is_err() {
         return;
     }
+    let responder = Responder::Client(stream);
     match serde_json::from_str::<Command>(&line) {
         Ok(command) => {
             let _ = tx.send(Msg::Command(command, responder));
@@ -77,8 +122,8 @@ pub fn run() -> Result<(), String> {
         Ok(config) => (config, None),
         Err(error) => (Config::builtin(), Some(error)),
     };
-    let mut session = Session::start(config, config_error)?;
     let (tx, rx) = channel();
+    let mut session = Session::start(config, config_error, tx.clone())?;
     compositor::subscribe_events(tx.clone())?;
     compositor::subscribe_windows(tx.clone())?;
     let listener = UnixListener::bind(&socket)
@@ -96,10 +141,12 @@ pub fn run() -> Result<(), String> {
     });
     let mut failure = None;
     while !session.quit && !STOP.load(Ordering::SeqCst) {
-        match rx.recv_timeout(AUTOSAVE) {
+        match rx.recv_timeout(session.patience(AUTOSAVE)) {
             Ok(Msg::Command(command, responder)) => session.command(command, responder),
             Ok(Msg::Event(event)) => session.event(event),
             Ok(Msg::Windows(state)) => session.windows(state),
+            Ok(Msg::Linked(path, outcome)) => session.linked(path, outcome),
+            Ok(Msg::Portal(token, chosen)) => session.portal(token, chosen),
             Ok(Msg::CompositorGone(reason)) => {
                 failure = Some(reason);
                 break;
@@ -107,8 +154,26 @@ pub fn run() -> Result<(), String> {
             Err(RecvTimeoutError::Timeout) => session.save(),
             Err(RecvTimeoutError::Disconnected) => break,
         }
+        session.expire(Instant::now());
     }
     session.shutdown();
+    flush(&mut session, &rx);
+    session.finish();
     let _ = std::fs::remove_file(&socket);
     failure.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_is_notified_under_the_driftly_name() {
+        let command = notification("2 are selected");
+        assert_eq!(command.get_program(), "notify-send");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["-a", "driftly", "--", "driftly", "2 are selected"]
+        );
+    }
 }

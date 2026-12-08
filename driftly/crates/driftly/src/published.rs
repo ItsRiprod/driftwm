@@ -147,12 +147,16 @@ mod tests {
                 at: [x, 0.0],
                 text: text.into(),
                 style: NoteStyle::Sticky,
+                wrap: None,
+                max_height: None,
+                file: None,
             },
             style: Style {
                 color: Color([255, 255, 255, 255]),
                 width: 2.0,
                 font_size: 16.0,
             },
+            broken: false,
         }
     }
 

@@ -28,7 +28,8 @@ use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size};
 use super::bridge::GlesBridge;
 use super::elements::PixelSnapRescaleElement;
 use super::{DriftRenderer, OutputRenderElements, WindowRenderAnimation, WindowTransformElement};
-use crate::driftly::annotations::editor::{Look, TextKind, Texts};
+use crate::driftly::annotations::editor::{Fit, Look, TextKind, Texts, Typeset, dimmed};
+use crate::driftly::annotations::menu::{MENU_ID, MenuState};
 use crate::driftly::annotations::text::Labels;
 use crate::driftly::annotations::{
     ACCENT, Annotations, Candidate, ElementKey, LASER_ID, OutputCache, PICK_ID, Painted,
@@ -45,6 +46,9 @@ const LIVE_PAD: [f64; 2] = [2.0, 0.0];
 const NOTE_INK: [u8; 4] = [28, 28, 30, 255];
 const NOTE_BACKING: [u8; 4] = [0, 0, 0, 120];
 const CARD_RADIUS: f64 = 4.0;
+const LINK_BACK: [u8; 4] = [72, 72, 74, 255];
+const BROKEN_BACK: [u8; 4] = [255, 69, 58, 255];
+const LINK_SIZE: f64 = 0.7;
 const LASER: [u8; 3] = [255, 59, 48];
 const FILL_OPACITY: f64 = 0.16;
 const TITLE_TEXT: [u8; 4] = [28, 28, 30, 255];
@@ -56,6 +60,11 @@ const HINT_PAD: [f64; 2] = [14.0, 8.0];
 const HINT_TOP: f64 = 40.0;
 const DIM: [u8; 4] = [0, 0, 0, 70];
 const HANDLE: f64 = 8.0;
+const MENU_BACK: [u8; 4] = [28, 28, 30, 255];
+const MENU_HOVER: [u8; 4] = [255, 255, 255, 40];
+const MENU_RADIUS: f64 = 4.0;
+const MENU_PANEL_RADIUS: f64 = 8.0;
+const MENU_SWATCH_INSET: f64 = 3.0;
 
 const PART_STROKE: u8 = 0;
 const PART_FILL: u8 = 1;
@@ -520,13 +529,13 @@ impl<R: DriftRenderer> Painter<'_, R> {
         &self,
         id: Id,
         text: &str,
-        kind: &TextKind,
+        typeset: &Typeset,
         font_size: f64,
         look: Look,
         editing: bool,
     ) -> Option<(MemoryRenderBuffer, Rect)> {
         let mut texts = self.texts.borrow_mut();
-        let view = texts.view(id, text, kind, font_size, self.text_scale, editing)?;
+        let view = texts.view(id, text, typeset, font_size, self.text_scale, editing)?;
         let frame = view.frame()?;
         Some((view.raster(look)?.clone(), frame))
     }
@@ -542,11 +551,15 @@ impl<R: DriftRenderer> Painter<'_, R> {
                 color: chip.text_color,
                 backing: None,
                 cursor: true,
+                dim: false,
             };
             let (buffer, frame) = self.live(
                 chip.id,
                 chip.text,
-                &TextKind::Prose,
+                &Typeset {
+                    kind: TextKind::Prose,
+                    fit: Fit::default(),
+                },
                 chip.font_size,
                 look,
                 true,
@@ -583,28 +596,61 @@ impl<R: DriftRenderer> Painter<'_, R> {
         outlined: Option<f64>,
         placement: &Placement,
     ) -> Option<()> {
-        let Shape::Note { at, text, style } = shape else {
+        let Shape::Note {
+            at,
+            text,
+            style,
+            file,
+            ..
+        } = shape
+        else {
             return None;
         };
         let editing = self.editing == Some(item.id);
+        let dim = |color| dimmed(color, item.broken);
         let look = Look {
-            color: match style {
+            color: dim(match style {
                 NoteStyle::Plain => item.style.color.0,
                 NoteStyle::Sticky => NOTE_INK,
-            },
-            backing: (*style == NoteStyle::Plain).then_some(NOTE_BACKING),
+            }),
+            backing: (*style == NoteStyle::Plain).then_some(dim(NOTE_BACKING)),
             cursor: editing,
+            dim: item.broken,
         };
         let (buffer, frame) = self.live(
             item.id,
             text,
-            &TextKind::of(shape),
+            &Typeset::of(shape),
             item.style.font_size,
             look,
             editing,
         )?;
         let rect = frame.translate(at[0], at[1]);
+        if let Some(file) = file
+            .as_deref()
+            .filter(|_| item.broken || outlined.is_some())
+        {
+            let name = file.rsplit('/').next().unwrap_or(file);
+            self.chip(
+                &Chip {
+                    id: item.id,
+                    live: false,
+                    part: PART_BADGE,
+                    text: name,
+                    font_size: (item.style.font_size * LINK_SIZE).max(6.0),
+                    text_color: HINT_TEXT,
+                    back: if item.broken { BROKEN_BACK } else { LINK_BACK },
+                    pad: TITLE_PAD,
+                },
+                |width, height| [rect.right() - width, rect.y - TITLE_GAP - height],
+                placement,
+            );
+        }
         if let Some(ui) = outlined {
+            if !editing {
+                let at = edit::note_handles(&rect).map(|(_, at)| at);
+                self.handles(&at, ui, placement);
+            }
             let margin = 3.0 * ui / placement.zoom;
             self.outline_rect(
                 OUTLINE_SELECTION,
@@ -617,7 +663,7 @@ impl<R: DriftRenderer> Painter<'_, R> {
         self.buffer(&buffer, [rect.x, rect.y], placement);
         if *style == NoteStyle::Sticky {
             let [r, g, b, _] = item.style.color.0;
-            self.card(item.id, rect, CARD_RADIUS, [r, g, b, 255], placement);
+            self.card(item.id, rect, CARD_RADIUS, dim([r, g, b, 255]), placement);
         }
         Some(())
     }
@@ -1146,6 +1192,95 @@ fn pick_overlay<R: DriftRenderer>(
     }
 }
 
+fn menu_overlay<R: DriftRenderer>(painter: &mut Painter<R>, menu: &MenuState, ui: f64) {
+    let screen = Placement {
+        origin: Point::from((0.0, 0.0)),
+        zoom: 1.0,
+        animation: None,
+    };
+    for text in &menu.texts {
+        let Some(label) = painter.labels.get(
+            (MENU_ID, text.key),
+            &text.text,
+            menu.font_size,
+            text.color,
+            painter.text_scale,
+        ) else {
+            continue;
+        };
+        let buffer = label.buffer.clone();
+        painter.buffer(&buffer, text.at, &screen);
+    }
+    let radius = MENU_RADIUS * ui;
+    let inset = MENU_SWATCH_INSET * ui;
+    for (index, cell) in menu.cells.iter().enumerate() {
+        let Some(color) = cell.swatch else {
+            continue;
+        };
+        let swatch = Fill {
+            rect: cell.rect.inflate(-inset, -inset),
+            radius,
+            ellipse: false,
+        };
+        if cell.current {
+            painter.area(
+                MENU_ID,
+                PART_RING,
+                index as u32,
+                &swatch,
+                ui,
+                HINT_TEXT,
+                &screen,
+            );
+        }
+        painter.area(
+            MENU_ID,
+            PART_FILL,
+            index as u32,
+            &swatch,
+            0.0,
+            color,
+            &screen,
+        );
+    }
+    if let Some(cell) = menu.cells.get(menu.cursor) {
+        painter.fill(
+            MENU_ID,
+            PART_HANDLE,
+            0,
+            cell.rect,
+            radius,
+            false,
+            MENU_HOVER,
+            &screen,
+        );
+    }
+    for (index, cell) in menu.cells.iter().enumerate() {
+        if cell.current && cell.swatch.is_none() {
+            painter.fill(
+                MENU_ID,
+                PART_LABEL,
+                index as u32,
+                cell.rect,
+                radius,
+                false,
+                ACCENT,
+                &screen,
+            );
+        }
+    }
+    painter.fill(
+        MENU_ID,
+        PART_HINT,
+        0,
+        menu.panel,
+        MENU_PANEL_RADIUS * ui,
+        false,
+        MENU_BACK,
+        &screen,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn layers<R: DriftRenderer>(
     state: &mut DriftWm,
@@ -1231,7 +1366,18 @@ fn layer_elements<R: DriftRenderer>(
         .then(|| state.annotation_group_bounds(wires))
         .flatten();
     let marquee = state.annotations.marquee.filter(|_| layer == Layer::Above);
-    if items.is_empty() && !picking && !pointing && group.is_none() && marquee.is_none() {
+    let menu = state
+        .annotations
+        .menu
+        .as_ref()
+        .filter(|menu| layer == Layer::Above && menu.output == output.name());
+    if items.is_empty()
+        && !picking
+        && !pointing
+        && group.is_none()
+        && marquee.is_none()
+        && menu.is_none()
+    {
         state.annotations.render = cache;
         return Vec::new();
     }
@@ -1263,6 +1409,9 @@ fn layer_elements<R: DriftRenderer>(
         text_scale,
         chip_reach: [0.0; 2],
     };
+    if let Some(menu) = menu {
+        menu_overlay(&mut painter, menu, state.annotations.ui_scale);
+    }
     if layer == Layer::Above
         && let Some(laser) = &state.annotations.laser
         && let Some(pointer) = state.seat.get_pointer()

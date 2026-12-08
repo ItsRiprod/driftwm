@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use driftly_core::model::{Color, Route};
+use driftly_core::model::{Color, MAX_NOTE, MIN_NOTE, Route};
 use driftly_core::protocol::CodeTheme;
 use serde::Deserialize;
 use serde_json::Value;
@@ -38,6 +38,8 @@ pub struct Defaults {
     pub frame_padding: f64,
     pub space_gap: f64,
     pub auto_tile: bool,
+    pub file_note_wrap: f64,
+    pub file_note_max_height: f64,
 }
 
 impl Default for Defaults {
@@ -57,6 +59,8 @@ impl Default for Defaults {
             frame_padding: 32.0,
             space_gap: 12.0,
             auto_tile: true,
+            file_note_wrap: 560.0,
+            file_note_max_height: 700.0,
         }
     }
 }
@@ -71,6 +75,7 @@ struct File {
     widths: BTreeMap<String, f64>,
     sizes: BTreeMap<String, f64>,
     defaults: Defaults,
+    terminal: Vec<String>,
 }
 
 impl Default for File {
@@ -82,6 +87,7 @@ impl Default for File {
             widths: BTreeMap::new(),
             sizes: BTreeMap::new(),
             defaults: Defaults::default(),
+            terminal: Vec::new(),
         }
     }
 }
@@ -94,6 +100,11 @@ pub struct Config {
     pub widths: BTreeMap<String, f64>,
     pub sizes: BTreeMap<String, f64>,
     pub defaults: Defaults,
+    pub terminal: Option<Vec<String>>,
+}
+
+fn file_note_extent(value: f64) -> Option<f64> {
+    (value != 0.0).then_some(value)
 }
 
 impl Config {
@@ -133,6 +144,13 @@ impl Config {
         if !(0.25..=8.0).contains(&file.scale) {
             return Err("scale: must be 0.25 to 8".into());
         }
+        if file
+            .terminal
+            .first()
+            .is_some_and(|program| program.trim().is_empty())
+        {
+            return Err("terminal: the first entry is the program to run".into());
+        }
         let config = Self {
             scale: file.scale,
             code_theme: file.code_theme,
@@ -140,6 +158,7 @@ impl Config {
             widths,
             sizes,
             defaults: file.defaults,
+            terminal: (!file.terminal.is_empty()).then_some(file.terminal),
         };
         config
             .color(&config.defaults.mark)
@@ -171,6 +190,16 @@ impl Config {
         {
             return Err("defaults: a value is out of range".into());
         }
+        for (name, value) in [
+            ("file_note_wrap", defaults.file_note_wrap),
+            ("file_note_max_height", defaults.file_note_max_height),
+        ] {
+            if value != 0.0 && !(MIN_NOTE..=MAX_NOTE).contains(&value) {
+                return Err(format!(
+                    "defaults.{name}: 0 for none, or {MIN_NOTE} to {MAX_NOTE}"
+                ));
+            }
+        }
         Ok(config)
     }
 
@@ -187,6 +216,23 @@ impl Config {
                 format!("{site}: whiteboard.{e}")
             }),
         }
+    }
+
+    pub fn file_note_fit(&self) -> (Option<f64>, Option<f64>) {
+        (
+            file_note_extent(self.defaults.file_note_wrap),
+            file_note_extent(self.defaults.file_note_max_height),
+        )
+    }
+
+    pub fn palette_names(&self) -> impl Iterator<Item = &str> {
+        let builtin = PALETTE.map(|(name, _)| name);
+        builtin.into_iter().chain(
+            self.palette
+                .keys()
+                .map(String::as_str)
+                .filter(move |name| !builtin.contains(name)),
+        )
     }
 
     pub fn color(&self, text: &str) -> Result<Color, String> {
@@ -243,7 +289,7 @@ mod tests {
     const TYPES_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../types/whiteboard.lua");
     const REGENERATE: &str = "UPDATE_LUA_TYPES=1 cargo test lua_types_are_up_to_date";
     const BOGUS: &str = "zz_probe";
-    const DOCS: [(&str, &str); 20] = [
+    const DOCS: [(&str, &str); 23] = [
         ("code_theme", "Colors fenced code blocks, panel included"),
         (
             "defaults",
@@ -253,6 +299,14 @@ mod tests {
         (
             "defaults.auto_tile",
             "Tile windows into a frame they are sent to",
+        ),
+        (
+            "defaults.file_note_max_height",
+            "Height cap of a note made from a file with note --file: 0 for none, or 48 to 4000",
+        ),
+        (
+            "defaults.file_note_wrap",
+            "Wrap width of a note made from a file with note --file: 0 for none, or 48 to 4000",
         ),
         ("defaults.frame", "A frame's color"),
         (
@@ -278,6 +332,10 @@ mod tests {
             "Multiplies every font, stroke and handle: 0.25 to 8",
         ),
         ("sizes", "Text size names to 6 to 100"),
+        (
+            "terminal",
+            "The terminal a linked note's Open terminal here runs: the program, then its arguments, {dir} is the note's folder; unset hides the entry",
+        ),
         ("widths", "Stroke width names to 0.5 to 64"),
     ];
 
@@ -366,6 +424,7 @@ mod tests {
                     (nested, None)
                 }
                 Value::Object(_) => (map_type(&here), None),
+                Value::Array(_) => ("string[]".into(), None),
                 Value::Bool(_) => ("boolean".into(), Some(default.to_string())),
                 Value::Number(n) if n.is_f64() => ("number".into(), Some(default.to_string())),
                 Value::Number(_) => ("integer".into(), Some(default.to_string())),
@@ -462,6 +521,31 @@ mod tests {
                     .unwrap_or_default()
             })
             .collect()
+    }
+
+    #[test]
+    fn file_notes_wrap_and_cap_by_default_and_zero_turns_either_off() {
+        let config = Config::builtin();
+        assert_eq!(config.file_note_fit(), (Some(560.0), Some(700.0)));
+        assert_eq!(config.terminal, None);
+        let config = Config::parse(json!({
+            "defaults": { "file_note_wrap": 0, "file_note_max_height": 480 },
+            "terminal": ["ghostty", "--working-directory={dir}"],
+        }))
+        .unwrap();
+        assert_eq!(config.file_note_fit(), (None, Some(480.0)));
+        assert_eq!(
+            config.terminal.as_deref(),
+            Some(
+                &[
+                    "ghostty".to_string(),
+                    "--working-directory={dir}".to_string()
+                ][..]
+            )
+        );
+        let error = Config::parse(json!({ "defaults": { "file_note_wrap": 20 } })).unwrap_err();
+        assert!(error.contains("file_note_wrap"), "{error}");
+        assert!(Config::parse(json!({ "terminal": [""] })).is_err());
     }
 
     #[test]

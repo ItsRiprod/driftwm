@@ -1,11 +1,14 @@
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Anchor, Heads, Id, Item, Point, Rect, Route, Shape, Style};
+use crate::model::{Anchor, Color, Heads, Id, Item, Point, Rect, Route, Shape, Style};
 use crate::patch::Patch;
 use crate::tiling::Direction;
 use crate::tools::Tool;
 
 pub const MAX_HINT: usize = 200;
+pub const MAX_MENU_ROWS: usize = 16;
+pub const MAX_MENU_CHOICES: usize = 12;
+pub const MAX_MENU_LABEL: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -95,7 +98,40 @@ pub enum Request {
     Grid {
         frame: Id,
     },
+    Menu {
+        menu: Option<Menu>,
+    },
     Subscribe,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Menu {
+    pub token: u64,
+    pub around: Rect,
+    pub rows: Vec<MenuRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuRow {
+    Action {
+        id: u32,
+        label: String,
+    },
+    Choices {
+        label: String,
+        choices: Vec<MenuChoice>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MenuChoice {
+    pub id: u32,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swatch: Option<Color>,
+    #[serde(default)]
+    pub current: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -244,6 +280,10 @@ pub enum Event {
     Edited { id: Id, text: String, revision: u64 },
     Workspace { name: String },
     ConfigReloaded,
+    Context { id: Id, at: Point },
+    Chosen { token: u64, id: u32 },
+    EditWanted { id: Id },
+    ToggleWanted { id: Id, line: usize, index: usize },
 }
 
 #[cfg(test)]
@@ -266,6 +306,7 @@ mod tests {
                     width: 4.0,
                     font_size: 16.0,
                 },
+                broken: false,
             }],
         };
         let text = serde_json::to_string(&request).unwrap();
@@ -360,6 +401,52 @@ mod tests {
     }
 
     #[test]
+    fn menu_requests_and_events_have_a_stable_wire_form() {
+        let menu = Request::Menu {
+            menu: Some(Menu {
+                token: 3,
+                around: Rect::new(1.0, 2.0, 0.0, 0.0),
+                rows: vec![
+                    MenuRow::Action {
+                        id: 0,
+                        label: "Delete".into(),
+                    },
+                    MenuRow::Choices {
+                        label: "Color".into(),
+                        choices: vec![MenuChoice {
+                            id: 1,
+                            label: String::new(),
+                            swatch: Some(Color([255, 69, 58, 255])),
+                            current: true,
+                        }],
+                    },
+                ],
+            }),
+        };
+        let text = serde_json::to_string(&menu).unwrap();
+        assert_eq!(
+            text,
+            "{\"menu\":{\"menu\":{\"token\":3,\"around\":{\"x\":1.0,\"y\":2.0,\"w\":0.0,\"h\":0.0},\"rows\":[{\"action\":{\"id\":0,\"label\":\"Delete\"}},{\"choices\":{\"label\":\"Color\",\"choices\":[{\"id\":1,\"label\":\"\",\"swatch\":\"#ff453a\",\"current\":true}]}}]}}}"
+        );
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), menu);
+        assert_eq!(
+            serde_json::to_string(&Request::Menu { menu: None }).unwrap(),
+            "{\"menu\":{\"menu\":null}}"
+        );
+        let context = Event::Context {
+            id: 4,
+            at: [5.0, 6.0],
+        };
+        let text = serde_json::to_string(&context).unwrap();
+        assert_eq!(text, "{\"context\":{\"id\":4,\"at\":[5.0,6.0]}}");
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), context);
+        let chosen = Event::Chosen { token: 3, id: 1 };
+        let text = serde_json::to_string(&chosen).unwrap();
+        assert_eq!(text, "{\"chosen\":{\"token\":3,\"id\":1}}");
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), chosen);
+    }
+
+    #[test]
     fn events_round_trip() {
         let event = Event::Picked {
             token: 7,
@@ -375,6 +462,25 @@ mod tests {
         };
         let text = serde_json::to_string(&event).unwrap();
         assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
+    }
+
+    #[test]
+    fn typing_and_box_clicks_are_asked_of_the_daemon_in_a_stable_wire_form() {
+        let edit = Event::EditWanted { id: 4 };
+        let text = serde_json::to_string(&edit).unwrap();
+        assert_eq!(text, "{\"edit_wanted\":{\"id\":4}}");
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), edit);
+        let toggle = Event::ToggleWanted {
+            id: 4,
+            line: 2,
+            index: 6,
+        };
+        let text = serde_json::to_string(&toggle).unwrap();
+        assert_eq!(
+            text,
+            "{\"toggle_wanted\":{\"id\":4,\"line\":2,\"index\":6}}"
+        );
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), toggle);
     }
 
     #[test]
@@ -411,6 +517,9 @@ mod tests {
                         at: [4.0, 8.0],
                         text: "hi".into(),
                         style: NoteStyle::Sticky,
+                        wrap: None,
+                        max_height: None,
+                        file: None,
                     },
                 },
                 Change {

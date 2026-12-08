@@ -10,6 +10,20 @@ fn home() -> PathBuf {
         .unwrap_or_default()
 }
 
+pub fn expand(path: &str) -> Result<String, String> {
+    let path = match path.strip_prefix('~') {
+        Some("") => home(),
+        Some(rest) if rest.starts_with('/') => home().join(&rest[1..]),
+        _ => PathBuf::from(path),
+    };
+    let absolute = std::path::absolute(&path)
+        .map_err(|e| format!("cannot make {} absolute: {e}", path.display()))?;
+    absolute
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "the path is not UTF-8".to_string())
+}
+
 fn xdg(variable: &str, fallback: &str) -> PathBuf {
     match std::env::var_os(variable) {
         Some(value) if !value.is_empty() => PathBuf::from(value),
@@ -90,6 +104,17 @@ pub fn compositor_socket() -> Result<PathBuf, String> {
 mod tests {
     use super::*;
     use crate::board::tests::scratch;
+
+    #[test]
+    fn a_tilde_and_a_relative_path_become_absolute() {
+        let at = |path: PathBuf| path.to_str().unwrap().to_string();
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(expand("~/notes/a.md"), Ok(at(home().join("notes/a.md"))));
+        assert_eq!(expand("~"), Ok(at(home())));
+        assert_eq!(expand("/tmp/a.md"), Ok("/tmp/a.md".to_string()));
+        assert_eq!(expand("notes/a.md"), Ok(at(here.join("notes/a.md"))));
+        assert_eq!(expand("~other/a.md"), Ok(at(here.join("~other/a.md"))));
+    }
 
     fn script(dir: &Path, mode: u32) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();

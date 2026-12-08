@@ -61,6 +61,23 @@ One presenter, keyboard first, recording at 1080p from a 3840x2160 monitor at ou
 | The project is named driftly (it was driftmark native) | user |
 | Frame tiling runs inside the compositor, on its open and close events; the daemon only names the frame and the window | user |
 | One Lua config, `~/.config/driftly/driftly.lua`, for the compositor and the daemon, shaped after Hyprland's Lua config; no TOML at runtime | user |
+| An actions menu for annotations: a right-click on an annotation (selecting it unless it is already selected) or `mod+alt+space` (beside the selection; with nothing selected, click one first) opens a compact panel of rows, each an existing driftly command that fits the selection, choices inline with the current one marked; pointer or arrows and Enter choose, Escape or a click outside closes; the CLI command is `driftly actions` | user |
+| `set --style plain\|sticky` switches a note between plain text and a sticky card; `--width` skips notes, which draw no line | user |
+| A note may have a wrap width, set by its right handle or `--wrap`: it is then exactly that wide and its long lines wrap at words; the rows after the first of a list item or quote hang under its text, and code wraps too, under its own indent; a hanging line's first row may break up to one indent early | user |
+| A note may have a height cap, set by its bottom handle or `--max-height`: a taller note is cut there with a fade at the bottom, shows whole while typed in, and its bounds (hits, arrow ends, selection) are what is drawn; a cap larger than the text is kept | user |
+| A selected note shows right, bottom and corner handles; double-clicking a handle returns what it sets to auto, as `--wrap auto` and `--max-height auto` do | user |
+| A plain or sticky note can be linked to an existing Markdown file (`note --file`, `link PATH`, or the actions menu's Link to file..., a desktop-portal file dialog); the board keeps a copy of the text so the note shows when the file cannot be reached; there is no new linked note and no converting a note into a file | user |
+| Linked files are not watched; a linked note is read at board load, saved-frame paste, a click or selection, before typing, from Reload and `driftly refresh`, and only when its time or size changed; all file work runs off the board thread | user |
+| Last save wins: no conflict detection; typing, undo, redo and checkbox clicks write the file; notes linked to one file stay identical | user |
+| A read that changes text is one undo step (one for several notes read together), an unchanged read records nothing; the reads at load and paste rewrite the history's copy instead of adding a step | user |
+| A linked note holds up to 8 KiB of text, the largest power of two that kept a keystroke near 8 ms in a measurement; every note's raster stops at 8192 px | user (value measured) |
+| A missing or unreadable linked file keeps the note's text, dims the note and shows a red chip with the file's name; a linked note shows its chip only while selected; a vanished file is never recreated, the text stays unsaved | user |
+| Emptying a linked note keeps the note and empties the file | user |
+| Double-clicking a note and clicking a checkbox go through the daemon for every note | user |
+| A linked note's menu adds Reload, Open file, Show in folder and Open terminal here (`whiteboard.terminal`, no default; hidden while unset) | user |
+| `note --file` starts with `whiteboard.defaults.file_note_wrap` 560 and `file_note_max_height` 700 (about 30 lines at size m); 0 turns either off | user |
+| Unlink keeps the note's text and stops syncing; the file is untouched (`driftly unlink`, the menu's Unlink file) | user |
+| Leading YAML frontmatter is hidden and shown as source only while the cursor is in it; GFM callouts show their kind in color | user |
 
 ## Features
 
@@ -68,7 +85,7 @@ One presenter, keyboard first, recording at 1080p from a 3840x2160 monitor at ou
 
 | Kind | Behavior |
 |---|---|
-| Note | Text, edited in place. Plain (text with a subtle per-line backing) or `--sticky` (opaque card, dark text, soft shadow). A plain or sticky note is Markdown: headings, bold (`**`), underline (`__`), italic, strikethrough, inline code, links and `[[wikilinks]]`, lists, task items (a checked one is struck through), quotes and fenced code are formatted, and their markers are hidden, except on the line the cursor is on while typing, which shows its source. A bullet is drawn as a dot and a task as a box (checked or not) in place of its `- [ ]`; numbers, `>` and `---` stay as typed, dimmed; a click on a box toggles it. Enter continues a list or quote, Shift+Enter adds a line inside a list item, Tab and Shift+Tab nest and unnest list items. A fenced block is a code block: monospace text on a dark rounded panel, colored for its language, its fence lines hidden off the typed line; inside it Enter keeps the indent, Tab and Shift+Tab indent and unindent, and Enter on an unclosed fence closes it. Tables and images show as source; links are not clickable. Font sizes s, m, l, xl. As wide as its longest line: it grows as you type and is not wrapped or resized by hand. Made over a window it attaches to that window. |
+| Note | Text, edited in place. Plain (text with a subtle per-line backing) or `--sticky` (opaque card, dark text, soft shadow). A plain or sticky note is Markdown: headings, bold (`**`), underline (`__`), italic, strikethrough, inline code, links and `[[wikilinks]]`, lists, task items (a checked one is struck through), quotes and fenced code are formatted, and their markers are hidden, except on the line the cursor is on while typing, which shows its source. A bullet is drawn as a dot and a task as a box (checked or not) in place of its `- [ ]`; numbers, `>` and `---` stay as typed, dimmed; a click on a box toggles it. Enter continues a list or quote, Shift+Enter adds a line inside a list item, Tab and Shift+Tab nest and unnest list items. A fenced block is a code block: monospace text on a dark rounded panel, colored for its language, its fence lines hidden off the typed line; inside it Enter keeps the indent, Tab and Shift+Tab indent and unindent, and Enter on an unclosed fence closes it. Tables and images show as source; links are not clickable. Font sizes s, m, l, xl. As wide as its longest line unless given a wrap width (right handle or `--wrap`), at which it wraps, with list items, quotes and code hanging under their text; a height cap (bottom handle or `--max-height`) cuts a taller note with a fade, except while it is typed in; double-clicking a handle returns it to auto. Made over a window it attaches to that window. |
 | Connector (arrow) | Ends anchor to a canvas point, a window, or another annotation, and follow them every frame. Routes straight, elbow, curve; each picks sides from the anchors' relative positions, and a below-layer connector takes a route that does not run under other windows (a straight one bends only when a window is in its way). Heads end or both. Dash solid or dashed. Optional label chip, placed on a visible segment, beside the line when too long. Not required to come back when its window reopens; it does anyway, because window ends use the same binding as attached marks. An end at a clear note attaches to its text extents. |
 | Mark | One family replacing today's shapes and highlights: rectangle, ellipse, underline, freehand, frame, all made with `driftly mark KIND`. Optional fill. Frames carry a title tab and can be fitted around windows (`--around`), following them. |
 
@@ -116,7 +133,7 @@ model.
   Set by clicking, by `select ID...`, and on every create or duplicate (a duplicate selects the
   copies); cleared by `select none`, a plain click (no shift) on anything that is not an
   annotation, deleting it, locking, or selecting another. The click still reaches the window or
-  canvas under it. Escape is only taken while a pick is running.
+  canvas under it. Escape is only taken while a pick is running or the actions menu is open.
 - `mod+q` over an annotation deletes that annotation instead of closing the focused window, with
   the arrows attached to it, as one undo step. Away from annotations, or while they are locked
   or hidden, it closes the window as before.
@@ -132,12 +149,15 @@ model.
   error for `set`), `fit selected` fits all of them; `label` and `edit` refuse. Each is one undo
   step.
 - The selection is changed only through commands bound on `mod+alt`: color, width, head, route,
-  dash, fill, layer, label, delete. No unmodified key acts on it, so a selected annotation never
-  takes keys from the focused application.
+  dash, fill, layer, label, delete, and through the actions menu (a right-click on an annotation
+  or `mod+alt+space`), whose rows run those same commands. No unmodified key acts on it, so a
+  selected annotation never takes keys from the focused application; only while the actions menu
+  is open do the arrows, Enter and Escape go to the menu.
 - `set`, `label`, `dup`, `rm` (by ids, selection or click), `clear` (`mod+alt+shift+Delete`),
   `undo`, `redo` (a drag is one step, typing one step per stretch).
-- Pointer: drag notes, reshape marks by their corners, drag connector ends and drop them on a
-  new anchor, double-click a note, title or label to type into it.
+- Pointer: drag notes, reshape marks by their corners, size a note by its right, bottom and
+  corner handles (a double-click on one returns it to auto), drag connector ends and drop them
+  on a new anchor, double-click a note, title or label to type into it.
 - An untouched empty note is removed when it loses focus.
 
 ### Presenting
@@ -215,6 +235,9 @@ name.
 
 ### Menu and fallbacks for forgotten keys
 
+The actions menu (`driftly actions`, a right-click on an annotation) is not this menu: it is drawn
+by the compositor beside the selection and lists only the commands that fit it.
+
 - `driftly menu [frames|hotkeys]` opens rofi with two tabs, Frames (`mod+ctrl+space`) and Hotkeys
   (`mod+slash`), and nothing else from the global rofi setup. It runs `rofi-driftly` (on `PATH`,
   else `~/.local/bin`) and hands it its own path in `DRIFTLY`, so the menu calls the binary the
@@ -264,6 +287,9 @@ quarantined the same way, in their own folder.
 | Separate highlight overlay | marks with layer `above` replace it |
 
 ## Out of scope
+
+- Watching linked files for changes, turning a note into a new file, clicking links in a note,
+  and anything specific to Obsidian.
 
 - Restoring what an app had open in a saved frame (terminal working directory, browser tabs, editor
   files) and per-app launch commands; a placeholder runs the app's `.desktop` `Exec=` line.

@@ -45,10 +45,12 @@ pub struct Redone {
 pub struct History {
     undo: Vec<Step>,
     redo: Vec<Step>,
+    mark: u64,
 }
 
 impl History {
     pub fn record(&mut self, objects: &[Object]) {
+        self.mark += 1;
         let like = self.undo.last().map_or(&[][..], |step| &step.objects);
         let objects = shared(objects, like);
         self.undo.push(Step {
@@ -68,12 +70,33 @@ impl History {
     }
 
     pub fn forget(&mut self) {
+        self.mark += 1;
         self.undo.pop();
     }
 
     pub fn clear(&mut self) {
+        self.mark += 1;
         self.undo.clear();
         self.redo.clear();
+    }
+
+    pub fn mark(&self) -> u64 {
+        self.mark
+    }
+
+    pub fn retext(&mut self, file: &str, old: &str, new: &str) {
+        for object in self
+            .undo
+            .iter_mut()
+            .chain(self.redo.iter_mut())
+            .flat_map(|step| step.objects.iter_mut())
+        {
+            if object.shape.file() == Some(file) && object.shape.text() == Some(old) {
+                let mut retexted = Object::clone(object);
+                retexted.shape.set_text(new.to_string());
+                *object = Arc::new(retexted);
+            }
+        }
     }
 
     pub fn depth(&self) -> (usize, usize) {
@@ -99,6 +122,7 @@ impl History {
             dismiss(&windows)?
         };
         let step = self.undo.pop().ok_or("nothing to undo")?;
+        self.mark += 1;
         let placeholders = step
             .placeholders
             .into_iter()
@@ -117,6 +141,7 @@ impl History {
         mut create: impl FnMut(&Placeholder) -> Result<u64, String>,
     ) -> Result<Redone, String> {
         let mut step = self.redo.pop().ok_or("nothing to redo")?;
+        self.mark += 1;
         let mut created = Vec::new();
         let mut missing = Vec::new();
         for placeholder in step.placeholders {
@@ -312,5 +337,50 @@ mod tests {
         history.created(vec![placeholder(40)]);
         assert!(history.undo(&[], |_| Err("gone".into())).is_err());
         assert_eq!(history.depth(), (1, 0));
+    }
+
+    fn linked(id: u64, text: &str) -> Object {
+        let mut note = mark(id, None);
+        note.shape = Shape::Note {
+            at: [0.0, 0.0],
+            text: text.into(),
+            style: driftly_core::model::NoteStyle::Plain,
+            wrap: None,
+            max_height: None,
+            file: Some("/notes/plan.md".into()),
+        };
+        note
+    }
+
+    #[test]
+    fn retext_rewrites_only_the_stale_copy_of_that_file_in_every_step() {
+        let mut history = History::default();
+        let before = history.mark();
+        history.record(&[
+            linked(1, "cached"),
+            linked(2, "typed by hand"),
+            mark(3, None),
+        ]);
+        assert_ne!(history.mark(), before, "a step moves the mark");
+        history.retext("/notes/plan.md", "cached", "from disk");
+        let (objects, _) = history.undo(&[], |_| Ok(Vec::new())).unwrap();
+        let texts: Vec<Option<&str>> = objects.iter().map(|object| object.shape.text()).collect();
+        assert_eq!(texts, [Some("from disk"), Some("typed by hand"), None]);
+    }
+
+    #[test]
+    fn the_mark_moves_on_every_record_undo_redo_and_clear() {
+        let mut history = History::default();
+        let mut seen = vec![history.mark()];
+        history.record(&[mark(1, None)]);
+        seen.push(history.mark());
+        history.undo(&[], |_| Ok(Vec::new())).unwrap();
+        seen.push(history.mark());
+        history.redo(&[], |_| Ok(0)).unwrap();
+        seen.push(history.mark());
+        history.clear();
+        seen.push(history.mark());
+        seen.dedup();
+        assert_eq!(seen.len(), 5);
     }
 }

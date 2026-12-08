@@ -137,6 +137,17 @@ pub struct NoteArgs {
     pub size: Option<String>,
     pub color: Option<String>,
     pub layer: Option<LayerArg>,
+    pub wrap: Option<String>,
+    pub max_height: Option<String>,
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenPlace {
+    File,
+    Folder,
+    Terminal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +178,29 @@ pub struct SetArgs {
     pub heads: Option<Heads>,
     pub dashed: Option<bool>,
     pub size: Option<String>,
+    pub style: Option<NoteStyle>,
+    pub wrap: Option<String>,
+    pub max_height: Option<String>,
+}
+
+impl SetArgs {
+    pub fn new(target: Target) -> Self {
+        Self {
+            target,
+            color: None,
+            width: None,
+            fill: None,
+            layer: None,
+            window: None,
+            route: None,
+            heads: None,
+            dashed: None,
+            size: None,
+            style: None,
+            wrap: None,
+            max_height: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -203,6 +237,23 @@ pub enum Command {
         text: String,
     },
     Duplicate {
+        target: Target,
+    },
+    Actions {
+        target: Option<Target>,
+    },
+    Link {
+        file: Option<String>,
+        target: Target,
+    },
+    Unlink {
+        target: Target,
+    },
+    Refresh {
+        ids: Vec<Id>,
+    },
+    Open {
+        place: OpenPlace,
         target: Target,
     },
     Undo,

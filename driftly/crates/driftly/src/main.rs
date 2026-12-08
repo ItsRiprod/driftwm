@@ -3,8 +3,10 @@ mod command;
 mod compositor;
 mod config;
 mod daemon;
+mod desktop;
 mod frame;
 mod history;
+mod linked;
 mod paths;
 mod published;
 mod session;
@@ -14,7 +16,7 @@ mod window;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::process::{ExitCode, Stdio};
+use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use driftly_core::model::{Anchor, Heads, NoteStyle, Point, Route};
@@ -24,7 +26,7 @@ use serde_json::Value;
 
 use command::{
     ArrowArgs, BoardAction, Command, FitTarget, Flag, FrameAction, FrameTarget, Geometry, LayerArg,
-    MarkArgs, NoteArgs, Reply, SetArgs, Switch, Target, flip_point,
+    MarkArgs, NoteArgs, OpenPlace, Reply, SetArgs, Switch, Target, flip_point,
 };
 
 #[derive(Parser)]
@@ -72,6 +74,19 @@ enum HeadsOpt {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum OpenOpt {
+    File,
+    Folder,
+    Terminal,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum StyleOpt {
+    Plain,
+    Sticky,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum FlagOpt {
     Lock,
     Hide,
@@ -94,8 +109,11 @@ struct NotePlace {
     #[arg(long)]
     window: Option<u64>,
     /// The text; with it the note is not opened for typing
-    #[arg(long)]
+    #[arg(long, conflicts_with = "file")]
     text: Option<String>,
+    /// Show this existing Markdown file in the note and keep the two in step
+    #[arg(long)]
+    file: Option<String>,
     /// s, m, l, xl or a number
     #[arg(long)]
     size: Option<String>,
@@ -103,6 +121,12 @@ struct NotePlace {
     color: Option<String>,
     #[arg(long, value_enum)]
     layer: Option<LayerOpt>,
+    /// Wrap width in canvas units, or auto to be as wide as the longest line
+    #[arg(long)]
+    wrap: Option<String>,
+    /// Height cap in canvas units, or auto to show all of it
+    #[arg(long)]
+    max_height: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -353,6 +377,15 @@ enum Sub {
         /// A note's text size: s, m, l, xl or a number
         #[arg(long)]
         size: Option<String>,
+        /// A note's look: plain text or a paper card
+        #[arg(long, value_enum)]
+        style: Option<StyleOpt>,
+        /// A note's wrap width in canvas units, or auto
+        #[arg(long)]
+        wrap: Option<String>,
+        /// A note's height cap in canvas units, or auto
+        #[arg(long)]
+        max_height: Option<String>,
     },
     /// Set a frame's title or an arrow's label (the selection unless --id is given)
     Label {
@@ -362,6 +395,33 @@ enum Sub {
     },
     /// Duplicate an annotation (the selection unless an id is given)
     Dup {
+        target: Option<String>,
+    },
+    /// Open the actions menu for the selection, the annotation given, or one you click when nothing is selected
+    Actions {
+        target: Option<String>,
+    },
+    /// Link a note (the selection unless an id is given) to an existing file; the file's text replaces the note's
+    Link {
+        /// The file, or with --choose the note's id
+        path: Option<String>,
+        id: Option<String>,
+        /// Choose the file in a file dialog
+        #[arg(long)]
+        choose: bool,
+    },
+    /// Stop syncing a linked note (the selection unless an id is given) with its file; the note keeps its text and the file is untouched
+    Unlink {
+        target: Option<String>,
+    },
+    /// Read linked notes again from their files: these ids, or every linked note on the board
+    Refresh {
+        ids: Vec<String>,
+    },
+    /// Open a linked note's file, its folder in the file manager, or a terminal there
+    Open {
+        #[arg(value_enum)]
+        place: OpenOpt,
         target: Option<String>,
     },
     Undo,
@@ -407,7 +467,23 @@ fn note(place: NotePlace, style: NoteStyle) -> Result<Command, String> {
         size: place.size,
         color: place.color,
         layer: place.layer.map(layer),
+        wrap: place.wrap,
+        max_height: place.max_height,
+        file: place.file.as_deref().map(paths::expand).transpose()?,
     }))
+}
+
+fn link(path: Option<String>, id: Option<String>, choose: bool) -> Result<Command, String> {
+    let (file, id) = match (choose, path, id) {
+        (true, id, None) => (None, id),
+        (true, _, Some(_)) => return Err("--choose takes only a note id".into()),
+        (false, Some(path), id) => (Some(paths::expand(&path)?), id),
+        (false, None, _) => return Err("give the file to link, or --choose".into()),
+    };
+    Ok(Command::Link {
+        file,
+        target: target(id.as_deref(), Target::Selected)?,
+    })
 }
 
 fn anchor(text: &str) -> Result<Anchor, String> {
@@ -716,6 +792,9 @@ fn command(sub: Sub) -> Result<Command, String> {
             dashed,
             solid,
             size,
+            style,
+            wrap,
+            max_height,
         } => Command::Set(SetArgs {
             target: target(text.as_deref(), Target::Selected)?,
             color,
@@ -735,12 +814,48 @@ fn command(sub: Sub) -> Result<Command, String> {
                 _ => None,
             },
             size,
+            style: style.map(|style| match style {
+                StyleOpt::Plain => NoteStyle::Plain,
+                StyleOpt::Sticky => NoteStyle::Sticky,
+            }),
+            wrap,
+            max_height,
         }),
         Sub::Label { text, id } => Command::Label {
             target: target(id.as_deref(), Target::Selected)?,
             text,
         },
         Sub::Dup { target: text } => Command::Duplicate {
+            target: target(text.as_deref(), Target::Selected)?,
+        },
+        Sub::Actions { target: text } => Command::Actions {
+            target: text
+                .as_deref()
+                .map(|text| target(Some(text), Target::Nothing))
+                .transpose()?,
+        },
+        Sub::Link { path, id, choose } => link(path, id, choose)?,
+        Sub::Unlink { target: text } => Command::Unlink {
+            target: target(text.as_deref(), Target::Selected)?,
+        },
+        Sub::Refresh { ids } => Command::Refresh {
+            ids: ids
+                .iter()
+                .map(|id| {
+                    id.parse()
+                        .map_err(|_| format!("'{id}' is not an annotation id"))
+                })
+                .collect::<Result<_, _>>()?,
+        },
+        Sub::Open {
+            place,
+            target: text,
+        } => Command::Open {
+            place: match place {
+                OpenOpt::File => OpenPlace::File,
+                OpenOpt::Folder => OpenPlace::Folder,
+                OpenOpt::Terminal => OpenPlace::Terminal,
+            },
             target: target(text.as_deref(), Target::Selected)?,
         },
         Sub::Undo => Command::Undo,
@@ -807,16 +922,6 @@ fn menu(tab: MenuTab) -> Result<Value, String> {
     Err(format!("could not start {}: {error}", script.display()))
 }
 
-fn notification(error: &str) -> std::process::Command {
-    let mut command = std::process::Command::new("notify-send");
-    command
-        .args(["-a", "driftly", "--", "driftly", error])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    command
-}
-
 fn binds() -> Result<Value, String> {
     match driftly_config::load(&driftly_config::default_path()) {
         Ok(loaded) => Ok(serde_json::json!({
@@ -854,7 +959,7 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("driftly: {error}");
             if cli.notify {
-                let _ = notification(&error).spawn();
+                let _ = daemon::notification(&error).spawn();
             }
             ExitCode::FAILURE
         }
@@ -880,6 +985,106 @@ mod tests {
         assert_eq!(targets(&words(&["none"])), Ok(Some(Target::Nothing)));
         assert!(targets(&words(&["3", "selected"])).is_err());
         assert!(targets(&words(&["3", "x"])).is_err());
+    }
+
+    #[test]
+    fn actions_takes_an_optional_id() {
+        let built = |args: &[&str]| command(Cli::try_parse_from(args).unwrap().command);
+        assert_eq!(
+            built(&["driftly", "actions"]),
+            Ok(Command::Actions { target: None })
+        );
+        assert_eq!(
+            built(&["driftly", "actions", "12"]),
+            Ok(Command::Actions {
+                target: Some(Target::Ids(vec![12]))
+            })
+        );
+        assert!(built(&["driftly", "actions", "x"]).is_err());
+    }
+
+    #[test]
+    fn link_unlink_refresh_and_open_parse_their_files_and_ids() {
+        let built = |args: &[&str]| command(Cli::try_parse_from(args).unwrap().command);
+        assert_eq!(
+            built(&["driftly", "link", "/notes/plan.md", "4"]),
+            Ok(Command::Link {
+                file: Some("/notes/plan.md".into()),
+                target: Target::Ids(vec![4]),
+            })
+        );
+        assert_eq!(
+            built(&["driftly", "link", "--choose"]),
+            Ok(Command::Link {
+                file: None,
+                target: Target::Selected,
+            })
+        );
+        assert!(built(&["driftly", "link"]).is_err());
+        assert!(built(&["driftly", "link", "--choose", "a.md", "4"]).is_err());
+        let Ok(Command::Link {
+            file: Some(relative),
+            ..
+        }) = built(&["driftly", "link", "plan.md"])
+        else {
+            panic!("a relative path links");
+        };
+        assert!(relative.starts_with('/') && relative.ends_with("/plan.md"));
+        assert_eq!(
+            built(&["driftly", "unlink"]),
+            Ok(Command::Unlink {
+                target: Target::Selected
+            })
+        );
+        assert_eq!(
+            built(&["driftly", "unlink", "4"]),
+            Ok(Command::Unlink {
+                target: Target::Ids(vec![4])
+            })
+        );
+        assert_eq!(
+            built(&["driftly", "refresh"]),
+            Ok(Command::Refresh { ids: Vec::new() })
+        );
+        assert_eq!(
+            built(&["driftly", "refresh", "3", "9"]),
+            Ok(Command::Refresh { ids: vec![3, 9] })
+        );
+        assert!(built(&["driftly", "refresh", "x"]).is_err());
+        assert_eq!(
+            built(&["driftly", "open", "folder"]),
+            Ok(Command::Open {
+                place: OpenPlace::Folder,
+                target: Target::Selected,
+            })
+        );
+        let Ok(Command::Note(note)) = built(&["driftly", "note", "--file", "/notes/plan.md"])
+        else {
+            panic!("note --file parses");
+        };
+        assert_eq!(note.file.as_deref(), Some("/notes/plan.md"));
+        assert!(Cli::try_parse_from(["driftly", "note", "--file", "a.md", "--text", "x"]).is_err());
+    }
+
+    #[test]
+    fn note_and_set_pass_wrap_and_max_height_on() {
+        let built = |args: &[&str]| command(Cli::try_parse_from(args).unwrap().command);
+        let Ok(Command::Set(set)) =
+            built(&["driftly", "set", "--wrap", "320", "--max-height", "auto"])
+        else {
+            panic!("set parses");
+        };
+        assert_eq!(
+            (set.wrap.as_deref(), set.max_height.as_deref()),
+            (Some("320"), Some("auto"))
+        );
+        let Ok(Command::Note(note)) = built(&["driftly", "note", "--wrap", "auto"]) else {
+            panic!("note parses");
+        };
+        assert_eq!(
+            (note.wrap.as_deref(), note.max_height),
+            (Some("auto"), None)
+        );
     }
 
     #[test]
@@ -925,15 +1130,5 @@ mod tests {
                 tab: MenuTab::Hotkeys
             }
         ));
-    }
-
-    #[test]
-    fn a_failure_is_notified_under_the_driftly_name() {
-        let command = notification("2 are selected");
-        assert_eq!(command.get_program(), "notify-send");
-        assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            ["-a", "driftly", "--", "driftly", "2 are selected"]
-        );
     }
 }

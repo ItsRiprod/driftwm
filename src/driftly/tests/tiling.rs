@@ -59,6 +59,7 @@ fn frame(id: u64, rect: Rect) -> Item {
             width: 4.0,
             font_size: 16.0,
         },
+        broken: false,
     }
 }
 

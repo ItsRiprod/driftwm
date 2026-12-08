@@ -16,7 +16,7 @@ use smithay::wayland::selection::data_device::{
     SelectionRequestError, request_data_device_client_selection, set_data_device_selection,
 };
 
-use super::editor::{Key, TextKind, key_for};
+use super::editor::{Key, TextKind, Typeset, key_for};
 use super::{Editing, Laser};
 use crate::state::DriftWm;
 
@@ -98,10 +98,11 @@ impl DriftWm {
             .ok_or_else(|| format!("item {id} has no text"))?
             .to_string();
         let font_size = item.style.font_size;
-        let kind = TextKind::of(&item.shape);
+        let typeset = Typeset::of(&item.shape);
         if self.annotations.subscribers.is_empty() {
             return Err("nothing is subscribed to receive the text".into());
         }
+        self.close_annotation_menu();
         self.finish_annotation_edit();
         self.cancel_annotation_pick();
         let scale = self.decoration_scale;
@@ -109,7 +110,7 @@ impl DriftWm {
             let mut texts = self.annotations.texts.borrow_mut();
             texts.remove(id);
             texts
-                .view(id, &text, &kind, font_size, scale, true)
+                .view(id, &text, &typeset, font_size, scale, true)
                 .ok_or("fonts are not loaded yet")?;
         }
         self.annotations.editing = Some(Editing { id, repeat: None });
@@ -415,11 +416,14 @@ impl DriftWm {
             .borrow_mut()
             .get_mut(id)
             .and_then(|view| view.task_at(at.x - rect.x, at.y - rect.y));
-        let Some(text) = spot.and_then(|spot| super::lists::toggled(shape.text()?, spot)) else {
+        let Some((line, index)) = spot.filter(|(line, index)| {
+            shape
+                .text()
+                .is_some_and(|text| driftly_core::edit::toggle_task(text, *line, *index).is_some())
+        }) else {
             return false;
         };
-        self.commit_annotation_text(id, text);
-        self.mark_all_dirty();
+        self.emit_annotation(&Event::ToggleWanted { id, line, index });
         true
     }
 

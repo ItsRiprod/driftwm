@@ -1,14 +1,48 @@
 use std::ops::{Range, RangeInclusive};
 
 use driftly_core::protocol::CodeTheme;
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{BlockQuoteKind, Event, MetadataBlockKind, Options, Parser, Tag, TagEnd};
 
 use super::code::{self, Block};
 use super::rewrite::Lines;
 
-pub(super) const OPTIONS: Options = Options::ENABLE_STRIKETHROUGH
+const OPTIONS: Options = Options::ENABLE_STRIKETHROUGH
     .union(Options::ENABLE_TASKLISTS)
-    .union(Options::ENABLE_WIKILINKS);
+    .union(Options::ENABLE_WIKILINKS)
+    .union(Options::ENABLE_GFM);
+
+pub(super) fn frontmatter(text: &str) -> Option<Range<usize>> {
+    if !text.starts_with("---") {
+        return None;
+    }
+    let mut probe =
+        Parser::new_ext(text, Options::ENABLE_YAML_STYLE_METADATA_BLOCKS).into_offset_iter();
+    match probe.next()? {
+        (Event::Start(Tag::MetadataBlock(MetadataBlockKind::YamlStyle)), range)
+            if range.start == 0 =>
+        {
+            Some(range)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn parse(text: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
+    let skip = frontmatter(text).map_or(0, |range| range.end);
+    Parser::new_ext(&text[skip..], OPTIONS)
+        .into_offset_iter()
+        .map(move |(event, range)| (event, range.start + skip..range.end + skip))
+}
+
+fn callout_color(kind: BlockQuoteKind) -> [u8; 4] {
+    match kind {
+        BlockQuoteKind::Note => [88, 166, 255, 255],
+        BlockQuoteKind::Tip => [63, 185, 80, 255],
+        BlockQuoteKind::Important => [163, 113, 247, 255],
+        BlockQuoteKind::Warning => [210, 153, 34, 255],
+        BlockQuoteKind::Caution => [248, 81, 73, 255],
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tone {
@@ -50,6 +84,8 @@ pub struct Panel {
 pub struct Formatted {
     pub lines: Vec<Spans>,
     pub panels: Vec<Panel>,
+    pub hangs: Vec<usize>,
+    pub folded: Vec<usize>,
 }
 
 pub(super) struct Marker {
@@ -129,6 +165,7 @@ struct Painter<'a> {
     frames: Vec<Frame>,
     code: bool,
     fences: Vec<(usize, usize)>,
+    hangs: Vec<usize>,
     images: usize,
     bare_task: Range<usize>,
 }
@@ -148,6 +185,7 @@ impl<'a> Painter<'a> {
             frames: Vec::new(),
             code: false,
             fences: Vec::new(),
+            hangs: Vec::new(),
             images: 0,
             bare_task: 0..0,
         }
@@ -173,7 +211,7 @@ impl<'a> Painter<'a> {
         at..at + rest.iter().take_while(|byte| blank(byte)).count()
     }
 
-    fn pin_quote_prefixes(&mut self, range: Range<usize>) {
+    fn pin_quote_prefixes(&mut self, range: Range<usize>, tone: Tone) {
         let bytes = self.text.as_bytes();
         let end = range.end.min(bytes.len());
         let mut at = range.start;
@@ -186,10 +224,39 @@ impl<'a> Painter<'a> {
                 .take_while(|byte| blank(byte) || **byte == b'>')
                 .count();
             if bytes[at..at + prefix].contains(&b'>') {
-                self.pins.push((at..at + prefix, Some(Tone::Muted)));
+                self.pins.push((at..at + prefix, Some(tone)));
             }
             at = line_end + 1;
         }
+    }
+
+    fn callout_tag(&mut self, start: usize, tone: Tone) {
+        let line = &self.text[start..];
+        let line = &line[..line.find('\n').unwrap_or(line.len())];
+        let Some(open) = line.find("[!") else {
+            return;
+        };
+        let Some(close) = line[open..].find(']') else {
+            return;
+        };
+        let (open, close) = (start + open, start + open + close);
+        self.marks.push((open..open + 2, Mark::Hidden));
+        self.marks.push((close..close + 1, Mark::Hidden));
+        self.paint(open + 2..close, |style| {
+            style.hidden = false;
+            style.bold = true;
+            style.tone = tone;
+        });
+    }
+
+    fn fold(&mut self, front: Range<usize>, shown: bool) {
+        self.paint(front, |style| {
+            *style = Style {
+                hidden: !shown,
+                tone: Tone::Faint,
+                ..Style::default()
+            };
+        });
     }
 
     fn task_marker(&mut self, range: Range<usize>, checked: bool) {
@@ -268,16 +335,21 @@ impl<'a> Painter<'a> {
             }
             Tag::Strikethrough => self.syntax(range, |style| style.strike = true),
             Tag::Link { .. } => self.syntax(range, |style| style.underline = true),
-            Tag::BlockQuote(_) => {
+            Tag::BlockQuote(kind) => {
                 self.paint(range.clone(), |style| {
                     style.hidden = false;
                     style.tone = Tone::Muted;
                 });
-                self.pin_quote_prefixes(range);
+                let tone = kind.map_or(Tone::Muted, |kind| Tone::Color(callout_color(kind)));
+                self.pin_quote_prefixes(range.clone(), tone);
+                if kind.is_some() {
+                    self.callout_tag(range.start, tone);
+                }
             }
             Tag::List(_) => self.frames.push(Frame::List),
             Tag::Item => {
                 let found = marker(self.text, range.start);
+                self.hangs.push(found.body);
                 let marker = found.sign.start..found.content;
                 self.pins.push((marker.clone(), Some(Tone::Muted)));
                 self.syntax(range.clone(), |_| {});
@@ -334,6 +406,7 @@ impl<'a> Painter<'a> {
         let lines = Lines::of(text);
         let ink = Tone::Color(super::highlight::foreground(self.theme));
         for row in &block.rows {
+            self.hangs.push(self.blanks_after(row.content.start).end);
             self.paint(row.content.clone(), |style| style.tone = ink);
             self.paint(lines.starts[row.line]..row.content.start, |style| {
                 style.mono = false;
@@ -394,7 +467,20 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn lines(mut self, revealed: Option<usize>) -> Vec<Spans> {
+    fn hang(&self, line: Range<usize>) -> usize {
+        let bytes = self.text.as_bytes();
+        let prefix = bytes[line.clone()]
+            .iter()
+            .take_while(|byte| blank(byte) || **byte == b'>')
+            .count();
+        self.hangs
+            .iter()
+            .filter(|at| line.contains(at) || **at == line.end)
+            .max()
+            .map_or(prefix, |at| at - line.start)
+    }
+
+    fn lines(mut self, revealed: Option<usize>, folded: &[usize]) -> (Vec<Spans>, Vec<usize>) {
         let fences = std::mem::take(&mut self.fences);
         for (range, tone) in std::mem::take(&mut self.pins) {
             self.paint(range, |style| {
@@ -421,14 +507,16 @@ impl<'a> Painter<'a> {
         }
         let mut start = 0;
         let mut lines = Vec::new();
+        let mut hangs = Vec::new();
         for (index, line) in self.text.split('\n').enumerate() {
+            hangs.push(self.hang(start..start + line.len()));
             let cells = &mut self.cells[start..start + line.len()];
             let fence = fences.iter().find(|(fence, _)| *fence == index);
             settle(
                 cells,
                 line.as_bytes(),
                 revealed == Some(index),
-                fence.is_some(),
+                fence.is_some() || folded.contains(&index),
             );
             if let Some((_, column)) = fence {
                 let [r, g, b, a] = super::highlight::foreground(self.theme);
@@ -442,11 +530,11 @@ impl<'a> Painter<'a> {
             lines.push(runs(cells));
             start += line.len() + 1;
         }
-        lines
+        (lines, hangs)
     }
 }
 
-fn settle(cells: &mut [Style], bytes: &[u8], revealed: bool, fence: bool) {
+fn settle(cells: &mut [Style], bytes: &[u8], revealed: bool, collapsing: bool) {
     let indent = bytes.iter().take_while(|byte| blank(byte)).count();
     for cell in &mut cells[..indent] {
         cell.hidden = false;
@@ -458,7 +546,7 @@ fn settle(cells: &mut [Style], bytes: &[u8], revealed: bool, fence: bool) {
     for cell in cells.iter_mut().filter(|cell| cell.hidden) {
         cell.strike = false;
         cell.underline = false;
-        if revealed || empty && !fence {
+        if revealed || empty && !collapsing {
             cell.hidden = false;
             cell.tone = Tone::Faint;
         }
@@ -480,13 +568,22 @@ fn runs(cells: &[Style]) -> Spans {
 pub fn spans(text: &str, revealed: Option<usize>, theme: CodeTheme) -> Formatted {
     let blocks = code::blocks(text);
     let mut painter = Painter::new(text, theme);
-    for (event, range) in Parser::new_ext(text, OPTIONS).into_offset_iter() {
+    for (event, range) in parse(text) {
         painter.event(event, range);
+    }
+    let starts = Lines::of(text).starts;
+    let mut folded = Vec::new();
+    if let Some(front) = frontmatter(text) {
+        let lines = starts.partition_point(|start| *start < front.end);
+        let shown = revealed.is_some_and(|line| line < lines);
+        painter.fold(front, shown);
+        if !shown {
+            folded.extend(0..lines);
+        }
     }
     for block in &blocks {
         painter.code_block(block);
     }
-    let starts = Lines::of(text).starts;
     let panels = blocks
         .iter()
         .map(|block| {
@@ -510,9 +607,12 @@ pub fn spans(text: &str, revealed: Option<usize>, theme: CodeTheme) -> Formatted
             }
         })
         .collect();
+    let (lines, hangs) = painter.lines(revealed, &folded);
     Formatted {
-        lines: painter.lines(revealed),
+        lines,
         panels,
+        hangs,
+        folded,
     }
 }
 
@@ -544,6 +644,16 @@ mod tests {
             .find(|(found, _)| found == piece)
             .unwrap_or_else(|| panic!("no span '{piece}' in {:?}", line(text, None, index)))
             .1
+    }
+
+    #[test]
+    fn a_line_hangs_after_its_list_marker_quote_prefix_or_code_indent() {
+        let hangs = |text: &str| spans(text, None, CodeTheme::default()).hangs;
+        assert_eq!(hangs("plain\n# Title"), [0, 0]);
+        assert_eq!(hangs("- item\n12. step\n- [ ] task"), [2, 4, 6]);
+        assert_eq!(hangs("> quoted\n> - nested"), [2, 4]);
+        assert_eq!(hangs("- a\n  - b\n  more"), [2, 4, 2]);
+        assert_eq!(hangs("```sh\n  run --flag\nx\n```"), [0, 2, 0, 0]);
     }
 
     #[test]
@@ -708,6 +818,88 @@ mod tests {
         assert!(line("- [y]", None, 0).iter().all(|(_, style)| !style.mono));
     }
 
+    const FRONT: &str = "---\ntitle: Plan\ntags: [a]\n---\n# Plan\nbody";
+
+    #[test]
+    fn leading_frontmatter_hides_and_its_rows_fold_away() {
+        let formatted = spans(FRONT, None, CodeTheme::default());
+        assert_eq!(formatted.folded, [0, 1, 2, 3]);
+        for index in 0..4 {
+            assert!(
+                line(FRONT, None, index)
+                    .iter()
+                    .all(|(_, style)| style.hidden),
+                "line {index}"
+            );
+        }
+        assert_eq!(style_of(FRONT, 4, "Plan").heading, 1);
+        assert_eq!(hidden(FRONT, None, 4), ["# "]);
+        assert_eq!(frontmatter(FRONT), Some(0..FRONT.find("\n# Plan").unwrap()));
+    }
+
+    #[test]
+    fn frontmatter_shows_as_source_while_the_cursor_is_inside_it() {
+        let formatted = spans(FRONT, Some(1), CodeTheme::default());
+        assert!(formatted.folded.is_empty());
+        for index in 0..4 {
+            assert!(
+                line(FRONT, Some(1), index)
+                    .iter()
+                    .all(|(_, style)| !style.hidden && style.tone == Tone::Faint),
+                "line {index}"
+            );
+        }
+        assert!(
+            !spans(FRONT, Some(5), CodeTheme::default())
+                .folded
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_dashed_block_after_the_start_stays_a_rule_and_text() {
+        let text = "intro\n\n---\nkept: visible\n---";
+        assert_eq!(frontmatter(text), None);
+        assert!(spans(text, None, CodeTheme::default()).folded.is_empty());
+        assert!(hidden(text, None, 3).is_empty());
+        assert_eq!(
+            frontmatter("---\n\n---\nx"),
+            None,
+            "an empty first line is no frontmatter"
+        );
+    }
+
+    #[test]
+    fn a_callout_colors_its_kind_and_prefixes_and_hides_its_brackets() {
+        let text = "> [!WARNING]\n> mind the gap";
+        let color = Tone::Color(callout_color(BlockQuoteKind::Warning));
+        assert_eq!(hidden(text, None, 0), ["[!", "]"]);
+        let word = style_of(text, 0, "WARNING");
+        assert!(word.bold && word.tone == color);
+        assert_eq!(style_of(text, 1, "> ").tone, color);
+        assert_eq!(style_of(text, 1, "mind the gap").tone, Tone::Muted);
+        assert!(
+            hidden(text, Some(0), 0).is_empty(),
+            "the typed line shows its source"
+        );
+    }
+
+    #[test]
+    fn an_unknown_or_inline_callout_stays_a_plain_quote() {
+        for text in ["> [!FOO]\n> body", "> [!NOTE] inline\n> body"] {
+            assert_eq!(style_of(text, 1, "> body").tone, Tone::Muted, "{text}");
+            assert!(hidden(text, None, 0).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_code_block_is_found_after_the_frontmatter_and_never_inside_it() {
+        let text = "---\nrun: |\n  ```\n---\n```sh\nls\n```";
+        let blocks = code::blocks(text);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(*blocks[0].lines.start(), 4);
+    }
+
     #[test]
     fn a_quote_keeps_its_prefix_on_every_line() {
         let text = "> one\n> two *x*";
@@ -727,14 +919,16 @@ mod tests {
             let spans = line(text, None, fence);
             assert!(spans.iter().all(|(_, style)| style.hidden), "{spans:?}");
         }
-        let body = style_of(text, 1, "let x = 1;");
-        assert_eq!(
-            (body.tone, body.mono),
-            (
-                Tone::Color(super::super::highlight::foreground(CodeTheme::default())),
-                true
-            )
-        );
+        let body = line(text, None, 1);
+        let pieces: String = body.iter().map(|(piece, _)| piece.as_str()).collect();
+        assert_eq!(pieces, "let x = 1;");
+        assert!(body.iter().all(|(_, style)| style.mono && !style.hidden));
+        if let [(_, plain)] = body.as_slice() {
+            assert_eq!(
+                plain.tone,
+                Tone::Color(super::super::highlight::foreground(CodeTheme::default()))
+            );
+        }
         assert!(style_of(text, 3, "x").mono);
         assert!(line(text, None, 5).is_empty());
         let shown = line(text, Some(0), 0);

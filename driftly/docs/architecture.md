@@ -141,14 +141,19 @@ out-of-range input with a message and changes nothing.
 | `window { id }` | a window's app id, title, content rectangle and `csd` (client-decorated); a stand-in answers with its app id, an empty title, its `csd` origin and the content rectangle the launched window will have |
 | `standin { app_id, rect, csd }` | a dormant stand-in (driftwm's suspended window) whose visual frame is `rect` (canvas, Y down, top-left corner); answered with `standin { id }`, its window id |
 | `dismiss { ids }` | close those of the windows that are still stand-ins; answered with `dismissed { ids }`, the ones it closed; a live window is never closed |
+| `menu { menu: { token, around, rows } }` | open the actions menu on the focused output beside `around` (canvas, Y down; a point is a rectangle of size 0); `null` closes it. A row is `action { id, label }` or `choices { label, choices: [{ id, label, swatch, current }] }`; the compositor draws them and reports the chosen `id`, it never learns what an entry does. Refused without a subscriber, while locked or hidden, on a fullscreen output, while the pointer is in another drag, and for 0 or more than 16 rows, 0 or more than 12 choices in a row, a label over 64 characters (empty only on a swatch) or an id used twice |
 | `view` | the focused output: name, logical `size`, `zoom`, `usable` (the output minus layer-shell exclusive zones, output-local px, what driftwm's own fit uses) and `area` (that rectangle on the canvas, Y down), at the view an animation in flight lands on |
 | `subscribe` | turn the connection into the event stream |
 
 An `Item` has an id, a layer (`below`, `{attached: WINDOW}`, `above`), a style (color, width, font
 size) and a shape: `rect`, `ellipse`, `underline`, `freehand`, `frame` (title, optional `around`
 window ids and padding, optional frame number `slot` 1 to 9, drawn as a badge), `connector` (two anchors, route, heads, dashed, label), `note` (top-left
-corner, text, style `plain` or `sticky`; a note written before
-styles carries `sticky: true` and still loads). An anchor is
+corner, text, style `plain` or `sticky`, optional `wrap` width and `max_height` cap, both measured
+from the top-left corner and absent when automatic, optional `file`, the absolute path of the
+file it is linked to; a note written before
+styles carries `sticky: true` and still loads). An item also carries `broken: true` while its
+linked file cannot be read; it is never saved, the daemon sets it from what it knows at run time,
+and the compositor dims the note and draws a red chip with the file's name for it. An anchor is
 `{point: [x, y]}`, `{window: ID}` or `{item: ID}`; a connector is below or above, never attached,
 and cannot anchor to a connector. A below or above item is in canvas coordinates (Y down, as inside
 driftwm); an attached one is relative to its window's content origin. The compositor resolves the
@@ -166,7 +171,12 @@ Events, each a line `{"Annotation": ...}`: `picked { token, picked }`, `pick_can
 `close-window` runs with the pointer over an annotation,
 `changed { changes: [{ id, shape }], revision }` at the end of a drag or reshape (one event for every item
 the drag moved), `edited { id, text, revision }` when typing ends, `workspace { name }` when a bar
-activates a workspace, `config_reloaded` when a changed `driftly.lua` has been applied.
+activates a workspace, `config_reloaded` when a changed `driftly.lua` has been applied,
+`context { id, at }` on a plain right-click on an item (canvas point), `chosen { token, id }`
+when an entry of the actions menu is chosen, `edit_wanted { id }` on a double-click on a note,
+title or label (the compositor never starts typing itself; the daemon answers with `edit`),
+`toggle_wanted { id, line, index }` on a click on a drawn checkbox outside typing (the daemon
+toggles the text with `driftly_core::edit::toggle_task` and patches).
 The token lets the daemon ignore the cancellation of a pick it has already replaced.
 
 The revision counts every change to the item list: each `set` and `patch`, and the two changes
@@ -245,7 +255,8 @@ Ownership rules:
 Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `editing.rs`):
 
 - one cosmic-text `Editor` per note, and one per title or label while it is typed into, rastered
-  into a `MemoryRenderBuffer` at the decoration scale only when text, cursor or selection change
+  into a `MemoryRenderBuffer` at the decoration scale only when text, cursor, selection, wrap
+  width, height cap or typing state change
 - keys reach it through `annotation_key` in the keyboard filter; a key your driftwm config binds
   is left alone, modifier keys pass through, everything else is intercepted, so the focused
   application sees nothing and keyboard focus never moves
@@ -253,7 +264,12 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
 - paste reads the selection through a pipe without blocking; copy and cut set a compositor-owned
   selection served by `SelectionHandler::send_selection`
 - the item keeps its old text until typing ends, so the daemon and the compositor never disagree
-  mid-edit; the daemon gets one `edited` event and records one undo step
+  mid-edit; the daemon gets one `edited` event and records one undo step. A patch that changes
+  the item being typed in changes only the item: `replace` keeps `editing` and the view, and
+  `Texts::view` never rebuilds a view that is typed into, so the typed text wins when typing ends.
+  That is why typing starts only from the daemon (`edit`), which reads a linked note first
+- a note's raster is at most 8192 physical pixels high and wide (`MAX_RASTER` in `editor.rs`),
+  typed into or not, so a long note never asks for a texture the GPU refuses
 - code blocks are found once per text by `code::blocks` (`src/driftly/annotations/code.rs`): each
   block's fence lines, the byte range of every body line without its quote or list prefix, and its
   language. Painting, the panel and code editing all read this one list
@@ -277,6 +293,15 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
   always holds the source and cursor offsets never need mapping. The line the cursor is on is
   styled with its syntax shown instead, restyled when the cursor changes line; a view that is not
   typed into reveals nothing
+- every parse goes through `markdown::parse` (styling, `code::blocks`, list editing), which skips a
+  leading YAML frontmatter block. pulldown-cmark 0.13's `ENABLE_YAML_STYLE_METADATA_BLOCKS` is
+  checked at any unindented block start, not only at the top, so it only probes a text that
+  starts with `---`, and a block found at byte 0 is cut off before the real parse. Its lines are
+  hidden and fold to a row of almost no height (`FOLDED_ROW`, a row of exactly 0 hangs
+  cosmic-text's layout), and the whole block shows as faint source while the cursor is in it.
+  `ENABLE_GFM` gives callout quotes their `BlockQuoteKind`: the tag line keeps the kind word bold
+  in the kind's color, hides `[!` and `]` off the typed line, and the block's `>` prefixes take the
+  same color
 - never hidden: leading whitespace, list numbers, quote prefixes, rules, images, and a line that
   would otherwise show nothing, except a fence line
 - a code block's fence lines are hidden off the typed line and their rows shrink to padding (a row
@@ -301,9 +326,8 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
   list item that the parser folded into a paragraph (an empty item or a list not starting at 1
   cannot interrupt a paragraph, which is exactly what Tab on a fresh item produces). Renumbering
   touches only the lists on the edited lines
-- a click on a drawn box outside typing commits through the same path as finishing an edit
-  (`commit_annotation_text`), so the daemon records one undo step; the press is swallowed so the
-  client under it never sees the release
+- a click on a drawn box outside typing sends `toggle_wanted` and the daemon changes the text, as
+  one undo step; the press is swallowed so the client under it never sees the release
 - colors come from the look at raster time (`Ground`), so a change of ink restyles without a new
   layout: dimmed tones are the ink at lower alpha; code keeps the theme's colors on either note
   because it always sits on the theme's background, and so does the cursor while it is in a block
@@ -312,6 +336,49 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
   what keeps hidden syntax from being rastered at size 0
 - the `edited` event carries the raw text, so the compositor's copy and the daemon's agree without
   another round trip
+- a note with a `wrap` width sets it as the buffer width, so cosmic-text wraps words
+  (`WordOrGlyph`), and the note is exactly that wide. A wrapped list item, quote line or code row
+  hangs its later rows under its text: `markdown::spans` gives each line a hang column (after the
+  item marker, the quote prefix, or a code row's own indent), the view measures that column's x on
+  the first row, and if the line wraps it lays that one line out again narrower by that much
+  (`BufferLine::layout` takes its own width, and the buffer keeps a line's layout until the line or
+  the buffer width changes). `Canvas` then moves every later row of the line right by the same
+  amount as it draws glyphs, the cursor, selections and decorations, and a click is moved back
+  before cosmic-text hit-tests it. Bullets and boxes sit on first rows, so their click targets need
+  no shift. Known limit: the first row of a hanging line also wraps at the narrower width, so it can
+  break up to one indent early. Up and Down move by glyph index in cosmic-text 0.19, not by x, so
+  the shift does not change them
+- a `max_height` cuts the frame there unless the note is being typed in; the raster stops at the
+  cut and its last one and a half rows fade out (all four channels, the buffer is premultiplied).
+  Query bounds, hits, arrow ends and the selection outline all come from that frame. The wrap
+  width, the cap and the typing state are part of the raster's cache key, and a change of wrap or
+  cap only lays the view out again, without reshaping
+- a selected note that is not being typed in has three handles from `edit::note_handles` on its
+  drawn frame: right sets `wrap`, bottom sets `max_height`, the corner both (`edit::reshape`
+  measures from the note's corner). A drag ends in one `changed` event, one undo step. A
+  double-click on a handle commits `edit::auto` through the same path, which clears what that
+  handle sets; double-clicking the text still starts typing because a handle press never counts
+  as a text click
+
+The actions menu (`src/driftly/annotations/menu.rs`):
+
+- a right press with no ctrl, alt or logo on an item, while not typing, not locked and with a
+  subscriber, sends `context` and is swallowed (the release is too); anywhere else it goes on to
+  driftwm. The daemon selects the item unless it is already selected, then sends `menu`
+- the layout is computed when the menu opens, in screen pixels: labels through `text::Labels`
+  (kept per `(MENU_ID, n)`) at 14 px times `ui.scale`, so hit-testing needs no frame and the size
+  never follows the zoom. The panel goes right of the anchor, else left, the bottom edges line up
+  when it would run off, and it is clamped into the output's usable area
+- it is drawn first in the `above` pass, only on the output it opened on, in output-local
+  coordinates like the pick hint: the panel in the hint's color, the current choice on the
+  accent, a ring around the current swatch, the hovered or keyboard entry lighter
+- a `MenuGrab` holds the pointer: motion moves the cursor, a left press on an entry closes the
+  menu and then sends `chosen` (so a pick the entry starts finds the pointer free), any press
+  outside closes it and is consumed
+- keys reach it through `annotation_key` the way typing does: bound keys and modifiers pass,
+  arrows move, Enter chooses, Escape closes, the rest is swallowed
+- it closes when a pick or typing starts, and after any request that changes the selection, locks
+  or hides the board, or leaves it without a subscriber (`revalidate_annotation_menu` in `serve`)
 
 The laser is a calloop timer at 60 Hz that samples the pointer only while it is on; it asks for a
 frame when the pointer moved or the trail is still fading, so a resting laser costs no frames.
@@ -388,7 +455,7 @@ Small hook calls in upstream files; everything else is in new files under `src/d
 | `src/ipc/client.rs` | print the new response |
 | `src/render/mod.rs` | compile shaders; push attached items before each window, and before each stand-in's chrome; the `above` and `below` buckets and the blur prefix |
 | `src/input/pointer.rs` | `annotation_button` first in `on_pointer_button` |
-| `src/input/keyboard.rs` | `annotation_key` in the key filter (Escape and Enter during a pick, every key while typing) |
+| `src/input/keyboard.rs` | `annotation_key` in the key filter (Escape and Enter during a pick, every key while typing or while the actions menu is open) |
 | `src/text.rs` | `with_text_engine`; the three buffer setters in `shape_line` without the font system argument, as cosmic-text 0.19 takes them |
 | `src/handlers/mod.rs` | `send_selection` for text copied out of a note; a foreign-toplevel `activate` (rofi's window switcher, a taskbar) goes through `activate_window_on_active_output`, which reveals the window on the pointer's output unless it is pinned or fullscreen, where it stays output-local |
 | `src/state/navigation.rs` | the body of `activate_window_output_local` split out as `activate_window_on(window, output)` |
@@ -407,6 +474,61 @@ Small hook calls in upstream files; everything else is in new files under `src/d
   empty one
 - marks attach by window id at run time and by app id and title in the saved board; when the
   window list changes the daemon rebinds, and an unbound mark is left out of the list it sends
+- the actions menu is built in `session/actions.rs` from the selected objects: every row is a
+  `Command` exactly as the CLI parses it, on `Target::Selected`. Which rows show uses
+  `Setting::fits`, the same rule `set` uses for its skips and errors (and `Restyle` for what it
+  changes), so the two never disagree. The daemon keeps the commands under the menu's token and
+  runs the chosen one through `Session::command`, the control socket's own entry, with
+  `Responder::Notify`, which turns a failure into a desktop notification since no client waits;
+  a command that answers later (a pick, a title edit) keeps that responder the same way.
+  `driftly actions` answers when the menu opens
+- linked notes (`linked.rs` for the files, `session/links.rs` for the board):
+  - no file is touched on the board thread. Each job runs on its own short thread
+    (`linked::spawn`) and posts `Msg::Linked(path, outcome)` back; a path has at most one job
+    in flight, so a hung network share parks only its own thread and its own notes
+  - a check compares the file's modified time, size and inode with the stamp of the last read or
+    write and reads only when one differs; a file that is not UTF-8, not a regular file or longer
+    than `MAX_FILE_TEXT` (8192 characters) is broken and not read (`Fault::Unusable`; a file that
+    is gone is `Fault::Missing`). A write runs the same checks on the file before replacing it,
+    so a file that changed into one the daemon cannot hold is never overwritten. One trailing
+    newline is taken off on reading and put back on writing
+  - `Links` keeps per path the stamp, the text the file holds as far as the daemon knows, the
+    fault and a queued write; a later write replaces a queued one (last save wins) and a read that
+    lands while a write is queued is ignored. An unusable path takes no write and drops a queued
+    one; a missing path keeps a queued write but sends none until the next read of the path
+  - every daemon change of a linked note's text reaches the file through one place, the start of
+    `sync`: a note whose text differs from the known text queues a write and its twins on the
+    same path take the text. The note being typed in (`typing`, set whenever the daemon sends
+    `edit`) is skipped until `edited`. The first sight of a path adopts the board's text, and a
+    loaded or pasted note takes the known text, so a stale copy is never written. An unusable
+    path is skipped, so a change that reaches its note (undo, redo) stays on the board until a
+    read succeeds and replaces it as any read does
+  - typing and box clicks on a linked note wait for its read, then are refused while the path is
+    broken (`cannot edit: REASON`, `cannot tick a box: REASON`); a double-click or box click
+    answers through `Responder::Notify`, so its refusal becomes a notification
+  - `unlink` clears the note's `file` in one step without touching the file, and drops the
+    path's `Links` entry (a queued write included) once no note uses the path; `Links::forget`
+    keeps only an in-flight job's busy mark, so a path never has two jobs. Undo and redo go
+    through `Session::restore`, which compares the boards: a path a note lost is released the
+    same way, and a note that gained a path joins like a pasted one (`join_links` takes the known
+    text or adopts the board's, then reads with `History::retext`), so a relinked copy is never
+    written over the file
+  - reads happen at board load and paste (`History::retext` rewrites the stale copy in recorded
+    steps instead of adding a step), and on a click or new selection, before typing, on a
+    checkbox click, from Reload and `driftly refresh` (a changed text is one step; a batch joins
+    the step it started while `History::mark` has not moved). A command waits for its paths in a
+    `Waiter` with a deadline (1 s before typing starts on the copy, 5 s for replies), checked on
+    every pass of the loop
+  - writes go through `board::write_atomically`, shared with the board store: a temp file in the
+    target's folder, fsync, the old mode, rename over the symlink's target. A file that is gone is
+    never created; the text stays queued, is kept in `state.json` as `unsaved`, and is written by
+    the next read of that path. At exit the daemon ends typing, takes the last `edited`, and waits
+    up to 3 s for writes in flight
+  - Link to file... asks `org.freedesktop.portal.FileChooser.OpenFile` over zbus's blocking API on
+    its own thread (subscribing to the `Response` signal on the predicted request path first) and
+    keeps the command's responder until `Msg::Portal` answers; a cancel answers `cancelled`.
+    Show in folder calls `org.freedesktop.FileManager1.ShowItems`, else `xdg-open` on the folder;
+    opening runs on a thread that answers the responder, since a spawn in a hung folder blocks
 - the forgotten-key fallback is the menu's Hotkeys tab (`driftly menu hotkeys`, a rofi script
   mode in `rofi-driftly` that reads `driftly binds` and `config.reference.toml`); the bindings of
   the built-in modules carry a description each, whose `Frame:`, `Whiteboard:` or `Recording:`

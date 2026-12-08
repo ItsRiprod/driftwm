@@ -1,4 +1,6 @@
+use std::io::Write;
 use std::marker::PhantomData;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -282,6 +284,42 @@ pub fn valid_name(name: &str, noun: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let target = match std::fs::canonicalize(path) {
+        Ok(target) => target,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(e),
+    };
+    let mode = std::fs::metadata(&target)
+        .ok()
+        .map(|meta| meta.permissions().mode());
+    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a file path",
+        ));
+    };
+    let partial = dir.join(format!(".{}.partial", name.to_string_lossy()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode.unwrap_or(0o666))
+        .open(&partial)?;
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| match mode {
+            Some(mode) => file.set_permissions(std::fs::Permissions::from_mode(mode)),
+            None => Ok(()),
+        })
+        .and_then(|()| std::fs::rename(&partial, &target));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written
+}
+
 pub struct Store<T> {
     dir: PathBuf,
     kind: PhantomData<T>,
@@ -342,9 +380,7 @@ impl<T: Document> Store<T> {
         let fail = |e: std::io::Error| format!("cannot save {}: {e}", path.display());
         std::fs::create_dir_all(&self.dir).map_err(fail)?;
         let text = serde_json::to_string_pretty(document).map_err(|e| e.to_string())?;
-        let partial = self.dir.join(format!(".{name}.json.partial"));
-        std::fs::write(&partial, text + "\n").map_err(fail)?;
-        std::fs::rename(&partial, &path).map_err(fail)
+        write_atomically(&path, (text + "\n").as_bytes()).map_err(fail)
     }
 
     pub fn list(&self) -> Vec<String> {

@@ -58,11 +58,14 @@
 ---@field palette? table<string, string> Color names to "#rrggbb" or "#rrggbbaa"; renames, overrides or adds entries
 ---@field scale? number Multiplies every font, stroke and handle: 0.25 to 8 (default 1.0)
 ---@field sizes? table<string, number> Text size names to 6 to 100
+---@field terminal? string[] The terminal a linked note's Open terminal here runs: the program, then its arguments, {dir} is the note's folder; unset hides the entry
 ---@field widths? table<string, number> Stroke width names to 0.5 to 64
 
 ---@class driftly.WhiteboardDefaults
 ---@field arrow? driftly.Color An arrow's color (default "blue")
 ---@field auto_tile? boolean Tile windows into a frame they are sent to (default true)
+---@field file_note_max_height? number Height cap of a note made from a file with note --file: 0 for none, or 48 to 4000 (default 700.0)
+---@field file_note_wrap? number Wrap width of a note made from a file with note --file: 0 for none, or 48 to 4000 (default 560.0)
 ---@field frame? driftly.Color A frame's color (default "gray")
 ---@field frame_padding? number Space inside a frame when tiling: 0 to 1000 (default 32.0)
 ---@field highlighter_opacity? number 0.05 to 1 (default 0.45)

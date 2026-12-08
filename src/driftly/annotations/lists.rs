@@ -1,8 +1,8 @@
 use std::ops::Range;
 
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Tag, TagEnd};
 
-use super::markdown::{OPTIONS, marker};
+use super::markdown::{marker, parse};
 use super::rewrite::{Lines, Position, Rewrite, Shift, applied, blank, leading, shifted};
 
 struct Item {
@@ -28,7 +28,7 @@ impl Outline {
         let mut open = Vec::new();
         let mut opaque = Vec::new();
         let mut depth = 0;
-        for (event, range) in Parser::new_ext(text, OPTIONS).into_offset_iter() {
+        for (event, range) in parse(text) {
             match event {
                 Event::Start(Tag::BlockQuote(_)) => {
                     depth += 1;
@@ -350,16 +350,6 @@ pub fn nest(
     ))
 }
 
-pub fn toggled(text: &str, (line, index): Position) -> Option<String> {
-    let at = Lines::of(text).range(line)?.start + index;
-    let mark = match text.get(at..at + 3)? {
-        "[ ]" => "[x]",
-        "[x]" | "[X]" => "[ ]",
-        _ => return None,
-    };
-    Some(format!("{}{mark}{}", &text[..at], &text[at + 3..]))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,18 +515,5 @@ mod tests {
             nested("1. a\n   1. b\n2. c", (1, 7), None, true).as_deref(),
             Some("1. a\n2. b\n3. c")
         );
-    }
-
-    #[test]
-    fn a_box_toggles_between_open_and_checked() {
-        assert_eq!(
-            toggled("- [ ] a\n- [X] b", (0, 2)).as_deref(),
-            Some("- [x] a\n- [X] b")
-        );
-        assert_eq!(
-            toggled("- [ ] a\n- [X] b", (1, 2)).as_deref(),
-            Some("- [ ] a\n- [ ] b")
-        );
-        assert_eq!(toggled("- [ ] a", (0, 0)), None);
     }
 }

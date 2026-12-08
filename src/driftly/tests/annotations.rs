@@ -8,7 +8,8 @@ use driftly_core::model::{
 };
 use driftly_core::patch::Patch;
 use driftly_core::protocol::{
-    Change, CodeTheme, Event, Pick, PickMode, Request, Response, SelectMode,
+    Change, CodeTheme, Event, Menu, MenuChoice, MenuRow, Pick, PickMode, Request, Response,
+    SelectMode,
 };
 use smithay::backend::input::ButtonState;
 use smithay::desktop::Window;
@@ -36,6 +37,7 @@ fn rect(id: u64, layer: Layer, x: f64, y: f64) -> Item {
             width: 4.0,
             font_size: 16.0,
         },
+        broken: false,
     }
 }
 
@@ -372,6 +374,9 @@ fn note(id: u64, text: &str) -> Item {
         at: [100.0, 100.0],
         text: text.into(),
         style: NoteStyle::Plain,
+        wrap: None,
+        max_height: None,
+        file: None,
     };
     item
 }
@@ -1714,28 +1719,38 @@ fn click(f: &mut Fixture, at: (f64, f64)) -> bool {
 }
 
 #[test]
-fn clicking_a_drawn_box_toggles_its_task_without_selecting_or_editing_the_note() {
+fn clicking_a_drawn_box_asks_the_daemon_to_toggle_it_without_selecting_or_editing_the_note() {
     fonts();
-    let (mut f, _server, mut events) = board(vec![note(1, "- [ ] milk\n- [x] eggs")]);
+    let text = "- [ ] milk\n- [x] eggs";
+    let (mut f, _server, mut events) = board(vec![note(1, text)]);
     let open = box_on(&mut f, 0).expect("an open box is drawn");
     assert!(click(&mut f, open));
     assert!(
         f.state().swallowed_buttons.contains(&BTN_LEFT),
         "the release never reaches a client"
     );
-    let toggled = "- [x] milk\n- [x] eggs";
-    assert_eq!(text_of(&mut f), toggled);
-    assert_eq!(
-        received(&mut events),
-        [Event::Edited {
-            id: 1,
-            text: toggled.into(),
-            revision: 2,
-        }]
-    );
     let checked = box_on(&mut f, 1).expect("a checked box is drawn");
     assert!(click(&mut f, checked));
-    assert_eq!(text_of(&mut f), "- [x] milk\n- [ ] eggs");
+    assert_eq!(
+        received(&mut events),
+        [
+            Event::ToggleWanted {
+                id: 1,
+                line: 0,
+                index: 2,
+            },
+            Event::ToggleWanted {
+                id: 1,
+                line: 1,
+                index: 2,
+            },
+        ]
+    );
+    assert_eq!(
+        text_of(&mut f),
+        text,
+        "the daemon changes the text, not the click"
+    );
     assert!(
         f.state().annotations.editing.is_none(),
         "two quick clicks on boxes are not a double click"
@@ -1744,7 +1759,6 @@ fn clicking_a_drawn_box_toggles_its_task_without_selecting_or_editing_the_note()
     drag(&mut f, &[], (bounds.right() - 3.0, bounds.y + 8.0), None);
     let seen = received(&mut events);
     assert!(seen.contains(&Event::Clicked { id: 1 }), "{seen:?}");
-    assert_eq!(text_of(&mut f), "- [x] milk\n- [ ] eggs");
 }
 
 #[test]
@@ -1809,4 +1823,853 @@ fn shift_enter_and_shift_tab_stay_inside_the_list() {
     assert!(press(&mut f, plain, Keysym::x));
     press(&mut f, plain, Keysym::Escape);
     assert_eq!(text_of(&mut f), "1. a\n2. b\n   x");
+}
+
+const BTN_RIGHT: u32 = 0x111;
+
+fn swatch(id: u32, rgb: [u8; 3], current: bool) -> MenuChoice {
+    MenuChoice {
+        id,
+        label: String::new(),
+        swatch: Some(Color([rgb[0], rgb[1], rgb[2], 255])),
+        current,
+    }
+}
+
+fn chip(id: u32, label: &str, current: bool) -> MenuChoice {
+    MenuChoice {
+        id,
+        label: label.into(),
+        swatch: None,
+        current,
+    }
+}
+
+fn menu_rows() -> Vec<MenuRow> {
+    vec![
+        MenuRow::Choices {
+            label: "Color".into(),
+            choices: vec![
+                swatch(0, [255, 69, 58], false),
+                swatch(1, [10, 132, 255], true),
+            ],
+        },
+        MenuRow::Choices {
+            label: "Route".into(),
+            choices: vec![
+                chip(2, "straight", true),
+                chip(3, "elbow", false),
+                chip(4, "curve", false),
+            ],
+        },
+        MenuRow::Action {
+            id: 5,
+            label: "Delete".into(),
+        },
+    ]
+}
+
+fn open_menu(f: &mut Fixture, around: Rect, rows: Vec<MenuRow>) -> Result<Response, String> {
+    let menu = Menu {
+        token: 9,
+        around,
+        rows,
+    };
+    reply(f, Request::Menu { menu: Some(menu) })
+}
+
+fn menu_board() -> (Fixture, UnixStream, BufReader<UnixStream>) {
+    fonts();
+    let mut sticky = note(2, "hi");
+    sticky.shape.translate(500.0, 500.0);
+    let (mut f, server, events) = board(vec![rect(1, Layer::Below, 100.0, 100.0), sticky]);
+    f.state().annotations.select(vec![1]).unwrap();
+    (f, server, events)
+}
+
+fn opened(f: &mut Fixture) {
+    let around = Rect::new(100.0, 100.0, 200.0, 100.0);
+    assert_eq!(open_menu(f, around, menu_rows()), Ok(Response::Done));
+    assert!(f.state().annotations.menu.is_some());
+}
+
+fn on_screen(f: &mut Fixture, at: [f64; 2]) -> Point<f64, Logical> {
+    let state = f.state();
+    let (camera, zoom) = (state.camera(), state.zoom());
+    Point::from((at[0] / zoom + camera.x, at[1] / zoom + camera.y))
+}
+
+fn cell_center(f: &mut Fixture, index: usize) -> Point<f64, Logical> {
+    let rect = f.state().annotations.menu.as_ref().unwrap().cells[index].rect;
+    on_screen(f, [rect.x + rect.w / 2.0, rect.y + rect.h / 2.0])
+}
+
+fn panel(f: &mut Fixture) -> Rect {
+    f.state().annotations.menu.as_ref().unwrap().panel
+}
+
+fn press_at(f: &mut Fixture, button: u32, at: Point<f64, Logical>) -> bool {
+    motion(f, at);
+    let taken = f.state().annotation_button(button, ButtonState::Pressed, 0);
+    f.state()
+        .annotation_button(button, ButtonState::Released, 0);
+    taken
+}
+
+#[test]
+fn a_right_click_on_an_item_asks_for_its_menu_and_the_window_never_sees_it() {
+    let (mut f, _server, mut events) = menu_board();
+    assert!(press_at(&mut f, BTN_RIGHT, Point::from((150.0, 150.0))));
+    assert_eq!(
+        received(&mut events),
+        [Event::Context {
+            id: 1,
+            at: [150.0, 150.0]
+        }]
+    );
+    assert!(f.state().swallowed_buttons.contains(&BTN_RIGHT));
+}
+
+#[test]
+fn a_right_click_on_open_canvas_or_with_a_modifier_passes_through() {
+    let (mut f, _server, mut events) = menu_board();
+    assert!(!press_at(&mut f, BTN_RIGHT, Point::from((900.0, 150.0))));
+    key_press(&mut f, KEY_LEFTALT);
+    assert!(!press_at(&mut f, BTN_RIGHT, Point::from((150.0, 150.0))));
+    key_release(&mut f, KEY_LEFTALT);
+    assert!(received(&mut events).is_empty());
+}
+
+#[test]
+fn a_right_click_while_typing_or_locked_opens_nothing() {
+    let (mut f, _server, mut events) = menu_board();
+    assert_eq!(
+        reply(&mut f, Request::Edit { id: Some(2) }),
+        Ok(Response::Done)
+    );
+    let on_note = Point::from((605.0, 605.0));
+    assert!(!press_at(&mut f, BTN_RIGHT, on_note));
+    assert!(
+        f.state().annotations.editing.is_none(),
+        "the click ends typing"
+    );
+    let seen = received(&mut events);
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, Event::Context { .. })),
+        "{seen:?}"
+    );
+    f.state().annotations.locked = true;
+    assert!(!press_at(&mut f, BTN_RIGHT, on_note));
+    f.state().annotations.locked = false;
+    assert!(press_at(&mut f, BTN_RIGHT, on_note));
+    assert!(matches!(
+        received(&mut events)[..],
+        [Event::Context { id: 2, .. }]
+    ));
+}
+
+#[test]
+fn a_menu_needs_a_subscriber_and_refuses_bad_rows() {
+    fonts();
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    f.state()
+        .annotations
+        .set(vec![rect(1, Layer::Below, 100.0, 100.0)])
+        .unwrap();
+    let around = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let refused = open_menu(&mut f, around, menu_rows()).unwrap_err();
+    assert!(refused.contains("subscribed"), "{refused}");
+    let (_server, _events) = subscribed(&mut f);
+    let twice = vec![
+        MenuRow::Action {
+            id: 1,
+            label: "Duplicate".into(),
+        },
+        MenuRow::Action {
+            id: 1,
+            label: "Delete".into(),
+        },
+    ];
+    let unnamed = vec![MenuRow::Choices {
+        label: "Route".into(),
+        choices: vec![chip(1, "", false)],
+    }];
+    let crowded = vec![MenuRow::Choices {
+        label: "Number".into(),
+        choices: (0..13).map(|id| chip(id, "n", false)).collect(),
+    }];
+    let long = vec![MenuRow::Action {
+        id: 0,
+        label: "x".repeat(65),
+    }];
+    for rows in [Vec::new(), twice, unnamed, crowded, long] {
+        assert!(open_menu(&mut f, around, rows).is_err());
+    }
+    let far = Rect::new(f64::NAN, 0.0, 0.0, 0.0);
+    assert!(open_menu(&mut f, far, menu_rows()).is_err());
+    assert!(f.state().annotations.menu.is_none());
+    assert!(!f.state().seat.get_pointer().unwrap().is_grabbed());
+    assert_eq!(open_menu(&mut f, around, menu_rows()), Ok(Response::Done));
+    assert!(f.state().seat.get_pointer().unwrap().is_grabbed());
+}
+
+#[test]
+fn clicking_an_entry_reports_its_id_and_closes() {
+    let (mut f, _server, mut events) = menu_board();
+    opened(&mut f);
+    let inside = panel(&mut f);
+    let edge = on_screen(&mut f, [inside.x + 1.0, inside.y + 1.0]);
+    assert!(press_at(&mut f, BTN_LEFT, edge));
+    assert!(
+        f.state().annotations.menu.is_some(),
+        "the panel's edge is no entry"
+    );
+    let elbow = cell_center(&mut f, 3);
+    assert!(press_at(&mut f, BTN_LEFT, elbow));
+    assert_eq!(received(&mut events), [Event::Chosen { token: 9, id: 3 }]);
+    assert!(f.state().annotations.menu.is_none());
+    assert!(!f.state().annotations.grab_active);
+    assert!(!f.state().seat.get_pointer().unwrap().is_grabbed());
+}
+
+#[test]
+fn hovering_an_entry_marks_it_for_enter() {
+    let (mut f, _server, mut events) = menu_board();
+    opened(&mut f);
+    let delete = cell_center(&mut f, 5);
+    motion(&mut f, delete);
+    assert_eq!(f.state().annotations.menu.as_ref().unwrap().cursor, 5);
+    assert!(press(&mut f, ModifiersState::default(), Keysym::Return));
+    assert_eq!(received(&mut events), [Event::Chosen { token: 9, id: 5 }]);
+}
+
+#[test]
+fn arrows_and_enter_choose_and_bound_keys_still_reach_driftwm() {
+    let (mut f, _server, mut events) = menu_board();
+    opened(&mut f);
+    let plain = ModifiersState::default();
+    assert_eq!(
+        f.state().annotations.menu.as_ref().unwrap().cursor,
+        1,
+        "the cursor starts on the first current choice"
+    );
+    let (combo, _) = f
+        .state()
+        .config
+        .iter_key_bindings()
+        .find(|(combo, _)| !combo.modifiers.mod3)
+        .map(|(combo, action)| (combo.clone(), action.clone()))
+        .expect("the default config binds keys");
+    let held = ModifiersState {
+        ctrl: combo.modifiers.ctrl,
+        alt: combo.modifiers.alt,
+        shift: combo.modifiers.shift,
+        logo: combo.modifiers.logo,
+        ..plain
+    };
+    assert!(
+        !press(&mut f, held, combo.sym),
+        "a bound key reaches driftwm"
+    );
+    assert!(press(&mut f, plain, Keysym::a), "other keys are swallowed");
+    for sym in [Keysym::Down, Keysym::Right, Keysym::Right, Keysym::Right] {
+        assert!(press(&mut f, plain, sym));
+    }
+    assert!(press(&mut f, plain, Keysym::Return));
+    assert_eq!(received(&mut events), [Event::Chosen { token: 9, id: 4 }]);
+    opened(&mut f);
+    assert!(press(&mut f, plain, Keysym::Up));
+    assert!(press(&mut f, plain, Keysym::Return));
+    assert_eq!(
+        received(&mut events),
+        [Event::Chosen { token: 9, id: 5 }],
+        "up from the first row wraps to the last"
+    );
+}
+
+#[test]
+fn escape_or_a_click_outside_closes_without_choosing() {
+    let (mut f, _server, mut events) = menu_board();
+    opened(&mut f);
+    assert!(press(&mut f, ModifiersState::default(), Keysym::Escape));
+    assert!(f.state().annotations.menu.is_none());
+    opened(&mut f);
+    let outside = on_screen(&mut f, [1500.0, 900.0]);
+    assert!(press_at(&mut f, BTN_LEFT, outside));
+    assert!(f.state().annotations.menu.is_none());
+    assert!(!f.state().seat.get_pointer().unwrap().is_grabbed());
+    assert!(received(&mut events).is_empty());
+}
+
+#[test]
+fn a_new_selection_a_lock_a_pick_or_typing_closes_the_menu() {
+    let (mut f, _server, _events) = menu_board();
+    let closed = |f: &mut Fixture| f.state().annotations.menu.is_none();
+    opened(&mut f);
+    assert_eq!(
+        reply(&mut f, Request::Select { ids: vec![1] }),
+        Ok(Response::Done)
+    );
+    assert!(!closed(&mut f), "the same selection keeps it");
+    assert_eq!(
+        reply(&mut f, Request::Select { ids: vec![2] }),
+        Ok(Response::Done)
+    );
+    assert!(closed(&mut f));
+    opened(&mut f);
+    let lock = Request::Flags {
+        locked: true,
+        hidden: false,
+    };
+    assert_eq!(reply(&mut f, lock), Ok(Response::Done));
+    assert!(closed(&mut f));
+    let unlock = Request::Flags {
+        locked: false,
+        hidden: false,
+    };
+    assert_eq!(reply(&mut f, unlock), Ok(Response::Done));
+    opened(&mut f);
+    let pick = Request::Pick {
+        pick: Pick {
+            token: 3,
+            mode: PickMode::Windows,
+            hint: String::new(),
+        },
+    };
+    assert_eq!(reply(&mut f, pick), Ok(Response::Done));
+    assert!(closed(&mut f));
+    assert!(f.state().annotations.pick.is_some());
+    opened(&mut f);
+    assert!(f.state().annotations.pick.is_none(), "a menu ends a pick");
+    assert_eq!(
+        reply(&mut f, Request::Edit { id: Some(2) }),
+        Ok(Response::Done)
+    );
+    assert!(closed(&mut f));
+    opened(&mut f);
+    assert!(
+        f.state().annotations.editing.is_none(),
+        "a menu ends typing"
+    );
+}
+
+#[test]
+fn the_menu_keeps_its_size_at_any_zoom_and_stays_inside_the_output() {
+    let (mut f, _server, _events) = menu_board();
+    opened(&mut f);
+    let near = panel(&mut f);
+    f.state().close_annotation_menu();
+    f.state().set_zoom(4.0);
+    opened(&mut f);
+    let far = panel(&mut f);
+    assert_eq!((near.w, near.h), (far.w, far.h));
+    f.state().close_annotation_menu();
+    let corner = on_screen(&mut f, [1915.0, 1075.0]);
+    let around = Rect::new(corner.x, corner.y, 0.0, 0.0);
+    assert_eq!(open_menu(&mut f, around, menu_rows()), Ok(Response::Done));
+    let flipped = panel(&mut f);
+    assert!(
+        Rect::new(0.0, 0.0, 1920.0, 1080.0).contains_rect(&flipped),
+        "{flipped:?}"
+    );
+    assert!(flipped.right() <= 1915.0 && flipped.bottom() <= 1075.0);
+}
+
+#[test]
+fn the_menu_grows_with_the_ui_scale() {
+    let (mut f, _server, _events) = menu_board();
+    opened(&mut f);
+    let small = panel(&mut f);
+    f.state().close_annotation_menu();
+    let ui = Request::Ui {
+        scale: 2.0,
+        code_theme: CodeTheme::default(),
+    };
+    assert_eq!(reply(&mut f, ui), Ok(Response::Done));
+    opened(&mut f);
+    let large = panel(&mut f);
+    assert!(
+        large.w > 1.8 * small.w && large.h > 1.8 * small.h,
+        "{small:?} {large:?}"
+    );
+}
+
+#[test]
+fn the_daemon_leaving_closes_the_menu() {
+    let (mut f, server, _events) = menu_board();
+    opened(&mut f);
+    f.state().annotation_client_gone(server.as_raw_fd());
+    assert!(f.state().annotations.menu.is_none());
+    assert!(!f.state().seat.get_pointer().unwrap().is_grabbed());
+}
+
+fn sized(id: u64, text: &str, wrap: Option<f64>, max_height: Option<f64>) -> Item {
+    let mut item = note(id, text);
+    if let Shape::Note {
+        wrap: w,
+        max_height: h,
+        ..
+    } = &mut item.shape
+    {
+        (*w, *h) = (wrap, max_height);
+    }
+    item
+}
+
+const PARAGRAPH: &str = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima";
+
+fn bounds_of(f: &mut Fixture, index: usize) -> Rect {
+    f.state().annotation_query()[index].bounds.unwrap()
+}
+
+fn handle_at(f: &mut Fixture, handle: Handle) -> (f64, f64) {
+    let drawn = bounds_of(f, 0);
+    let [x, y] = driftly_core::edit::note_handles(&drawn)
+        .into_iter()
+        .find(|(candidate, _)| *candidate == handle)
+        .unwrap()
+        .1;
+    (x, y)
+}
+
+fn last_change(events: &mut BufReader<UnixStream>) -> Vec<Change> {
+    received(events)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Changed { changes, .. } => Some(changes),
+            _ => None,
+        })
+        .next_back()
+        .expect("a change was sent")
+}
+
+#[test]
+fn a_note_with_a_wrap_width_is_exactly_that_wide_and_grows_down() {
+    fonts();
+    let (mut f, _server, _events) = board(vec![
+        note(1, PARAGRAPH),
+        sized(2, PARAGRAPH, Some(200.0), None),
+    ]);
+    let (line, wrapped) = (bounds_of(&mut f, 0), bounds_of(&mut f, 1));
+    assert_eq!((wrapped.x, wrapped.w), (100.0, 200.0));
+    assert!(line.w > 300.0, "{line:?}");
+    assert_eq!(wrapped.h, 3.0 * (line.h - 10.0) + 10.0, "three rows");
+    assert_eq!(under(&mut f, 290.0, wrapped.bottom() - 4.0), Some(2));
+}
+
+#[test]
+fn clicking_where_a_hanging_row_starts_types_before_its_first_word() {
+    fonts();
+    let (mut f, _server, _events) = board(vec![note(1, "- alpha"), note(2, "alpha")]);
+    let hang = bounds_of(&mut f, 0).w - bounds_of(&mut f, 1).w;
+    let row = bounds_of(&mut f, 1).h - 10.0;
+    assert!(hang > 4.0, "{hang}");
+    let item = sized(1, &format!("- {PARAGRAPH}\nend"), Some(220.0), None);
+    let (mut f, _server, _events) = editing_item(item);
+    assert!(click(
+        &mut f,
+        (100.0 + 5.0 + hang + 2.0, 100.0 + 5.0 + 1.5 * row)
+    ));
+    assert!(press(&mut f, ModifiersState::default(), Keysym::q));
+    press(&mut f, ModifiersState::default(), Keysym::Escape);
+    let typed = text_of(&mut f);
+    let first = typed.lines().next().unwrap();
+    assert!(
+        first.split(' ').any(|word| word.len() > 1
+            && word.starts_with('q')
+            && PARAGRAPH.split(' ').any(|known| known == &word[1..])),
+        "{typed}"
+    );
+}
+
+#[test]
+fn dragging_across_wrapped_rows_selects_every_row_between() {
+    let item = sized(1, &format!("- {PARAGRAPH}\nend"), Some(220.0), None);
+    let (mut f, _server, _events) = editing_item(item);
+    let first_line = bounds_of(&mut f, 0);
+    let last_row = first_line.bottom() - 5.0 - 35.0;
+    drag(
+        &mut f,
+        &[],
+        (100.0 + 1.0, 100.0 + 8.0),
+        Some((first_line.right() - 3.0, last_row)),
+    );
+    assert!(press(&mut f, ModifiersState::default(), Keysym::Z));
+    press(&mut f, ModifiersState::default(), Keysym::Escape);
+    assert_eq!(text_of(&mut f), "Z\nend");
+}
+
+#[test]
+fn a_task_box_on_a_wrapped_item_still_toggles_on_click() {
+    fonts();
+    let text = format!("- [ ] {PARAGRAPH}");
+    let (mut f, _server, mut events) = board(vec![sized(1, &text, Some(200.0), None)]);
+    let open = box_on(&mut f, 0).expect("the box is drawn on the first row");
+    assert!(click(&mut f, open));
+    assert_eq!(
+        received(&mut events),
+        [Event::ToggleWanted {
+            id: 1,
+            line: 0,
+            index: 2,
+        }]
+    );
+}
+
+#[test]
+fn a_long_code_line_wraps_inside_its_panel_and_the_note_keeps_its_width() {
+    fonts();
+    let code = format!("```sh\n  {PARAGRAPH}\n```");
+    let (mut f, _server, _events) = board(vec![
+        sized(1, &code, Some(200.0), None),
+        sized(2, "```sh\n  x\n```", Some(200.0), None),
+    ]);
+    let (long, short) = (bounds_of(&mut f, 0), bounds_of(&mut f, 1));
+    assert_eq!(long.right(), 300.0, "{long:?}");
+    assert!(long.h > short.h + 40.0, "{long:?} against {short:?}");
+}
+
+#[test]
+fn a_capped_note_is_cut_at_its_cap_and_shows_whole_while_typed_in() {
+    fonts();
+    let text = format!("{PARAGRAPH}\n{PARAGRAPH}\n{PARAGRAPH}");
+    let mut arrow = arrow(2, Anchor::Item(1), Anchor::Point([150.0, 600.0]));
+    arrow.layer = Layer::Above;
+    let (mut f, server, _events) = board(vec![sized(1, &text, Some(200.0), Some(60.0)), arrow]);
+    let cut = bounds_of(&mut f, 0);
+    assert_eq!((cut.y, cut.h), (100.0, 60.0));
+    assert_eq!(under(&mut f, 150.0, 150.0), Some(1));
+    assert_eq!(
+        under(&mut f, 120.0, 180.0),
+        None,
+        "nothing is drawn below the cap"
+    );
+    let leaves = |f: &mut Fixture| f.state().annotation_query()[1].ends.unwrap()[0][1];
+    let from_cut = leaves(&mut f);
+    assert!(
+        from_cut < 170.0,
+        "the arrow leaves from the cut edge: {from_cut}"
+    );
+    serve(&server, Request::Edit { id: Some(1) }, f.state()).unwrap();
+    let whole = bounds_of(&mut f, 0);
+    assert!(whole.h > 150.0, "{whole:?}");
+    assert_eq!(leaves(&mut f), from_cut + whole.h - cut.h);
+    assert_eq!(under(&mut f, 120.0, 180.0), Some(1));
+}
+
+#[test]
+fn dragging_note_handles_sets_wrap_and_cap_in_one_change_each() {
+    fonts();
+    let text = format!("{PARAGRAPH}\n{PARAGRAPH}");
+    let (mut f, _server, mut events) = board(vec![note(1, &text)]);
+    f.state().annotations.select(vec![1]).unwrap();
+    let right = handle_at(&mut f, Handle::Right);
+    drag(&mut f, &[], right, Some((300.0, right.1)));
+    let changes = last_change(&mut events);
+    assert_eq!(
+        changes,
+        vec![Change {
+            id: 1,
+            shape: sized(1, &text, Some(200.0), None).shape,
+        }]
+    );
+    let corner = handle_at(&mut f, Handle::BottomRight);
+    assert_eq!(corner.0, 300.0);
+    drag(&mut f, &[], corner, Some((350.0, 180.0)));
+    assert_eq!(
+        last_change(&mut events),
+        vec![Change {
+            id: 1,
+            shape: sized(1, &text, Some(250.0), Some(80.0)).shape,
+        }]
+    );
+    assert_eq!(bounds_of(&mut f, 0), Rect::new(100.0, 100.0, 250.0, 80.0));
+    let bottom = handle_at(&mut f, Handle::Bottom);
+    drag(&mut f, &[], bottom, Some((bottom.0, 120.0)));
+    assert_eq!(
+        last_change(&mut events),
+        vec![Change {
+            id: 1,
+            shape: sized(1, &text, Some(250.0), Some(48.0)).shape,
+        }]
+    );
+}
+
+#[test]
+fn double_clicking_a_note_handle_returns_it_to_auto_and_double_clicking_text_still_edits() {
+    fonts();
+    let (mut f, _server, mut events) = board(vec![sized(1, PARAGRAPH, Some(200.0), Some(48.0))]);
+    f.state().annotations.select(vec![1]).unwrap();
+    let right = handle_at(&mut f, Handle::Right);
+    assert!(click(&mut f, right));
+    assert!(click(&mut f, right));
+    assert!(f.state().swallowed_buttons.contains(&BTN_LEFT));
+    assert_eq!(
+        last_change(&mut events),
+        vec![Change {
+            id: 1,
+            shape: sized(1, PARAGRAPH, None, Some(48.0)).shape,
+        }]
+    );
+    assert!(f.state().annotations.editing.is_none());
+    let bottom = handle_at(&mut f, Handle::Bottom);
+    assert!(click(&mut f, bottom));
+    assert!(click(&mut f, right));
+    assert!(
+        received(&mut events)
+            .iter()
+            .all(|event| !matches!(event, Event::Changed { .. })),
+        "two clicks on different handles are not a double click"
+    );
+    assert!(click(&mut f, (130.0, 110.0)));
+    assert!(click(&mut f, (130.0, 110.0)));
+    assert!(
+        received(&mut events).contains(&Event::EditWanted { id: 1 }),
+        "a double click on the text asks the daemon to start typing"
+    );
+    assert!(f.state().annotations.editing.is_none());
+}
+
+#[test]
+fn only_a_single_selected_note_offers_its_handles() {
+    fonts();
+    let (mut f, _server, _events) = board(vec![note(1, "plan"), note(2, "later")]);
+    let right = Point::<f64, Logical>::from(handle_at(&mut f, Handle::Right));
+    let grabbed = |f: &mut Fixture| {
+        let state = f.state();
+        let screen = canvas_to_screen(CanvasPos(right), state.camera(), state.zoom()).0;
+        state
+            .annotation_handle_under(screen, right)
+            .map(|(id, handle, _)| (id, handle))
+    };
+    assert_eq!(grabbed(&mut f), None);
+    f.state().annotations.select(vec![1]).unwrap();
+    assert_eq!(grabbed(&mut f), Some((1, Handle::Right)));
+    f.state().annotations.select(vec![1, 2]).unwrap();
+    assert_eq!(grabbed(&mut f), None);
+}
+
+#[test]
+#[ignore = "needs Mesa surfaceless EGL; run with --include-ignored"]
+fn a_capped_note_fades_toward_its_cap_and_draws_nothing_below() {
+    use smithay::utils::{Physical, Scale, Size};
+
+    fonts();
+    let _gl = super::gl::lock();
+    let Some(renderer) = super::gl::surfaceless_renderer("capped note") else {
+        return;
+    };
+    let mut f = Fixture::new();
+    let output = f.add_output(1, (1920, 1080));
+    super::gl::install(&mut f, renderer);
+    f.state().set_camera(Point::from((0.0, 0.0)));
+    let render = |f: &mut Fixture| {
+        let mut backend = f
+            .state()
+            .backend
+            .take()
+            .expect("the fixture has a renderer");
+        let image = {
+            let renderer = backend.renderer();
+            let elements = crate::render::compose_frame(f.state(), renderer, &output, Vec::new());
+            let refs: Vec<&crate::render::OutputRenderElements> = elements.iter().collect();
+            crate::render::render_elements_to_rgba(
+                renderer,
+                Size::<i32, Physical>::from((1920, 1080)),
+                Scale::from(1.0),
+                &refs,
+            )
+            .expect("render the frame")
+        };
+        f.state().backend = Some(backend);
+        image
+    };
+    let ink = |shown: &[u8], empty: &[u8], rows: std::ops::Range<usize>| {
+        rows.flat_map(|y| (100..300).map(move |x| (y * 1920 + x) * 4))
+            .map(|at| {
+                (0..3)
+                    .map(|channel| shown[at + channel].abs_diff(empty[at + channel]) as u64)
+                    .sum::<u64>()
+            })
+            .sum::<u64>()
+    };
+    let text = ["MWMWMWMW MWMWMWMW MWMWMWMW"; 12].join("\n");
+    f.state().annotations.set(Vec::new()).unwrap();
+    let empty = render(&mut f);
+    f.state()
+        .annotations
+        .set(vec![sized(1, &text, Some(200.0), Some(120.0))])
+        .unwrap();
+    let capped = render(&mut f);
+    let top = ink(&capped, &empty, 105..131) / 26;
+    let bottom = ink(&capped, &empty, 208..220) / 12;
+    assert!(top > 0, "the note is drawn");
+    assert!(
+        bottom * 3 < top,
+        "the last rows fade out: {bottom} against {top} per row"
+    );
+    assert_eq!(ink(&capped, &empty, 222..400), 0, "nothing below the cap");
+    let output_name = output.name();
+    f.state().render.remove_output(&output_name);
+    super::gl::uninstall(&mut f);
+}
+
+fn linked(id: u64, text: &str, broken: bool) -> Item {
+    let mut item = note(id, text);
+    if let Shape::Note { file, .. } = &mut item.shape {
+        *file = Some("/notes/plan.md".into());
+    }
+    item.broken = broken;
+    item
+}
+
+#[test]
+fn double_clicking_a_note_asks_the_daemon_and_typing_starts_only_when_it_answers() {
+    fonts();
+    let (mut f, _server, mut events) = board(vec![note(1, PARAGRAPH)]);
+    assert!(click(&mut f, (130.0, 110.0)));
+    assert!(click(&mut f, (130.0, 110.0)));
+    assert_eq!(
+        received(&mut events),
+        [
+            Event::Clicked { id: 1 },
+            Event::Clicked { id: 1 },
+            Event::EditWanted { id: 1 },
+        ]
+    );
+    assert!(f.state().annotations.editing.is_none());
+    assert_eq!(
+        reply(&mut f, Request::Edit { id: Some(1) }),
+        Ok(Response::Done)
+    );
+    assert!(f.state().annotations.is_editing(1));
+    assert!(
+        received(&mut events)
+            .iter()
+            .all(|event| !matches!(event, Event::Changed { .. })),
+        "the double click moved nothing"
+    );
+}
+
+#[test]
+fn a_patch_to_the_note_being_typed_never_reaches_the_typed_text() {
+    let (mut f, _server, mut events) = editing("typed");
+    let base = f.state().annotations.revision;
+    let mut refreshed = note(1, "from disk");
+    refreshed.style = f.state().annotations.items[0].style;
+    f.state()
+        .annotations
+        .patch(
+            base,
+            Patch {
+                put: vec![refreshed],
+                remove: Vec::new(),
+                order: None,
+            },
+        )
+        .unwrap();
+    assert!(f.state().annotations.is_editing(1), "typing goes on");
+    press(&mut f, ModifiersState::default(), Keysym::Escape);
+    let mut line = String::new();
+    events.read_line(&mut line).unwrap();
+    assert!(line.contains("\"text\":\"typed\""), "{line}");
+}
+
+#[test]
+fn a_note_file_must_be_an_absolute_path() {
+    let mut item = linked(1, "plan", false);
+    if let Shape::Note { file, .. } = &mut item.shape {
+        *file = Some("notes/plan.md".into());
+    }
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let error = reply(&mut f, Request::Set { items: vec![item] }).unwrap_err();
+    assert!(error.contains("absolute"), "{error}");
+}
+
+#[test]
+fn a_note_taller_than_a_safe_texture_is_cut_there_even_while_typed_in() {
+    let text = "a\n".repeat(1990);
+    let (mut f, _server, _events) = editing(&text);
+    let bounds = f.state().annotation_query()[0].bounds.unwrap();
+    assert!(bounds.h <= 8192.0, "{}", bounds.h);
+    assert!(bounds.h > 8000.0, "{}", bounds.h);
+}
+
+#[test]
+#[ignore = "needs Mesa surfaceless EGL; run with --include-ignored"]
+fn a_linked_note_wears_its_chip_only_when_selected_a_broken_one_always_in_red_and_an_unlinked_one_never()
+ {
+    fonts();
+    let _gl = super::gl::lock();
+    let Some((mut f, output)) = gl_scene() else {
+        return;
+    };
+    let chip = |image: &[u8], rgb: [u8; 3]| {
+        (40..100)
+            .flat_map(|y| (60..700).map(move |x| (y * 1920 + x) * 4))
+            .filter(|&at| {
+                (0..3).all(|channel| {
+                    (i32::from(image[at + channel]) - i32::from(rgb[channel])).abs() < 12
+                })
+            })
+            .count()
+    };
+    let (gray, red) = ([72, 72, 74], [255, 69, 58]);
+    f.state()
+        .annotations
+        .set(vec![linked(1, PARAGRAPH, false)])
+        .unwrap();
+    let plain = composed(&mut f, &output, true).1.unwrap();
+    assert_eq!(
+        chip(&plain, gray),
+        0,
+        "no chip on an unselected linked note"
+    );
+    f.state().annotations.select(vec![1]).unwrap();
+    let selected = composed(&mut f, &output, true).1.unwrap();
+    assert!(
+        chip(&selected, gray) > 100,
+        "a selected linked note shows its file"
+    );
+    f.state().annotations.select(Vec::new()).unwrap();
+    f.state()
+        .annotations
+        .set(vec![linked(1, PARAGRAPH, true)])
+        .unwrap();
+    let broken = composed(&mut f, &output, true).1.unwrap();
+    assert!(
+        chip(&broken, red) > 100,
+        "a broken note always shows a red chip"
+    );
+    f.state().annotations.set(vec![note(1, PARAGRAPH)]).unwrap();
+    f.state().annotations.select(vec![1]).unwrap();
+    let unlinked = composed(&mut f, &output, true).1.unwrap();
+    assert_eq!(
+        chip(&unlinked, gray) + chip(&unlinked, red),
+        0,
+        "an unlinked note wears no chip, selected or not"
+    );
+    end_gl_scene(f, &output);
+}
+
+#[test]
+fn a_note_with_frontmatter_is_as_tall_as_the_same_note_without_it() {
+    fonts();
+    let body = "# Plan\nfirst\nsecond";
+    let mut fronted = note(1, &format!("---\ntitle: Plan\n\ntags: [a, b]\n---\n{body}"));
+    if let Shape::Note { at, .. } = &mut fronted.shape {
+        *at = [100.0, 600.0];
+    }
+    let (mut f, _server, _events) = board(vec![fronted, note(2, body)]);
+    let [with, without] = [0, 1].map(|index| bounds_of(&mut f, index));
+    assert!(
+        (with.h - without.h).abs() <= 1.0,
+        "{} {}",
+        with.h,
+        without.h
+    );
 }

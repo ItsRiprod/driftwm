@@ -1,10 +1,15 @@
-use std::collections::HashMap;
+mod actions;
+mod links;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::mpsc::Sender;
 
 use driftly_core::model::{
-    Anchor, Color, Heads, Id, Item, Layer, NoteStyle, Point, Rect, Route, SLOTS, Shape, Style,
+    Anchor, Color, Heads, Id, Item, Layer, MAX_NOTE, MIN_NOTE, NoteStyle, Point, Rect, Route,
+    SLOTS, Shape, Style,
 };
 use driftly_core::protocol::{
-    Change, Event, Pick, PickMode, Picked, Request, Response, SelectMode, WindowRef,
+    Change, Event, Menu, Pick, PickMode, Picked, Request, Response, SelectMode, WindowRef,
 };
 use driftly_core::tiling::{self, Direction};
 use driftly_core::tools::Tool;
@@ -18,7 +23,7 @@ use crate::command::{
 };
 use crate::compositor::{Compositor, StateInfo, WindowInfo};
 use crate::config::Config;
-use crate::daemon::Responder;
+use crate::daemon::{Msg, Responder};
 use crate::frame::{self, Frame, View};
 use crate::history::{History, Placeholder};
 use crate::published::Published;
@@ -40,6 +45,8 @@ struct Pen {
 struct Saved {
     board: Option<String>,
     scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unsaved: BTreeMap<String, String>,
 }
 
 struct NewMark {
@@ -69,6 +76,7 @@ enum Action {
     Remove,
     Attach(Vec<Id>),
     Paste(Box<Snapshot>),
+    Actions,
 }
 
 struct Pending {
@@ -99,6 +107,9 @@ pub struct Session {
     history: History,
     pending: Option<Pending>,
     naming: Option<(Id, Responder)>,
+    actions: Option<(u64, Vec<Command>)>,
+    typing: Option<Id>,
+    files: links::Files,
     next_token: u64,
     windows: Vec<WindowInfo>,
     dirty: bool,
@@ -128,12 +139,43 @@ fn recolor(object: &mut Object, color: Color, highlighter: f64) {
     };
 }
 
+#[derive(Clone, Copy)]
+enum Setting {
+    Color,
+    Width,
+    Fill,
+    Size,
+    Style,
+    Wrap,
+    MaxHeight,
+    Line,
+    Attach,
+}
+
+impl Setting {
+    fn fits(self, shape: &Shape) -> bool {
+        match self {
+            Setting::Color => true,
+            Setting::Width => !matches!(shape, Shape::Note { .. }),
+            Setting::Fill => shape.clone().set_fill(true),
+            Setting::Size | Setting::Style | Setting::Wrap | Setting::MaxHeight => {
+                matches!(shape, Shape::Note { .. })
+            }
+            Setting::Line => matches!(shape, Shape::Connector { .. }),
+            Setting::Attach => !matches!(shape, Shape::Connector { .. }),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Restyle {
     color: Option<Color>,
     width: Option<f64>,
     fill: Option<bool>,
     font: Option<f64>,
+    style: Option<NoteStyle>,
+    wrap: Option<Option<f64>>,
+    max_height: Option<Option<f64>>,
     route: Option<Route>,
     heads: Option<Heads>,
     dashed: Option<bool>,
@@ -144,36 +186,73 @@ impl Restyle {
         self.route.is_some() || self.heads.is_some() || self.dashed.is_some()
     }
 
+    fn settings(&self) -> impl Iterator<Item = Setting> {
+        [
+            (self.color.is_some(), Setting::Color),
+            (self.width.is_some(), Setting::Width),
+            (self.fill.is_some(), Setting::Fill),
+            (self.font.is_some(), Setting::Size),
+            (self.style.is_some(), Setting::Style),
+            (self.wrap.is_some(), Setting::Wrap),
+            (self.max_height.is_some(), Setting::MaxHeight),
+            (self.rerouted(), Setting::Line),
+        ]
+        .into_iter()
+        .filter_map(|(given, setting)| given.then_some(setting))
+    }
+
     fn fits(&self, shape: &Shape) -> bool {
-        self.color.is_some()
-            || self.width.is_some()
-            || self.fill.is_some() && shape.clone().set_fill(true)
-            || self.font.is_some() && matches!(shape, Shape::Note { .. })
-            || self.rerouted() && matches!(shape, Shape::Connector { .. })
+        self.settings().any(|setting| setting.fits(shape))
     }
 
     fn apply(&self, object: &mut Object, highlighter: f64) {
         if let Some(color) = self.color {
             recolor(object, color, highlighter);
         }
-        object.width = self.width.unwrap_or(object.width);
+        if let Some(width) = self.width
+            && Setting::Width.fits(&object.shape)
+        {
+            object.width = width;
+        }
         if let Some(fill) = self.fill {
             object.shape.set_fill(fill);
         }
-        if let (Some(font), Shape::Note { .. }) = (self.font, &object.shape) {
-            object.font = Some(font);
+        match &mut object.shape {
+            Shape::Note {
+                style,
+                wrap,
+                max_height,
+                ..
+            } => {
+                object.font = self.font.or(object.font);
+                *style = self.style.unwrap_or(*style);
+                *wrap = self.wrap.unwrap_or(*wrap);
+                *max_height = self.max_height.unwrap_or(*max_height);
+            }
+            Shape::Connector {
+                route,
+                heads,
+                dashed,
+                ..
+            } => {
+                *route = self.route.unwrap_or(*route);
+                *heads = self.heads.unwrap_or(*heads);
+                *dashed = self.dashed.unwrap_or(*dashed);
+            }
+            _ => {}
         }
-        if let Shape::Connector {
-            route,
-            heads,
-            dashed,
-            ..
-        } = &mut object.shape
-        {
-            *route = self.route.unwrap_or(*route);
-            *heads = self.heads.unwrap_or(*heads);
-            *dashed = self.dashed.unwrap_or(*dashed);
-        }
+    }
+}
+
+fn note_extent(text: &str, what: &str) -> Result<Option<f64>, String> {
+    if text == "auto" {
+        return Ok(None);
+    }
+    match text.parse::<f64>() {
+        Ok(value) if (MIN_NOTE..=MAX_NOTE).contains(&value) => Ok(Some(value)),
+        _ => Err(format!(
+            "'{text}' is not a {what}: use auto or a number from {MIN_NOTE} to {MAX_NOTE}"
+        )),
     }
 }
 
@@ -203,10 +282,6 @@ fn attach_to(object: &mut Object, from: Point, window: &WindowRef) {
     if let Shape::Frame { pad, .. } = &mut object.shape {
         *pad = 0.0;
     }
-}
-
-fn is_arrow(object: &Object) -> bool {
-    matches!(object.shape, Shape::Connector { .. })
 }
 
 fn binding_of(window: &WindowRef) -> Binding {
@@ -277,11 +352,16 @@ fn hint(action: &Action) -> &'static str {
         Action::Remove => "Click an annotation to delete it  ·  Esc cancels",
         Action::Attach(_) => "Click the window to attach to  ·  Esc cancels",
         Action::Paste(_) => "Click where the frame goes, or press Enter  ·  Esc cancels",
+        Action::Actions => "Click an annotation for its actions  ·  Esc cancels",
     }
 }
 
 impl Session {
-    pub fn start(config: Config, config_error: Option<String>) -> Result<Self, String> {
+    pub fn start(
+        config: Config,
+        config_error: Option<String>,
+        tx: Sender<Msg>,
+    ) -> Result<Self, String> {
         let mut compositor = Compositor::connect()?;
         let saved: Saved = std::fs::read_to_string(crate::paths::state_file())
             .ok()
@@ -308,6 +388,9 @@ impl Session {
             history: History::default(),
             pending: None,
             naming: None,
+            actions: None,
+            typing: None,
+            files: links::Files::new(tx, saved.unsaved),
             next_token: 1,
             windows: Vec::new(),
             dirty: false,
@@ -368,7 +451,9 @@ impl Session {
         self.history.clear();
         self.dirty = false;
         self.jumps.clear();
+        self.typing = None;
         self.rebind();
+        self.load_links();
     }
 
     fn remember(&mut self) {
@@ -376,6 +461,7 @@ impl Session {
         let saved = Saved {
             board: Some(self.name.clone()),
             scale: self.chosen_scale,
+            unsaved: self.files.unsaved(),
         };
         let written = path
             .parent()
@@ -463,10 +549,14 @@ impl Session {
                 font_size: (object.font.unwrap_or(self.config.defaults.title_size) * self.scale())
                     .clamp(6.0, 200.0),
             },
+            broken: self.files.broken(&object.shape).is_some(),
         })
     }
 
     fn sync(&mut self) -> Result<(), String> {
+        let board = &self.board;
+        self.typing = self.typing.filter(|id| board.object(*id).is_some());
+        self.reconcile_links();
         let items: Vec<Item> = self
             .board
             .objects
@@ -476,6 +566,7 @@ impl Session {
         let (locked, board) = (self.locked, &self.board);
         self.selection
             .retain(|id| !locked && board.object(*id).is_some());
+        self.refresh_newly_selected();
         let shown = self
             .selection
             .iter()
@@ -954,10 +1045,23 @@ impl Session {
         };
 
         let edit = args.text.is_none();
+        let (wrap, max_height) = match args.file {
+            Some(_) => self.config.file_note_fit(),
+            None => (None, None),
+        };
         let mut shape = Shape::Note {
             at: [at[0] - origin[0], at[1] - origin[1]],
             text: String::new(),
             style: args.style,
+            wrap: match args.wrap.as_deref() {
+                Some(text) => note_extent(text, "wrap width")?,
+                None => wrap,
+            },
+            max_height: match args.max_height.as_deref() {
+                Some(text) => note_extent(text, "height cap")?,
+                None => max_height,
+            },
+            file: args.file,
         };
         if let Some(text) = args.text {
             shape.set_text(text);
@@ -974,7 +1078,7 @@ impl Session {
         })?;
         if edit {
             self.fresh = Some(id);
-            self.compositor.request(&Request::Edit { id: Some(id) })?;
+            self.type_into(id)?;
         }
         Ok(json!({ "id": id }))
     }
@@ -996,10 +1100,10 @@ impl Session {
         let Some(object) = self.board.object(id) else {
             return Ok(());
         };
-        let is_note = matches!(object.shape, Shape::Note { .. });
+        let fleeting = matches!(object.shape, Shape::Note { file: None, .. });
         let mut after = object.shape.clone();
         after.set_text(text);
-        if is_note && after.text().unwrap_or_default().trim().is_empty() {
+        if fleeting && after.text().unwrap_or_default().trim().is_empty() {
             if fresh {
                 self.history.forget();
             } else {
@@ -1189,7 +1293,7 @@ impl Session {
         self.checkpoint();
         for (id, from) in ids.iter().zip(origins) {
             if let Some(object) = self.board.object_mut(*id)
-                && !is_arrow(object)
+                && Setting::Attach.fits(&object.shape)
             {
                 attach_to(object, from, window);
             }
@@ -1198,8 +1302,10 @@ impl Session {
         Ok(json!({ "ids": ids, "window": window.id }))
     }
 
-    fn unfit(&self, ids: &[Id], fits: impl Fn(&Object) -> bool) -> bool {
-        !ids.iter().filter_map(|id| self.board.object(*id)).any(fits)
+    fn unfit(&self, ids: &[Id], setting: Setting) -> bool {
+        !ids.iter()
+            .filter_map(|id| self.board.object(*id))
+            .any(|object| setting.fits(&object.shape))
     }
 
     fn set(&mut self, args: SetArgs, reply: Responder) -> Result<Option<Value>, String> {
@@ -1221,12 +1327,22 @@ impl Session {
                 .as_deref()
                 .map(|text| self.config.size(text))
                 .transpose()?,
+            style: args.style,
+            wrap: args
+                .wrap
+                .as_deref()
+                .map(|text| note_extent(text, "wrap width"))
+                .transpose()?,
+            max_height: args
+                .max_height
+                .as_deref()
+                .map(|text| note_extent(text, "height cap"))
+                .transpose()?,
             route: args.route,
             heads: args.heads,
             dashed: args.dashed,
         };
-        if restyle.fill.is_some() && self.unfit(&ids, |object| object.shape.clone().set_fill(true))
-        {
+        if restyle.fill.is_some() && self.unfit(&ids, Setting::Fill) {
             return Err(match (&ids[..], self.board.object(ids[0])) {
                 ([_], Some(object)) => format!("this {} cannot be filled", object.shape.kind()),
                 _ => "no selected annotation can be filled".into(),
@@ -1235,12 +1351,22 @@ impl Session {
         if args.window.is_some() && args.layer != Some(LayerArg::Attached) {
             return Err("--window goes with --layer attached".into());
         }
-        if restyle.font.is_some()
-            && self.unfit(&ids, |object| matches!(object.shape, Shape::Note { .. }))
-        {
+        if restyle.width.is_some() && self.unfit(&ids, Setting::Width) {
+            return Err("a note has no line width".into());
+        }
+        if restyle.font.is_some() && self.unfit(&ids, Setting::Size) {
             return Err("only a note has a text size".into());
         }
-        if restyle.rerouted() && self.unfit(&ids, is_arrow) {
+        if restyle.style.is_some() && self.unfit(&ids, Setting::Style) {
+            return Err("only a note is plain or sticky".into());
+        }
+        if restyle.wrap.is_some() && self.unfit(&ids, Setting::Wrap) {
+            return Err("only a note has a wrap width".into());
+        }
+        if restyle.max_height.is_some() && self.unfit(&ids, Setting::MaxHeight) {
+            return Err("only a note has a height cap".into());
+        }
+        if restyle.rerouted() && self.unfit(&ids, Setting::Line) {
             return Err("only an arrow has a route, heads and dashes".into());
         }
         let attachable: Vec<Id> = ids
@@ -1249,7 +1375,7 @@ impl Session {
             .filter(|id| {
                 self.board
                     .object(*id)
-                    .is_some_and(|object| !is_arrow(object))
+                    .is_some_and(|object| Setting::Attach.fits(&object.shape))
             })
             .collect();
         let attaching = args.layer == Some(LayerArg::Attached);
@@ -1278,7 +1404,7 @@ impl Session {
                 self.board.object(*id).is_some_and(|object| {
                     restyle.fits(&object.shape)
                         || relayer.is_some()
-                        || window.is_some() && !is_arrow(object)
+                        || window.is_some() && Setting::Attach.fits(&object.shape)
                 })
             })
             .collect();
@@ -1297,7 +1423,7 @@ impl Session {
                     object.placement = placement.clone();
                 }
                 if let Some(window) = &window
-                    && !is_arrow(object)
+                    && Setting::Attach.fits(&object.shape)
                 {
                     attach_to(object, from, window);
                 }
@@ -1380,9 +1506,10 @@ impl Session {
     }
 
     fn restore(&mut self, objects: Vec<Object>) -> Result<(), String> {
-        self.board.objects = objects;
+        let before = std::mem::replace(&mut self.board.objects, objects);
         self.dirty = true;
         self.rebind();
+        self.follow_links(&before);
         self.sync()
     }
 
@@ -1477,6 +1604,7 @@ impl Session {
                     "shape": shape,
                     "shown": self.item(object).is_some(),
                     "selected": self.selection.contains(&object.id),
+                    "broken": self.files.broken(&object.shape),
                 })
             })
             .collect();
@@ -1512,16 +1640,16 @@ impl Session {
             }
             Command::Mark(args) => self.mark(args, reply.clone()),
             Command::Arrow(args) => self.arrow(args, reply.clone()),
+            Command::Note(args) if args.file.is_some() => self.note_file(args, reply),
             Command::Note(args) => self.note(args).map(Some),
             Command::Edit { target } => {
                 let id = self.single(target, "edit")?;
-                let object = self.board.object(id).ok_or("the annotation is gone")?;
-                if object.shape.text().is_none() {
-                    return Err(format!("{} has no text to edit", article_of(&object.shape)));
-                }
-                self.compositor.request(&Request::Edit { id: Some(id) })?;
-                Ok(Some(json!({ "id": id })))
+                self.begin_edit(id, reply.clone())
             }
+            Command::Link { file, target } => self.link(file, target, reply),
+            Command::Unlink { target } => self.unlink(target).map(Some),
+            Command::Refresh { ids } => self.refresh_files(ids, reply),
+            Command::Open { place, target } => self.open_file(place, target, reply),
             Command::Flag { flag, switch } => self.flag(flag, switch).map(Some),
             Command::Fit { what } => self.fit(what).map(Some),
             Command::Frame { action } => self.frame(action, reply),
@@ -1589,6 +1717,7 @@ impl Session {
                 let ids = self.targets(target)?;
                 self.duplicate(ids).map(Some)
             }
+            Command::Actions { target } => self.actions(target, reply.clone()),
             Command::Undo => self.undo().map(Some),
             Command::Redo => self.redo().map(Some),
             Command::Clear => {
@@ -1722,7 +1851,7 @@ impl Session {
     fn save_frame(&mut self, id: Option<Id>, reply: &Responder) -> Result<Option<Value>, String> {
         let id = self.chosen_frame(id)?;
         if self.frame_title(id).trim().is_empty() {
-            self.compositor.request(&Request::Edit { id: Some(id) })?;
+            self.type_into(id)?;
             if let Some((_, waiting)) = self.naming.replace((id, reply.clone())) {
                 respond(&waiting, Err("cancelled".into()));
             }
@@ -1934,6 +2063,7 @@ impl Session {
         self.selection = ids.first().copied().into_iter().collect();
         self.windows = self.fetch_windows()?;
         self.rebind();
+        self.join_links(&ids);
         self.sync()?;
         let opened: Vec<Value> = placeholders
             .iter()
@@ -2450,16 +2580,32 @@ impl Session {
             (Action::Remove, Picked::Item { id }) => self.remove(vec![id]),
             (Action::Attach(ids), Picked::Window { window }) => self.attach(ids, &window),
             (Action::Paste(snapshot), Picked::Placed { at }) => self.paste(&snapshot, at),
+            (Action::Actions, Picked::Item { id }) => {
+                self.selection = vec![id];
+                self.sync()?;
+                let around = self.shown_bounds(Some(&[id]))?;
+                self.open_actions(around)
+            }
             _ => Err("driftwm answered the pick with something else".into()),
         }
     }
 
     pub fn event(&mut self, event: Event) {
         let result = match event {
-            Event::Clicked { id } if self.selection.contains(&id) => Ok(()),
-            Event::Clicked { id } => {
-                self.selection = vec![id];
-                self.sync()
+            Event::Clicked { id } => self.clicked(id),
+            Event::EditWanted { id } => self.begin_edit(id, Responder::Notify).map(drop),
+            Event::ToggleWanted { id, line, index } => self.toggle(id, line, index),
+            Event::Context { id, at } => self
+                .clicked(id)
+                .and_then(|()| self.open_actions(Rect::new(at[0], at[1], 0.0, 0.0)))
+                .map(drop),
+            Event::Chosen { token, id } => {
+                if let Some((_, commands)) = self.actions.take_if(|(open, _)| *open == token)
+                    && let Some(command) = commands.into_iter().nth(id as usize)
+                {
+                    self.command(command, Responder::Notify);
+                }
+                Ok(())
             }
             Event::Selected { ids, mode } => {
                 self.selection = reselect(&self.selection, &ids, mode);
@@ -2468,6 +2614,7 @@ impl Session {
             Event::Deleted { ids } => self.remove(ids).map(drop),
             Event::Edited { id, text, revision } => {
                 self.published.edited(id, &text, revision);
+                self.typing = self.typing.filter(|typing| *typing != id);
                 self.edited(id, text)
             }
             Event::Workspace { name } => self.workspace(&name),
@@ -2495,6 +2642,67 @@ impl Session {
         }
     }
 
+    fn clicked(&mut self, id: Id) -> Result<(), String> {
+        if self.selection.contains(&id) {
+            self.refresh_clicked(id);
+            return Ok(());
+        }
+        self.selection = vec![id];
+        self.sync()
+    }
+
+    fn actions(
+        &mut self,
+        target: Option<Target>,
+        reply: Responder,
+    ) -> Result<Option<Value>, String> {
+        self.unlocked()?;
+        if self.hide {
+            return Err("annotations are hidden; show them first".into());
+        }
+        match target {
+            Some(target) => {
+                self.selection = self.targets(target)?;
+                self.sync()?;
+            }
+            None if self.selection.is_empty() => {
+                let mode = PickMode::Target {
+                    items: true,
+                    windows: false,
+                };
+                self.pick(Action::Actions, mode, reply);
+                return Ok(None);
+            }
+            None => {}
+        }
+        let selection = self.selection.clone();
+        let around = self.shown_bounds(Some(&selection))?;
+        self.open_actions(around).map(Some)
+    }
+
+    fn open_actions(&mut self, around: Rect) -> Result<Value, String> {
+        let selected: Vec<&Object> = self
+            .selection
+            .iter()
+            .filter_map(|id| self.board.object(*id))
+            .collect();
+        if selected.is_empty() {
+            return Err("nothing is selected".into());
+        }
+        let (rows, commands) = actions::build(&selected, &self.config);
+        let token = self.next_token;
+        self.next_token += 1;
+        self.compositor.request(&Request::Menu {
+            menu: Some(Menu {
+                token,
+                around,
+                rows,
+            }),
+        })?;
+        self.actions = Some((token, commands));
+        Ok(json!({ "selection": self.selection }))
+    }
+
     fn changed(&mut self, changes: Vec<Change>) -> Result<(), String> {
         if !changes
             .iter()
@@ -2508,14 +2716,21 @@ impl Session {
                 around.clear();
                 *pad = 0.0;
             }
-            let Some((known, slot)) = self
-                .board
-                .object(id)
-                .map(|object| (object.anchors.clone(), object.shape.slot()))
-            else {
+            let Some((known, slot, text, file)) = self.board.object(id).map(|object| {
+                (
+                    object.anchors.clone(),
+                    object.shape.slot(),
+                    object.shape.text().map(str::to_string),
+                    object.shape.file().map(str::to_string),
+                )
+            }) else {
                 continue;
             };
             shape.set_slot(slot);
+            if let (Some(text), Shape::Note { file: linked, .. }) = (text, &mut shape) {
+                *linked = file;
+                shape.set_text(text);
+            }
             let anchors = self.anchors(&shape, &known).unwrap_or_default();
             if let Some(object) = self.board.object_mut(id) {
                 object.around.clear();
@@ -2541,12 +2756,18 @@ impl Session {
             let _ = self.compositor.request(&Request::CancelPick);
         }
         let _ = self.compositor.request(&Request::Edit { id: None });
+        let _ = self.compositor.request(&Request::Menu { menu: None });
         let _ = self.compositor.request(&Request::Laser { on: false });
         let _ = self.compositor.request(&Request::Flags {
             locked: false,
             hidden: false,
         });
+    }
+
+    pub fn finish(&mut self) {
+        self.finish_links();
         self.save();
+        self.remember();
         let _ = self.published.publish(&mut self.compositor, Vec::new());
     }
 }
@@ -2646,6 +2867,9 @@ mod tests {
                 at: [0.0, 0.0],
                 text: "hi".into(),
                 style: NoteStyle::Plain,
+                wrap: None,
+                max_height: None,
+                file: None,
             },
         ]
     }
@@ -2689,8 +2913,10 @@ mod tests {
         let [rect, arrow, note] = shapes();
         let restyle = Restyle {
             color: Some(Color([255, 69, 58, 255])),
+            width: Some(10.0),
             fill: Some(true),
             font: Some(30.0),
+            style: Some(NoteStyle::Sticky),
             heads: Some(Heads::Both),
             ..Restyle::default()
         };
@@ -2713,6 +2939,73 @@ mod tests {
             }
         ));
         assert_eq!(objects[2].font, Some(30.0));
+        assert!(matches!(
+            objects[2].shape,
+            Shape::Note {
+                style: NoteStyle::Sticky,
+                ..
+            }
+        ));
+        assert_eq!(
+            objects.map(|object| object.width),
+            [10.0, 10.0, 4.0],
+            "a note draws no line"
+        );
+    }
+
+    #[test]
+    fn width_skips_notes_attaching_skips_arrows_and_style_is_for_notes() {
+        let [rect, arrow, note] = shapes();
+        let fits = |setting: Setting| [&rect, &arrow, &note].map(|shape| setting.fits(shape));
+        assert_eq!(fits(Setting::Width), [true, true, false]);
+        assert_eq!(fits(Setting::Attach), [true, false, true]);
+        assert_eq!(fits(Setting::Style), [false, false, true]);
+        assert_eq!(fits(Setting::Line), [false, true, false]);
+    }
+
+    #[test]
+    fn wrap_and_max_height_size_only_notes_and_auto_clears_each_alone() {
+        let [rect, arrow, note] = shapes();
+        let fits = |setting: Setting| [&rect, &arrow, &note].map(|shape| setting.fits(shape));
+        assert_eq!(fits(Setting::Wrap), [false, false, true]);
+        assert_eq!(fits(Setting::MaxHeight), [false, false, true]);
+        let sized = Restyle {
+            wrap: Some(Some(320.0)),
+            max_height: Some(Some(200.0)),
+            ..Restyle::default()
+        };
+        assert_eq!(
+            [&rect, &arrow, &note].map(|shape| sized.fits(shape)),
+            [false, false, true]
+        );
+        let mut object = object(note);
+        sized.apply(&mut object, 0.45);
+        let extents = |object: &Object| match object.shape {
+            Shape::Note {
+                wrap, max_height, ..
+            } => (wrap, max_height),
+            _ => unreachable!("a note stays a note"),
+        };
+        assert_eq!(extents(&object), (Some(320.0), Some(200.0)));
+        let auto = Restyle {
+            wrap: Some(None),
+            ..Restyle::default()
+        };
+        auto.apply(&mut object, 0.45);
+        assert_eq!(extents(&object), (None, Some(200.0)));
+    }
+
+    #[test]
+    fn a_note_extent_is_auto_or_a_number_in_range() {
+        assert_eq!(note_extent("auto", "wrap width"), Ok(None));
+        assert_eq!(note_extent("320", "wrap width"), Ok(Some(320.0)));
+        for bad in ["10", "5000", "wide", "NaN"] {
+            let error = note_extent(bad, "height cap").unwrap_err();
+            assert!(
+                error.contains("height cap") && error.contains("auto"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

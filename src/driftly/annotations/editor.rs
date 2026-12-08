@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use cosmic_text::{
-    Action, Attrs, AttrsList, Buffer, Color, Cursor, Edit, Editor, Family, FontSystem, Metrics,
-    Motion, PhysicalGlyph, Renderer, Selection, Shaping, Style as Slant, SwashCache,
-    UnderlineStyle, Weight,
+    Action, Attrs, AttrsList, Buffer, BufferLine, Color, Cursor, Edit, Editor, Family, FontSystem,
+    LayoutGlyph, LayoutRun, Metrics, Motion, PhysicalGlyph, Renderer, Selection, Shaping,
+    Style as Slant, SwashCache, UnderlineStyle, Weight,
 };
 use driftly_core::model::{Id, Rect, Shape};
 use driftly_core::protocol::CodeTheme;
@@ -30,6 +30,9 @@ const LINE_SPACING: f32 = 1.3;
 const HEADING_SCALES: [f32; 6] = [1.6, 1.4, 1.25, 1.1, 1.0, 1.0];
 const MUTED: f32 = 0.7;
 const FAINT: f32 = 0.45;
+const FADE_ROWS: f32 = 1.5;
+const MAX_RASTER: f64 = 8192.0;
+const FOLDED_ROW: f32 = 0.01;
 
 #[derive(Clone, Copy)]
 pub enum Key {
@@ -59,21 +62,66 @@ impl TextKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Fit {
+    pub wrap: Option<f64>,
+    pub max_height: Option<f64>,
+}
+
+impl Fit {
+    fn of(shape: &Shape) -> Self {
+        match shape {
+            Shape::Note {
+                wrap, max_height, ..
+            } => Self {
+                wrap: *wrap,
+                max_height: *max_height,
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Typeset {
+    pub kind: TextKind,
+    pub fit: Fit,
+}
+
+impl Typeset {
+    pub fn of(shape: &Shape) -> Self {
+        Self {
+            kind: TextKind::of(shape),
+            fit: Fit::of(shape),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Hash)]
 pub struct Look {
     pub color: [u8; 4],
     pub backing: Option<[u8; 4]>,
     pub cursor: bool,
+    pub dim: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 struct Ground {
     ink: [u8; 4],
+    dim: bool,
 }
 
 impl Ground {
     fn of(look: &Look) -> Self {
-        Self { ink: look.color }
+        Self {
+            ink: look.color,
+            dim: look.dim,
+        }
+    }
+
+    fn own(&self, color: [u8; 4]) -> Color {
+        let [r, g, b, a] = dimmed(color, self.dim);
+        Color::rgba(r, g, b, a)
     }
 
     fn tint(&self, share: f32) -> Color {
@@ -82,18 +130,19 @@ impl Ground {
     }
 }
 
+fn x_at(glyphs: &[LayoutGlyph], column: usize) -> Option<f32> {
+    glyphs
+        .iter()
+        .find(|glyph| glyph.start >= column)
+        .map(|glyph| glyph.x)
+}
+
 fn reach(buffer: &Buffer, panel: &Panel, inset: f32) -> Option<(f32, f32, f32)> {
     let mut runs = buffer
         .layout_runs()
         .filter(|run| panel.lines.contains(&run.line_i));
     let first = runs.next()?;
-    let x_at = |column: usize| {
-        first
-            .glyphs
-            .iter()
-            .find(|glyph| glyph.start >= column)
-            .map_or(0.0, |glyph| glyph.x)
-    };
+    let x_at = |column: usize| x_at(first.glyphs, column).unwrap_or(0.0);
     let floor = match panel.floor {
         0 => f32::MIN,
         floor => x_at(floor),
@@ -105,6 +154,105 @@ fn reach(buffer: &Buffer, panel: &Panel, inset: f32) -> Option<(f32, f32, f32)> 
             run.line_top + run.line_height
         });
     Some((left, first.line_top, bottom))
+}
+
+fn hang(buffer: &mut Buffer, fs: &mut FontSystem, columns: &[usize], width: f32) -> Vec<f32> {
+    let (size, wrap, ellipsize) = (
+        buffer.metrics().font_size,
+        buffer.wrap(),
+        buffer.ellipsize(),
+    );
+    let (mono, tab, hinting) = (
+        buffer.monospace_width(),
+        buffer.tab_width(),
+        buffer.hinting(),
+    );
+    let mut lay = |line: &mut BufferLine, width: f32, column: usize| {
+        line.reset_layout();
+        let rows = line.layout(fs, size, Some(width), wrap, ellipsize, mono, tab, hinting);
+        let shift = rows
+            .first()
+            .and_then(|row| x_at(&row.glyphs, column))
+            .unwrap_or(0.0);
+        (rows.len(), shift)
+    };
+    buffer
+        .lines
+        .iter_mut()
+        .zip(columns)
+        .map(|(line, column)| {
+            if *column == 0 {
+                return 0.0;
+            }
+            let (rows, shift) = lay(line, width, *column);
+            if rows < 2 || shift <= 0.0 || shift > width / 2.0 {
+                return 0.0;
+            }
+            lay(line, width - shift, *column);
+            shift
+        })
+        .collect()
+}
+
+struct Row {
+    top: f32,
+    bottom: f32,
+    shift: f32,
+}
+
+fn shifted<'a>(
+    buffer: &'a Buffer,
+    hangs: &'a [f32],
+) -> impl Iterator<Item = (LayoutRun<'a>, f32)> + 'a {
+    let mut last = None;
+    buffer.layout_runs().map(move |run| {
+        let first = last != Some(run.line_i);
+        last = Some(run.line_i);
+        let shift = match first {
+            true => 0.0,
+            false => hangs.get(run.line_i).copied().unwrap_or(0.0),
+        };
+        (run, shift)
+    })
+}
+
+fn rows(buffer: &Buffer, hangs: &[f32]) -> Vec<Row> {
+    shifted(buffer, hangs)
+        .map(|(run, shift)| Row {
+            top: run.line_top,
+            bottom: run.line_top + run.line_height,
+            shift,
+        })
+        .collect()
+}
+
+fn shift_at(rows: &[Row], y: f32) -> f32 {
+    rows.iter()
+        .find(|row| (row.top..row.bottom).contains(&y))
+        .map_or(0.0, |row| row.shift)
+}
+
+fn content_width(buffer: &Buffer, hangs: &[f32], wrap: Option<f32>) -> f32 {
+    wrap.unwrap_or_else(|| {
+        shifted(buffer, hangs)
+            .map(|(run, shift)| run.line_w + shift)
+            .fold(0.0, f32::max)
+    })
+}
+
+fn fade(pixels: &mut [u8], width: i32, height: i32, span: i32) {
+    let span = span.clamp(1, height.max(1));
+    for y in (height - span).max(0)..height {
+        let keep = (height - y) as f32 / span as f32;
+        let row = (y * width * 4) as usize..((y + 1) * width * 4) as usize;
+        for channel in &mut pixels[row] {
+            *channel = (f32::from(*channel) * keep) as u8;
+        }
+    }
+}
+
+pub fn dimmed([r, g, b, a]: [u8; 4], dim: bool) -> [u8; 4] {
+    [r, g, b, if dim { a / 2 } else { a }]
 }
 
 pub fn line_metrics(size: f32) -> Metrics {
@@ -154,7 +302,7 @@ fn markdown_attrs(
         Tone::Ink => attrs,
         Tone::Muted => attrs.color(ground.tint(MUTED)),
         Tone::Faint => attrs.color(ground.tint(FAINT)),
-        Tone::Color([r, g, b, a]) => attrs.color(Color::rgba(r, g, b, a)),
+        Tone::Color(color) => attrs.color(ground.own(color)),
     };
     match style.drawn {
         Some(drawn) => attrs
@@ -175,15 +323,29 @@ struct Canvas<'a> {
     width: i32,
     height: i32,
     pad: i32,
+    rows: Vec<Row>,
+    selection: Color,
+    right: i32,
+}
+
+impl Canvas<'_> {
+    fn shift(&self, y: f32) -> i32 {
+        shift_at(&self.rows, y).round() as i32
+    }
 }
 
 impl Renderer for Canvas<'_> {
     fn rectangle(&mut self, x: i32, y: i32, w: u32, h: u32, color: Color) {
+        let x = x + self.shift(y as f32 + 0.5);
+        let w = match color == self.selection {
+            true => (w as i32).min(self.right - x),
+            false => w as i32,
+        };
         blend(
             self.pixels,
             self.width,
             self.height,
-            (x + self.pad, y + self.pad, w as i32, h as i32),
+            (x + self.pad, y + self.pad, w, h as i32),
             color.as_rgba(),
         );
     }
@@ -192,6 +354,7 @@ impl Renderer for Canvas<'_> {
         if color.a() == 0 {
             return;
         }
+        let shift = self.shift(glyph.y as f32);
         let (pixels, width, height, pad) = (&mut *self.pixels, self.width, self.height, self.pad);
         self.glyphs
             .with_pixels(self.fonts, glyph.cache_key, color, |x, y, covered| {
@@ -201,7 +364,7 @@ impl Renderer for Canvas<'_> {
                     pixels,
                     width,
                     height,
-                    (glyph.x + x + pad, glyph.y + y + pad, 1, 1),
+                    (glyph.x + shift + x + pad, glyph.y + y + pad, 1, 1),
                     [r, g, b, alpha],
                 );
             });
@@ -244,6 +407,10 @@ pub struct TextView {
     theme: CodeTheme,
     scale: i32,
     revealed: Option<usize>,
+    open: bool,
+    fit: Fit,
+    columns: Vec<usize>,
+    hangs: Vec<f32>,
     ground: Ground,
     panels: Vec<Panel>,
     extent: Option<(f64, f64)>,
@@ -300,7 +467,14 @@ impl TextView {
                 scale: *scale,
                 source: source.clone(),
                 revealed: None,
-                ground: Ground { ink: [u8::MAX; 4] },
+                open: false,
+                fit: Fit::default(),
+                columns: Vec::new(),
+                hangs: Vec::new(),
+                ground: Ground {
+                    ink: [u8::MAX; 4],
+                    dim: false,
+                },
                 panels: Vec::new(),
                 extent: None,
                 drawn: None,
@@ -347,10 +521,54 @@ impl TextView {
     }
 
     fn reveal(&mut self, editing: bool) {
+        self.open = editing;
         let line = self.cursor_line().filter(|_| editing);
         if line != self.revealed {
             self.revealed = line;
             self.laid_out_again();
+        }
+    }
+
+    fn fit(&mut self, fit: Fit) {
+        if self.fit != fit {
+            self.fit = fit;
+            self.extent = None;
+            self.drawn = None;
+        }
+    }
+
+    fn wrap_px(&self) -> Option<f32> {
+        self.fit.wrap.map(|wrap| {
+            ((wrap - 2.0 * PAD - self.outset() - 2.0) * f64::from(self.scale)).max(1.0) as f32
+        })
+    }
+
+    fn lay_out(&mut self) -> Option<()> {
+        let width = self.wrap_px();
+        let columns = &self.columns;
+        let editor = &mut self.editor;
+        let hangs = driftwm::text::with_text_engine(|fs, _| {
+            editor.with_buffer_mut(|buffer| buffer.set_size(width, None));
+            editor.shape_as_needed(fs, true);
+            match width {
+                Some(width) => editor.with_buffer_mut(|buffer| hang(buffer, fs, columns, width)),
+                None => Vec::new(),
+            }
+        })?;
+        self.hangs = hangs;
+        Some(())
+    }
+
+    fn shift_at(&self, y: f32) -> f32 {
+        self.editor
+            .with_buffer(|buffer| shift_at(&rows(buffer, &self.hangs), y))
+    }
+
+    fn capped(&self, height: f64) -> f64 {
+        let height = height.min(MAX_RASTER / f64::from(self.scale));
+        match (self.open, self.fit.max_height) {
+            (false, Some(cap)) => height.min(cap + self.outset()),
+            _ => height,
         }
     }
 
@@ -372,15 +590,23 @@ impl TextView {
         let formatted = markdown::spans(&self.text(), self.revealed, self.theme);
         let mut lines = formatted.lines.into_iter();
         let panels = formatted.panels;
+        let folded = formatted.folded;
+        self.columns = formatted.hangs;
         let ground = self.ground;
         self.editor.with_buffer_mut(|buffer| {
             let body = buffer.metrics();
             let fence = (body.line_height * FENCE_ROW).round();
             let defaults = Attrs::new().family(Family::SansSerif);
+            let gone = defaults.clone().metrics(Metrics::new(0.0, FOLDED_ROW));
             for (index, line) in buffer.lines.iter_mut().enumerate() {
                 let collapsed = panels.iter().any(|panel| panel.collapsed.contains(&index));
-                let row = if collapsed { fence } else { body.line_height };
-                let mut attrs = AttrsList::new(&defaults);
+                let fold = folded.contains(&index);
+                let row = match (fold, collapsed) {
+                    (true, _) => FOLDED_ROW,
+                    (false, true) => fence,
+                    (false, false) => body.line_height,
+                };
+                let mut attrs = AttrsList::new(if fold { &gone } else { &defaults });
                 let spans = lines.next().unwrap_or_default();
                 for (span, (range, style)) in spans.into_iter().enumerate() {
                     attrs.add_span(range, &markdown_attrs(&style, body, row, &ground, span));
@@ -474,23 +700,19 @@ impl TextView {
         let scale = f64::from(self.scale);
         let pad = self.margin();
         let (x, y) = (((x - pad) * scale) as f32, ((y - pad) * scale) as f32);
-        let editor = &mut self.editor;
-        driftwm::text::with_text_engine(|fs, _| {
-            editor.shape_as_needed(fs, true);
-            editor.with_buffer(|buffer| {
-                marks::collect(buffer)
-                    .iter()
-                    .find(|mark| mark.hit(x, y))
-                    .and_then(|mark| mark.task())
-            })
+        self.lay_out()?;
+        self.editor.with_buffer(|buffer| {
+            marks::collect(buffer)
+                .iter()
+                .find(|mark| mark.hit(x, y))
+                .and_then(|mark| mark.task())
         })
-        .flatten()
     }
 
     pub fn toggle_task_at(&mut self, x: f64, y: f64) -> bool {
         let Some(text) = self
             .task_at(x, y)
-            .and_then(|spot| lists::toggled(&self.text(), spot))
+            .and_then(|(line, index)| driftly_core::edit::toggle_task(&self.text(), line, index))
         else {
             return false;
         };
@@ -504,6 +726,7 @@ impl TextView {
             self.rewrite(rewrite);
             return;
         }
+        self.lay_out();
         let editor = &mut self.editor;
         driftwm::text::with_text_engine(|fs, _| match key {
             Key::Insert(c) => editor.action(fs, Action::Insert(c)),
@@ -555,7 +778,10 @@ impl TextView {
     pub fn point(&mut self, x: f64, y: f64, drag: bool) {
         let scale = f64::from(self.scale);
         let pad = self.margin();
-        let (x, y) = (((x - pad) * scale) as i32, ((y - pad) * scale) as i32);
+        let y = ((y - pad) * scale) as f32;
+        self.lay_out();
+        let x = (((x - pad) * scale) as f32 - self.shift_at(y)) as i32;
+        let y = y as i32;
         let editor = &mut self.editor;
         driftwm::text::with_text_engine(|fs, _| {
             editor.action(
@@ -571,17 +797,19 @@ impl TextView {
     }
 
     fn measure(&mut self) -> Option<(f32, f32)> {
-        let editor = &mut self.editor;
-        driftwm::text::with_text_engine(|fs, _| {
-            editor.shape_as_needed(fs, true);
-            editor.with_buffer(|buffer| {
-                let line = buffer.metrics().line_height;
-                let (width, height) = buffer.layout_runs().fold((0.0f32, 0.0f32), |(w, h), run| {
-                    (w.max(run.line_w), h.max(run.line_top + run.line_height))
-                });
-                (width.max(2.0), height.max(line))
-            })
-        })
+        self.lay_out()?;
+        let wrap = self.wrap_px();
+        Some(self.editor.with_buffer(|buffer| {
+            let line = buffer.metrics().line_height;
+            let height = buffer
+                .layout_runs()
+                .map(|run| run.line_top + run.line_height)
+                .fold(0.0, f32::max);
+            (
+                content_width(buffer, &self.hangs, wrap).max(2.0),
+                height.max(line),
+            )
+        }))
     }
 
     pub fn extent(&mut self) -> Option<(f64, f64)> {
@@ -589,10 +817,12 @@ impl TextView {
             let (width, height) = self.measure()?;
             let scale = f64::from(self.scale);
             let pad = self.margin();
-            self.extent = Some((
-                f64::from(width.ceil()) / scale + 2.0 * pad + 2.0,
-                f64::from(height.ceil()) / scale + 2.0 * pad,
-            ));
+            let width = match self.fit.wrap {
+                Some(wrap) => wrap + self.outset(),
+                None => f64::from(width.ceil()) / scale + 2.0 * pad + 2.0,
+            }
+            .min(MAX_RASTER / scale);
+            self.extent = Some((width, f64::from(height.ceil()) / scale + 2.0 * pad));
         }
         self.extent
     }
@@ -600,46 +830,56 @@ impl TextView {
     pub fn frame(&mut self) -> Option<Rect> {
         let (width, height) = self.extent()?;
         let outset = self.outset();
-        Some(Rect::new(-outset, -outset, width, height))
+        Some(Rect::new(-outset, -outset, width, self.capped(height)))
     }
 
     pub fn raster(&mut self, look: Look) -> Option<&MemoryRenderBuffer> {
         self.stand_on(Ground::of(&look));
-        let (width, height) = self.extent()?;
+        let (width, full) = self.extent()?;
+        let height = self.capped(full);
         let mut hasher = std::hash::DefaultHasher::new();
         self.text().hash(&mut hasher);
-        format!("{:?}{:?}", self.editor.cursor(), self.editor.selection()).hash(&mut hasher);
+        format!(
+            "{:?}{:?}{:?}{}",
+            self.editor.cursor(),
+            self.editor.selection(),
+            self.fit,
+            self.open
+        )
+        .hash(&mut hasher);
         look.hash(&mut hasher);
         let key = hasher.finish();
         if self.drawn == Some(key) && self.buffer.is_some() {
             return self.buffer.as_ref();
         }
+        self.lay_out()?;
         let (scale, pad) = (self.scale, self.pad());
+        let cut = height < full;
         let width = (width * f64::from(scale)).ceil() as i32;
         let height = (height * f64::from(scale)).ceil() as i32;
         let marker = self.ground.tint(MUTED).as_rgba();
         let inset = (PANEL_INSET * f64::from(scale)) as f32;
         let round = (PANEL_RADIUS * f64::from(scale)) as f32;
         let theme = self.theme;
-        let panels = &self.panels;
+        let wrap = self.wrap_px();
+        let (panels, hangs) = (&self.panels, &self.hangs);
         let editor = &mut self.editor;
         let buffer = driftwm::text::with_text_engine(|fs, cache| {
-            editor.shape_as_needed(fs, true);
             let mut pixels = vec![0u8; (width * height * 4) as usize];
+            let right = editor.with_buffer(|buffer| content_width(buffer, hangs, wrap));
             editor.with_buffer(|buffer| {
                 let paneled = |line: usize| panels.iter().any(|panel| panel.lines.contains(&line));
                 if let Some(backing) = look.backing {
                     let spread = 3 * scale;
-                    for run in buffer
-                        .layout_runs()
-                        .filter(|run| run.line_w > 0.0 && !paneled(run.line_i))
+                    for (run, shift) in shifted(buffer, hangs)
+                        .filter(|(run, _)| run.line_w > 0.0 && !paneled(run.line_i))
                     {
                         blend(
                             &mut pixels,
                             width,
                             height,
                             (
-                                pad - spread,
+                                pad + shift.round() as i32 - spread,
                                 pad + run.line_top as i32,
                                 run.line_w.ceil() as i32 + 2 * spread,
                                 run.line_height.ceil() as i32,
@@ -648,10 +888,6 @@ impl TextView {
                         );
                     }
                 }
-                let right = buffer
-                    .layout_runs()
-                    .map(|run| run.line_w)
-                    .fold(0.0, f32::max);
                 let mut target = Target {
                     pixels: &mut pixels,
                     width,
@@ -671,7 +907,7 @@ impl TextView {
                             bottom + shift,
                         ),
                         round,
-                        highlight::background(theme),
+                        dimmed(highlight::background(theme), look.dim),
                     );
                 }
             });
@@ -687,6 +923,7 @@ impl TextView {
                 true => text,
             };
             let [sr, sg, sb, sa] = SELECTION;
+            let selection = Color::rgba(sr, sg, sb, sa);
             let mut canvas = Canvas {
                 fonts: fs,
                 glyphs: cache,
@@ -694,8 +931,11 @@ impl TextView {
                 width,
                 height,
                 pad,
+                rows: editor.with_buffer(|buffer| rows(buffer, hangs)),
+                selection,
+                right: right.ceil() as i32,
             };
-            editor.render(&mut canvas, text, cursor, Color::rgba(sr, sg, sb, sa), text);
+            editor.render(&mut canvas, text, cursor, selection, text);
             let mut target = Target {
                 pixels: &mut pixels,
                 width,
@@ -707,6 +947,10 @@ impl TextView {
                     mark.draw(&mut target, marker);
                 }
             });
+            if cut {
+                let span = editor.with_buffer(|buffer| buffer.metrics().line_height) * FADE_ROWS;
+                fade(&mut pixels, width, height, span.round() as i32);
+            }
             MemoryRenderBuffer::from_slice(
                 &pixels,
                 Fourcc::Abgr8888,
@@ -733,7 +977,7 @@ impl Texts {
         &mut self,
         id: Id,
         text: &str,
-        kind: &TextKind,
+        typeset: &Typeset,
         font_size: f64,
         scale: i32,
         editing: bool,
@@ -742,7 +986,7 @@ impl Texts {
             text.to_string(),
             (font_size as f32).to_bits(),
             scale,
-            *kind,
+            typeset.kind,
             self.theme,
             highlight::ready(),
         );
@@ -754,6 +998,7 @@ impl Texts {
             self.views.insert(id, TextView::new(source)?);
         }
         let view = self.views.get_mut(&id)?;
+        view.fit(typeset.fit);
         view.reveal(editing);
         Some(view)
     }

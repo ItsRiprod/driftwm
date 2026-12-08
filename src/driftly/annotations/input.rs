@@ -90,21 +90,7 @@ impl ItemGrab {
                 shape: drag.shape,
             })
             .collect();
-        if changes.is_empty() {
-            return;
-        }
-        for change in &changes {
-            if let Some(item) = data
-                .annotations
-                .items
-                .iter_mut()
-                .find(|item| item.id == change.id)
-            {
-                item.shape = change.shape.clone();
-            }
-        }
-        let revision = data.annotations.revise();
-        data.emit_annotation(&Event::Changed { changes, revision });
+        data.commit_annotation_changes(changes);
     }
 
     fn finish_marquee(
@@ -272,7 +258,28 @@ impl PointerGrab<DriftWm> for PickGrab {
 }
 
 impl DriftWm {
-    fn screen_of(&self, canvas: SmithayPoint<f64, Logical>) -> SmithayPoint<f64, Logical> {
+    fn commit_annotation_changes(&mut self, changes: Vec<Change>) {
+        if changes.is_empty() {
+            return;
+        }
+        for change in &changes {
+            if let Some(item) = self
+                .annotations
+                .items
+                .iter_mut()
+                .find(|item| item.id == change.id)
+            {
+                item.shape = change.shape.clone();
+            }
+        }
+        let revision = self.annotations.revise();
+        self.emit_annotation(&Event::Changed { changes, revision });
+    }
+
+    pub(super) fn screen_of(
+        &self,
+        canvas: SmithayPoint<f64, Logical>,
+    ) -> SmithayPoint<f64, Logical> {
         canvas_to_screen(CanvasPos(canvas), self.camera(), self.zoom()).0
     }
 
@@ -313,6 +320,7 @@ impl DriftWm {
             return false;
         }
         let canvas = pointer.current_location();
+        let typing = self.annotations.editing.is_some();
         if let Some(rect) = self.annotation_edit_rect() {
             if button == BTN_LEFT && rect.contains(canvas_point(canvas)) {
                 if self.toggle_edited_task(rect, canvas) {
@@ -338,6 +346,9 @@ impl DriftWm {
             self.finish_annotation_edit();
         }
         let modifiers = self.seat.get_keyboard().unwrap().modifier_state();
+        if button == BTN_RIGHT {
+            return !typing && self.annotation_context(canvas, &modifiers);
+        }
         if button != BTN_LEFT || self.annotations.locked || self.annotations.shown().is_empty() {
             return false;
         }
@@ -351,7 +362,16 @@ impl DriftWm {
         if modifiers.ctrl || modifiers.alt || modifiers.logo {
             return false;
         }
-        let (id, handle) = match self.annotation_handle_under(screen, canvas) {
+        let handled = self
+            .annotation_handle_under(screen, canvas)
+            .filter(|(id, ..)| {
+                !typing
+                    || self
+                        .annotations
+                        .item(*id)
+                        .is_none_or(|item| !matches!(item.shape, Shape::Note { .. }))
+            });
+        let (id, handle) = match handled {
             Some((id, handle, at)) => (id, Some((handle, at))),
             None => match self.annotation_under(screen, canvas) {
                 Some(id) => (id, None),
@@ -380,16 +400,30 @@ impl DriftWm {
         };
         self.emit_annotation(&Event::Clicked { id });
         let now = std::time::Instant::now();
+        let held = handle.map(|(handle, _)| handle);
+        let note = matches!(clicked, Shape::Note { .. });
         let again = self
             .annotations
             .last_click
-            .replace((id, now))
-            .is_some_and(|(last, at)| last == id && now.duration_since(at) < DOUBLE_CLICK);
+            .replace((id, held, now))
+            .is_some_and(|(last, on, at)| {
+                last == id && on == held && now.duration_since(at) < DOUBLE_CLICK
+            });
+        if again
+            && let Some(handle) = held
+            && note
+        {
+            self.annotations.last_click = None;
+            self.commit_annotation_changes(vec![Change {
+                id,
+                shape: edit::auto(&clicked, handle),
+            }]);
+            self.swallowed_buttons.insert(button);
+            return true;
+        }
         if again && handle.is_none() && clicked.text().is_some() {
             self.annotations.last_click = None;
-            if let Err(error) = self.begin_annotation_edit(id) {
-                tracing::debug!("annotations: cannot edit item {id}: {error}");
-            }
+            self.emit_annotation(&Event::EditWanted { id });
         }
         let selected = &self.annotations.selected;
         let originals = if handle.is_none() && selected.len() > 1 && selected.contains(&id) {
@@ -406,13 +440,40 @@ impl DriftWm {
         } else {
             vec![Drag { id, shape: clicked }]
         };
-        let icon = if handle.is_some() {
-            CursorIcon::Crosshair
-        } else {
-            CursorIcon::Grabbing
+        let icon = match held {
+            Some(Handle::Right) => CursorIcon::EwResize,
+            Some(Handle::Bottom) => CursorIcon::NsResize,
+            Some(Handle::BottomRight) if note => CursorIcon::NwseResize,
+            Some(_) => CursorIcon::Crosshair,
+            None => CursorIcon::Grabbing,
         };
         let grab = GrabMode::Move { originals, handle };
         self.start_item_grab(grab, icon, canvas, button, state, time);
+        true
+    }
+
+    fn annotation_context(
+        &mut self,
+        canvas: SmithayPoint<f64, Logical>,
+        modifiers: &ModifiersState,
+    ) -> bool {
+        if self.annotations.locked
+            || self.annotations.subscribers.is_empty()
+            || self.annotations.shown().is_empty()
+            || modifiers.ctrl
+            || modifiers.alt
+            || modifiers.logo
+        {
+            return false;
+        }
+        let Some(id) = self.annotation_under(self.screen_of(canvas), canvas) else {
+            return false;
+        };
+        self.emit_annotation(&Event::Context {
+            id,
+            at: canvas_point(canvas),
+        });
+        self.swallowed_buttons.insert(BTN_RIGHT);
         true
     }
 
@@ -495,6 +556,7 @@ impl DriftWm {
 
     pub(crate) fn begin_annotation_pick(&mut self, pick: Pick) -> Result<(), String> {
         self.finish_annotation_edit();
+        self.close_annotation_menu();
         let pointer = self.seat.get_pointer().unwrap();
         if self.annotations.grab_active {
             self.cancel_annotation_pick();
@@ -556,6 +618,9 @@ impl DriftWm {
         sym: Keysym,
         keycode: u32,
     ) -> bool {
+        if self.annotations.menu.is_some() {
+            return self.annotation_menu_key(modifiers, sym);
+        }
         let Some(pick) = &self.annotations.pick else {
             return self.annotations.editing.is_some()
                 && self.annotation_edit_key(modifiers, sym, keycode);

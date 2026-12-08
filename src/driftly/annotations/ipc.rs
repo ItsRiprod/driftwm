@@ -55,6 +55,7 @@ impl DriftWm {
             .subscribers
             .retain(|(known, _)| *known != fd);
         if before > 0 && self.annotations.subscribers.is_empty() {
+            self.close_annotation_menu();
             self.cancel_annotation_pick();
             self.drop_annotation_edit();
             self.annotation_laser(false);
@@ -198,6 +199,8 @@ impl DriftWm {
                 self.mark_all_dirty();
                 return Ok(gridded);
             }
+            Request::Menu { menu: Some(menu) } => self.open_annotation_menu(menu)?,
+            Request::Menu { menu: None } => self.close_annotation_menu(),
             Request::Subscribe => unreachable!("Subscribe needs the stream"),
         }
         self.mark_all_dirty();
@@ -220,7 +223,9 @@ pub(crate) fn serve(stream: &UnixStream, request: Request, state: &mut DriftWm) 
             Err(e) => Err(format!("cannot subscribe: {e}")),
         }
     } else {
-        state.annotate(request)
+        let reply = state.annotate(request);
+        state.revalidate_annotation_menu();
+        reply
     };
     crate::ipc::write_reply(stream, &reply.map(Reply::Annotations))
 }

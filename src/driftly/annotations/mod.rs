@@ -7,6 +7,7 @@ pub mod ipc;
 pub mod lists;
 pub mod markdown;
 pub mod marks;
+pub mod menu;
 pub mod rewrite;
 pub mod standins;
 pub mod text;
@@ -165,8 +166,9 @@ pub struct Annotations {
     pub pick: Option<PickState>,
     pub editing: Option<Editing>,
     pub laser: Option<Laser>,
+    pub menu: Option<menu::MenuState>,
     pub grab_active: bool,
-    pub last_click: Option<(Id, Instant)>,
+    pub last_click: Option<(Id, Option<Handle>, Instant)>,
     pub clipboard: String,
     pub label_rects: HashMap<Id, Rect>,
     pub chip_reach: HashMap<Id, [f64; 2]>,
@@ -189,6 +191,7 @@ impl Default for Annotations {
             pick: None,
             editing: None,
             laser: None,
+            menu: None,
             grab_active: false,
             last_click: None,
             clipboard: String::new(),
@@ -441,7 +444,7 @@ impl DriftWm {
                     .view(
                         item.id,
                         text,
-                        &editor::TextKind::of(&shape),
+                        &editor::Typeset::of(&shape),
                         item.style.font_size,
                         self.decoration_scale,
                         self.annotations.is_editing(item.id),
@@ -552,7 +555,7 @@ impl DriftWm {
         }
         let [width, height] = match self.annotations.chip_reach.get(&item.id) {
             Some(reach) => *reach,
-            None if item.shape.has_caption() => return true,
+            None if item.has_caption() => return true,
             None => [0.0; 2],
         };
         let slack = OVERDRAW + ANTIALIAS_PX / zoom;
@@ -730,6 +733,15 @@ impl DriftWm {
             .into_iter()
             .find(|(_, at)| (at[0] - point[0]).hypot(at[1] - point[1]) <= reach)
             .map(|(handle, at)| (handle, *at))?,
+            None if matches!(shape, Shape::Note { .. }) => {
+                let origin = self.annotation_origin(item)?;
+                let drawn = self.annotation_rect(item)?;
+                let (handle, _) = edit::nearest(edit::note_handles(&drawn), point, reach)?;
+                let local = drawn.translate(-origin[0], -origin[1]);
+                edit::note_handles(&local)
+                    .into_iter()
+                    .find(|(candidate, _)| *candidate == handle)?
+            }
             None => {
                 let handle = edit::handle_at(&shape, point, reach)?;
                 let local = self.annotation_shape(item)?;

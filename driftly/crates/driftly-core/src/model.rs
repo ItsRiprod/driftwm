@@ -12,8 +12,12 @@ pub const MAX_EXTENT: f64 = 1.0e7;
 pub const MAX_WIDTH: f64 = 64.0;
 pub const MAX_TITLE: usize = 256;
 pub const MAX_TEXT: usize = 4000;
+pub const MAX_FILE_TEXT: usize = 8 * 1024;
+pub const MAX_PATH: usize = 4096;
 pub const MAX_AROUND: usize = 64;
 pub const MIN_SIZE: f64 = 4.0;
+pub const MIN_NOTE: f64 = 48.0;
+pub const MAX_NOTE: f64 = 4000.0;
 pub const SLOTS: u8 = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -281,6 +285,12 @@ pub enum Shape {
         text: String,
         #[serde(default, alias = "sticky")]
         style: NoteStyle,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wrap: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_height: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
     },
 }
 
@@ -380,8 +390,16 @@ impl Shape {
         true
     }
 
+    pub fn file(&self) -> Option<&str> {
+        match self {
+            Shape::Note { file, .. } => file.as_deref(),
+            _ => None,
+        }
+    }
+
     pub fn text_limit(&self) -> usize {
         match self {
+            Shape::Note { file: Some(_), .. } => MAX_FILE_TEXT,
             Shape::Note { .. } => MAX_TEXT,
             _ => MAX_TITLE,
         }
@@ -493,12 +511,32 @@ impl Shape {
                 }
                 Ok(())
             }
-            Shape::Note { at, text, .. } => {
+            Shape::Note {
+                at,
+                text,
+                wrap,
+                max_height,
+                file,
+                ..
+            } => {
                 if !point_in_range(at) {
                     return Err("a point is out of range".into());
                 }
-                if text.chars().count() > MAX_TEXT {
-                    return Err(format!("a note is at most {MAX_TEXT} characters"));
+                let limit = self.text_limit();
+                if text.chars().count() > limit {
+                    return Err(format!("a note is at most {limit} characters"));
+                }
+                if let Some(file) = file {
+                    valid_file(file)?;
+                }
+                if [wrap, max_height]
+                    .into_iter()
+                    .flatten()
+                    .any(|extent| !(MIN_NOTE..=MAX_NOTE).contains(extent))
+                {
+                    return Err(format!(
+                        "a note's wrap width and height cap are {MIN_NOTE} to {MAX_NOTE}"
+                    ));
                 }
                 Ok(())
             }
@@ -540,9 +578,28 @@ pub struct Item {
     pub layer: Layer,
     pub shape: Shape,
     pub style: Style,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub broken: bool,
+}
+
+pub fn valid_file(file: &str) -> Result<(), String> {
+    if !file.starts_with('/') {
+        return Err("a note's file is an absolute path".into());
+    }
+    if file.len() > MAX_PATH {
+        return Err(format!("a note's file path is at most {MAX_PATH} bytes"));
+    }
+    if file.contains(['\0', '\n']) {
+        return Err("a note's file path has no NUL or line break".into());
+    }
+    Ok(())
 }
 
 impl Item {
+    pub fn has_caption(&self) -> bool {
+        self.broken || self.shape.has_caption()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let fail = |reason: String| format!("item {}: {reason}", self.id);
         self.shape.validate().map_err(fail)?;
@@ -618,6 +675,7 @@ mod tests {
                 width: 3.0,
                 font_size: 16.0,
             },
+            broken: false,
         }
     }
 
@@ -704,6 +762,9 @@ mod tests {
             at: [0.0, 0.0],
             text: String::new(),
             style: NoteStyle::Plain,
+            wrap: None,
+            max_height: None,
+            file: None,
         };
         assert!(!note.set_slot(Some(1)), "only a frame is numbered");
     }
@@ -718,6 +779,9 @@ mod tests {
                 at: [1.0, 2.0],
                 text: "Start".into(),
                 style: NoteStyle::Sticky,
+                wrap: None,
+                max_height: None,
+                file: None,
             }
         );
         assert_eq!(
@@ -740,11 +804,93 @@ mod tests {
     }
 
     #[test]
+    fn a_note_keeps_its_wrap_and_cap_and_refuses_them_out_of_range() {
+        let note = |wrap, max_height| {
+            item(Shape::Note {
+                at: [0.0, 0.0],
+                text: "Start".into(),
+                style: NoteStyle::Plain,
+                wrap,
+                max_height,
+                file: None,
+            })
+        };
+        let sized = note(Some(320.0), Some(MIN_NOTE));
+        let json = serde_json::to_string(&sized.shape).unwrap();
+        assert!(json.contains("\"wrap\":320.0") && json.contains("\"max_height\":48.0"));
+        assert_eq!(serde_json::from_str::<Shape>(&json).unwrap(), sized.shape);
+        assert!(sized.validate().is_ok());
+        assert!(
+            !serde_json::to_string(&note(None, None).shape)
+                .unwrap()
+                .contains("wrap")
+        );
+        for (wrap, max_height) in [
+            (Some(MIN_NOTE - 1.0), None),
+            (None, Some(MAX_NOTE + 1.0)),
+            (Some(f64::NAN), None),
+            (None, Some(f64::INFINITY)),
+        ] {
+            assert!(
+                note(wrap, max_height).validate().is_err(),
+                "{wrap:?} {max_height:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_linked_note_keeps_its_absolute_file_and_takes_the_longer_limit() {
+        let note = |file: Option<&str>, length: usize| {
+            item(Shape::Note {
+                at: [0.0, 0.0],
+                text: "x".repeat(length),
+                style: NoteStyle::Plain,
+                wrap: None,
+                max_height: None,
+                file: file.map(str::to_string),
+            })
+        };
+        let linked = note(Some("/notes/plan.md"), MAX_FILE_TEXT);
+        assert!(linked.validate().is_ok());
+        let json = serde_json::to_string(&linked.shape).unwrap();
+        assert!(json.contains("\"file\":\"/notes/plan.md\""));
+        assert_eq!(serde_json::from_str::<Shape>(&json).unwrap(), linked.shape);
+        assert!(
+            !serde_json::to_string(&note(None, 1).shape)
+                .unwrap()
+                .contains("file")
+        );
+        assert!(note(None, MAX_TEXT + 1).validate().is_err());
+        assert!(
+            note(Some("/notes/plan.md"), MAX_FILE_TEXT + 1)
+                .validate()
+                .is_err()
+        );
+        for bad in ["notes/plan.md", "/notes/a\nb.md", "/notes/a\0b.md"] {
+            assert!(note(Some(bad), 1).validate().is_err(), "{bad:?}");
+        }
+        let broken = Item {
+            broken: true,
+            ..note(Some("/notes/plan.md"), 1)
+        };
+        assert!(broken.has_caption() && !note(Some("/a.md"), 1).has_caption());
+        assert!(
+            serde_json::to_string(&broken)
+                .unwrap()
+                .contains("\"broken\":true")
+        );
+        assert!(!serde_json::to_string(&linked).unwrap().contains("broken"));
+    }
+
+    #[test]
     fn a_plain_note_keeps_a_fence_it_is_given() {
         let mut note = Shape::Note {
             at: [0.0, 0.0],
             text: String::new(),
             style: NoteStyle::Plain,
+            wrap: None,
+            max_height: None,
+            file: None,
         };
         note.set_text("```rust\nx".into());
         assert_eq!(note.text(), Some("```rust\nx"));

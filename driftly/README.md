@@ -54,16 +54,23 @@ window's top-left corner, Y downward.
 | `... --window ID` or `--layer below\|attached\|above` | where it sits; a mark dragged out over a window attaches to it |
 | `driftly mark frame --around [ID,ID]` | a frame that fits around windows and follows them; without ids click each window, then Enter |
 | `driftly note [--sticky]` | a note at the pointer, ready to type; Escape (or a click elsewhere) finishes, and a note left empty disappears |
-| `driftly note --at X,Y --text T [--size s\|m\|l\|xl] [--window ID]` | a note without the pointer |
+| `driftly note --at X,Y --text T [--size s\|m\|l\|xl] [--window ID] [--wrap W] [--max-height H]` | a note without the pointer; `--wrap` and `--max-height` as for `driftly set` |
+| `driftly note --file PATH [--sticky] [--at X,Y] [--wrap W] [--max-height H]` | a note showing an existing file, linked to it (see "Linked notes"); at the pointer unless `--at` is given; it starts at `whiteboard.defaults.file_note_wrap` and `file_note_max_height` |
 | `driftly edit [ID]` | type into a note, a frame's title or an arrow's label; double-clicking one does the same; refuses a selection of several |
+| `driftly link PATH [ID]` / `link --choose [ID]` | link the selected note (or the id) to an existing file, whose text replaces the note's, in one undo step; `--choose` picks the file in a file dialog; `~` and relative paths are taken from where the command runs |
+| `driftly unlink [ID]` | stop syncing the selected linked note (or the id) with its file, in one undo step: the note keeps its text and style and becomes an ordinary note, the file is neither read nor written, and undo links it again; a note that is not linked is an error |
+| `driftly refresh [ID...]` | read linked notes again from their files: these ids, or every linked note on the board; the reply lists `changed`, `unchanged`, `broken` (with `reason`) and `pending` (a file that did not answer in 5 s), each with `id` and `file`; an id that is not linked is an error |
+| `driftly open file\|folder\|terminal [ID]` | for a linked note: open its file in the default app, show it in the file manager, or start `whiteboard.terminal` in its folder |
 | `driftly arrow` | drag from the start to the end, or click the start and then the end; an end over a window or a shape attaches to it |
 | `driftly arrow --from END --to END` | an end is `X,Y`, `window:ID` or `item:ID` |
 | `... --route straight\|elbow\|curve --heads end\|both --dashed --label T --layer below\|above` | a straight arrow bends around a window that is in its way; an arrow above the windows never does |
 | `driftly select [ID...\|none]` | select one or several; without an argument click an annotation |
 | `driftly rm [ID...\|selected]` | delete one or several, and the arrows attached to any of them, in one undo step; without an argument click an annotation |
-| `driftly set [ID] --color --width --fill --no-fill --layer` | change the selection or the named annotation; each option changes every selected annotation it fits and skips the rest, the reply says how many changed, and an option nothing fits is an error; `--layer attached` takes `--window ID` or a click on the window |
+| `driftly set [ID] --color --width --fill --no-fill --layer` | change the selection or the named annotation; each option changes every selected annotation it fits and skips the rest (`--width` skips notes, which draw no line), the reply says how many changed, and an option nothing fits is an error; `--layer attached` takes `--window ID` or a click on the window |
 | `driftly set [ID] --route --heads --dashed --solid` | an arrow's route, heads and line |
 | `driftly set [ID] --size S` | a note's text size |
+| `driftly set [ID] --style plain\|sticky` | a note's look: plain text or a paper card |
+| `driftly set [ID] --wrap W\|auto --max-height H\|auto` | a note's wrap width and height cap in canvas units (48 to 4000); `auto` returns it to as wide as its longest line or to showing all of it |
 | `driftly label TEXT [--id ID]` | a frame's title or an arrow's label, without typing in place; refuses a selection of several |
 | `driftly laser [on\|off]` | a red dot with a fading trail under the pointer |
 | `driftly lock` / `unlock` / `toggle lock` | annotations ignore the pointer; drawing commands still work and no longer dim the screen |
@@ -77,6 +84,7 @@ window's top-left corner, Y downward.
 | `driftly frame move left\|right\|up\|down` | give the focused window the half of its frame on that side and stack the frame's other windows in the rest; again on the same side flips the rest between rows and columns. Outside any frame the screen is the frame |
 | `driftly frame tile [N\|TITLE]` | arrange the windows in the frame (the current one by default) in an even grid inside it, once |
 | `driftly frame list` | the frames on the board, then the saved frames that are not on it, as JSON: `id`, `number`, `title`, `rect`, the `windows` inside, `saved`; a saved frame that is not on the board has only `title` and `saved` |
+| `driftly actions [ID]` | open the actions menu (see "Actions menu") for the selection, or the named annotation; with nothing selected click an annotation first. The reply comes when the menu opens |
 | `driftly dup [ID]` | copy the selection (or the named annotation) offset down and right, in one undo step; an arrow between two copied annotations joins their copies; the copies become the selection |
 | `driftly undo`, `redo`, `clear` | `clear` deletes everything on the board in one undo step |
 | `driftly pen [--color C] [--width W] [--route R] [--reset]` | what new marks and arrows look like; also restyles every selected annotation the option fits (the route only arrows), and `restyled` says how many |
@@ -104,7 +112,25 @@ Several at once:
   just that one.
 - One selected annotation shows its outline and handles; several show one dashed outline around
   all of them and no handles (a group moves, it is not reshaped or scaled).
+- A selected note has three handles: the right one sets its wrap width, the bottom one its
+  height cap, the corner both. Double-click a handle to return what it sets to auto. A note
+  taller than its cap is cut there and fades out at the bottom; while you type in it, it shows
+  all of its text.
 - While annotations are locked these gestures go to driftwm as usual.
+
+Actions menu: a right-click on an annotation opens a small panel at the pointer with what can be
+done to the selection (a right-click on an annotation outside the selection selects just that
+one first); `mod+alt+space` opens it beside the selection. Each row is one driftly command: Edit,
+Color, Width, Fill, Text size, Note (plain or sticky), Route, Heads, Line, Layer, a single
+frame's Number and Save frame, a single note's Link to file... (a file dialog), a linked note's
+Reload, Open file, Show in folder, Open terminal here (only with `whiteboard.terminal` set) and
+Unlink file, Duplicate, Fit view and Delete. A row only shows when it fits a
+selected annotation, the same rule `driftly set` follows, and the current value is marked. Click
+an entry, or move with the arrow keys and press Enter, to run it; Escape or a click outside closes
+the menu. It also closes when the selection changes, the board is locked or hidden, or a pick or
+typing starts. Your driftwm key bindings keep working while it is open; other keys go nowhere. A
+failed entry says why in a desktop notification. A right-click on open canvas, with a modifier,
+or while typing goes on to driftwm and the window under it as before.
 
 While typing: Enter starts a new line in a note and finishes a title or label (Ctrl+Enter
 finishes a note); arrows, Home and End move, with Ctrl by word and with Shift selecting; Ctrl+A
@@ -118,8 +144,39 @@ A note and a sticky note are Markdown. Headings (`#` to `######`), `**bold**`, `
 hidden. A fenced code block sits on a rounded panel, in monospace, colored for the language
 named after its opening fence; the panel and the colors come from `whiteboard.code_theme`. A bullet is drawn as a dot and a task item as a checkbox; click a checkbox to tick or
 untick it, whether or not you are typing in the note. While you type, the line the cursor is on
-shows its source; every other line stays formatted. Doubled underscores underline as they do in
-Discord, where standard Markdown makes them bold; `_one_` is still italic.
+shows its source; every other line stays formatted. In a note with a wrap width, long lines wrap
+at word boundaries; the rows after the first of a list item or quote line up under its text, and
+code wraps under its own indentation. Doubled underscores underline as they do in
+Discord, where standard Markdown makes them bold; `_one_` is still italic. A YAML frontmatter
+block at the very start (`---` lines around it) is hidden, rows and all, and shows as source
+only while the cursor is in it. A callout quote (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`,
+`[!WARNING]`, `[!CAUTION]` alone on the quote's first line) shows its kind in bold and its `>`
+marks in the kind's color.
+
+Linked notes: a plain or sticky note can be linked to an existing Markdown file with
+`driftly note --file`, `driftly link` or the actions menu's Link to file.... The board keeps a
+copy of the text, so the note still shows when the file cannot be reached. Nothing watches the
+files: a linked note is read again when its board loads, when a saved frame with it is pasted,
+when it is clicked or selected, before typing starts in it, from the menu's Reload and from
+`driftly refresh`; each read first compares the file's time and size and reads only a changed
+file. A read that changes the text is one undo step (several notes read together are one step);
+the reads at loading and pasting are not steps. Typing into a linked note writes the file when
+typing ends, and so do undo, redo and a checkbox click: the file is replaced whole (a symlink's
+target, keeping its permissions), and the last save wins, without asking. Notes linked to the
+same file always show the same text. A missing or unreadable file keeps the note's text, dims
+the note and puts a red chip with the file's name above it; a linked note shows the same chip in
+gray while it is selected. A broken note cannot be typed into or have its boxes ticked: the
+refusal names the reason (as a notification when it came from a click or the menu). Nothing is
+written to a broken note's file; a change that still reaches the note, such as undo, stays on
+the board until a read succeeds and replaces it. Only a file that has gone keeps such a change:
+it is never created again, and the text stays unsaved (also across restarts) and is written once
+the file is back and the note is read. Every write first checks the file as a read does, so a
+file that has grown past the limit or stopped being text is never replaced. A note left empty
+keeps its link and empties the file. Double-clicking a note and clicking a checkbox go through
+the daemon, so a linked note is read before it changes. Unlink file (or `driftly unlink`) keeps
+the note's text and stops syncing, leaving the file as it is; a change still waiting for a
+vanished file is dropped. Undo links the note again and reads it like a pasted note, so its board
+copy is never written over the file.
 
 Lists continue as you type. Enter on a list item starts the next one (`- `, `2.`, or an unticked
 `- [ ] `) and carries the text after the cursor onto it; Enter on an empty item moves it out one
@@ -160,6 +217,7 @@ To move one key, `dl.unbind` it after the `require` and bind your own.
 | menu, Hotkeys tab | heads on both ends / one end of the selected arrow (no key) |
 | `mod+alt+minus` / `shift+minus` | dashed / solid line for the selected arrow |
 | `mod+alt+s` / `mod+alt+Escape` | select by clicking / clear the selection |
+| `mod+alt+space` / right-click an annotation | the actions menu for the selection / for that annotation (pointer gesture) |
 | `mod+alt+c` | color picker (copies the hex color) |
 | `mod+alt+d` | duplicate the selection |
 | `mod+alt+Delete` / `BackSpace` | delete the selection / delete by clicking |
@@ -449,10 +507,19 @@ dl.config({
       frame_padding = 32,
       space_gap = 12,
       auto_tile = true,
+      file_note_wrap = 560,
+      file_note_max_height = 700,
     },
+    terminal = { "ghostty", "--working-directory={dir}" },
   },
 })
 ```
+
+`defaults.file_note_wrap` and `defaults.file_note_max_height` are what a note made with
+`note --file` starts with (0 for none): 560 is about 60 characters and 700 about 30 lines at size
+`m`. `terminal` is the program and arguments the menu's Open terminal here runs, started in the
+note's folder with `{dir}` replaced by it; it has no default, and the entry is hidden while it is
+unset.
 
 `code_theme` colors fenced code blocks, panel included. Darkest panel first:
 
@@ -482,8 +549,14 @@ renamed to `NAME.json.unreadable-TIMESTAMP`, never overwritten.
 - Nothing is drawn on an output showing a fullscreen window, or for a mark attached to a pinned
   window.
 - Typing covers what the US layout produces; there is no compose key or input method.
-- A note is as wide as its longest line; there is no wrapping and no manual resize.
+- A wrapped list item or quote line breaks its first row up to one indent earlier than its other
+  rows.
 - A note's Markdown shows tables and images as source, and links do not react to clicks.
+- A note shows at most 8192 pixels of its height (and width); typing below that is not visible.
+- A note holds up to 4000 characters, a linked note up to 8192; a longer file cannot be linked
+  and makes a linked note broken.
+- Linked files are found by the path they were linked with; two paths to one file are two links.
+- Nothing watches linked files; a change on disk shows at the next read.
 - Code is colored with syntect's bundled syntaxes; TypeScript, TOML, Kotlin and Swift are not among
   them. The eighteen bundled themes are the only choices; there is no theme file of your own.
 - Only tested on one output at scale 1.

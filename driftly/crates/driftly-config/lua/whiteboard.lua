@@ -21,6 +21,7 @@ dl.bind("MOD + ALT + minus", driftly("set --dashed"), { description = "Whiteboar
 dl.bind("MOD + ALT + SHIFT + minus", driftly("set --solid"), { description = "Whiteboard: solid line for the selected arrow" })
 dl.bind("MOD + ALT + SHIFT + f", driftly("mark frame --around"), { description = "Whiteboard: frame around clicked windows" })
 dl.bind("MOD + ALT + s", driftly("select"), { description = "Whiteboard: select an annotation by clicking it" })
+dl.bind("MOD + ALT + space", driftly("actions"), { description = "Whiteboard: actions menu for the selection (click one when nothing is selected)" })
 dl.bind("MOD + ALT + c", dl.dsp.spawn("pkill -x hyprpicker || hyprpicker -a -n"), { description = "Color picker (copies the hex color)" })
 dl.bind("MOD + ALT + Escape", driftly("select none"), { description = "Whiteboard: clear the selection" })
 dl.bind("MOD + ALT + d", driftly("dup"), { description = "Whiteboard: duplicate the selection" })

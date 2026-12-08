@@ -1,8 +1,8 @@
 use std::ops::{Range, RangeInclusive};
 
-use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd};
 
-use super::markdown::OPTIONS;
+use super::markdown::parse;
 use super::rewrite::{Lines, Position, Rewrite, Shift, applied, blank, leading, shifted};
 
 pub const TAB_WIDTH: u16 = 4;
@@ -138,7 +138,7 @@ pub fn blocks(text: &str) -> Vec<Block> {
     let lines = Lines::of(text);
     let mut found = Vec::new();
     let mut open = None;
-    for (event, range) in Parser::new_ext(text, OPTIONS).into_offset_iter() {
+    for (event, range) in parse(text) {
         match event {
             Event::Start(Tag::CodeBlock(kind)) => open = Some((kind, range, Vec::new())),
             Event::Text(_) => {

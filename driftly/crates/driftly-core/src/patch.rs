@@ -107,6 +107,7 @@ mod tests {
                 width: 2.0,
                 font_size: 16.0,
             },
+            broken: false,
         }
     }
 
