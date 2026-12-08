@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -142,6 +143,38 @@ pub fn spans<'a>(
     painted
 }
 
+#[derive(Default)]
+pub struct Cache {
+    kept: HashMap<u64, Vec<Spans>>,
+    seen: HashMap<u64, Vec<Spans>>,
+}
+
+impl Cache {
+    pub fn spans<'a>(
+        &mut self,
+        code: CodeTheme,
+        lang: Option<&str>,
+        lines: impl Iterator<Item = &'a str> + Clone,
+    ) -> &[Spans] {
+        let mut hasher = DefaultHasher::new();
+        (code, lang, ready()).hash(&mut hasher);
+        lines.clone().for_each(|line| line.hash(&mut hasher));
+        let key = hasher.finish();
+        if !self.seen.contains_key(&key) {
+            let painted = self
+                .kept
+                .remove(&key)
+                .unwrap_or_else(|| spans(code, lang, lines));
+            self.seen.insert(key, painted);
+        }
+        &self.seen[&key]
+    }
+
+    pub fn settle(&mut self) {
+        self.kept = std::mem::take(&mut self.seen);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +247,32 @@ mod tests {
         }
         assert_eq!(background(CodeTheme::OceanDark), [43, 48, 59, 255]);
         assert_eq!(background(CodeTheme::Carbonfox), [22, 22, 22, 255]);
+    }
+
+    #[test]
+    fn the_cache_recolors_only_the_edited_block() {
+        loaded_now();
+        let mut cache = Cache::default();
+        let first = ["fn main() {", "}"];
+        let second = ["let x = 1;"];
+        let kept = |cache: &mut Cache, lines: &[&'static str]| {
+            cache
+                .spans(CodeTheme::default(), Some("rust"), lines.iter().copied())
+                .as_ptr()
+        };
+        let before = (kept(&mut cache, &first), kept(&mut cache, &second));
+        cache.settle();
+        let edited = ["let x = \"edited\";"];
+        let after = (kept(&mut cache, &first), kept(&mut cache, &edited));
+        cache.settle();
+        assert_eq!(after.0, before.0, "the untouched block is reused");
+        assert_ne!(after.1, before.1, "the edited block is colored again");
+        assert_eq!(cache.kept.len(), 2, "a block no longer drawn is dropped");
+        assert_eq!(
+            cache
+                .spans(CodeTheme::default(), Some("rust"), edited.iter().copied())
+                .to_vec(),
+            spans(CodeTheme::default(), Some("rust"), edited.iter().copied())
+        );
     }
 }

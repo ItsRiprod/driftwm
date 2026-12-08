@@ -185,15 +185,17 @@ impl Compositor {
     }
 
     pub fn request(&mut self, request: &Request) -> Result<Response, String> {
-        let line =
-            serde_json::to_string(&Outgoing::Annotate(request)).map_err(|e| e.to_string())?;
-        let ok = exchange(&mut self.writer, &mut self.reader, &line)?;
+        let ok = exchange(&mut self.writer, &mut self.reader, &encode(request)?)?;
         let response = ok
             .get("Annotations")
             .cloned()
             .ok_or_else(|| "bad reply from driftwm".to_string())?;
         serde_json::from_value(response).map_err(|e| format!("bad reply from driftwm: {e}"))
     }
+}
+
+pub fn encode(request: &Request) -> Result<String, String> {
+    serde_json::to_string(&Outgoing::Annotate(request)).map_err(|e| e.to_string())
 }
 
 fn subscribe(line: &str, tx: Sender<Msg>) -> Result<(), String> {
@@ -228,9 +230,7 @@ fn subscribe(line: &str, tx: Sender<Msg>) -> Result<(), String> {
 }
 
 pub fn subscribe_events(tx: Sender<Msg>) -> Result<(), String> {
-    let line = serde_json::to_string(&Outgoing::Annotate(&Request::Subscribe))
-        .map_err(|e| e.to_string())?;
-    subscribe(&line, tx)
+    subscribe(&encode(&Request::Subscribe)?, tx)
 }
 
 pub fn subscribe_windows(tx: Sender<Msg>) -> Result<(), String> {

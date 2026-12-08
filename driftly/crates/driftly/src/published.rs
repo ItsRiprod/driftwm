@@ -1,13 +1,45 @@
 use driftly_core::model::{Id, Item};
 use driftly_core::patch::Patch;
-use driftly_core::protocol::{Change, Request, Response};
+use driftly_core::protocol::{Change, MAX_REQUEST, Request, Response};
 
-use crate::compositor::Compositor;
+use crate::compositor::{Compositor, encode};
 
 #[derive(Default)]
 pub struct Published {
     revision: Option<u64>,
     items: Vec<Item>,
+}
+
+fn parts(items: &[Item]) -> Result<Vec<Vec<Item>>, String> {
+    let order = Some(items.iter().map(|item| item.id).collect());
+    let frame = encode(&Request::Patch {
+        base: u64::MAX,
+        patch: Patch {
+            put: Vec::new(),
+            remove: Vec::new(),
+            order,
+        },
+    })?;
+    let room = MAX_REQUEST - frame.len() - 1;
+    let mut parts = vec![Vec::new()];
+    let mut used = 0;
+    for item in items {
+        let size = serde_json::to_string(item).map_err(|e| e.to_string())?.len() + 1;
+        if used + size > room && parts.last().is_some_and(|part| !part.is_empty()) {
+            parts.push(Vec::new());
+            used = 0;
+        }
+        parts.last_mut().expect("parts start with one").push(item.clone());
+        used += size;
+    }
+    Ok(parts)
+}
+
+fn revision_of(response: Response) -> Result<u64, String> {
+    match response {
+        Response::Revision { revision } => Ok(revision),
+        _ => Err("driftwm answered the items with something else".into()),
+    }
 }
 
 impl Published {
@@ -18,20 +50,32 @@ impl Published {
                 self.revision = Some(base);
                 return Ok(());
             }
-            if let Ok(Response::Revision { revision }) =
-                compositor.request(&Request::Patch { base, patch })
+            let request = Request::Patch { base, patch };
+            if encode(&request)?.len() < MAX_REQUEST
+                && let Ok(Response::Revision { revision }) = compositor.request(&request)
             {
                 self.hold(items, revision);
                 return Ok(());
             }
         }
-        let request = Request::Set {
-            items: items.clone(),
-        };
-        let Response::Revision { revision } = compositor.request(&request)? else {
-            return Err("driftwm answered the items with something else".into());
-        };
-        self.hold(items, revision);
+        let mut revision = None;
+        let mut sent: Vec<Id> = Vec::new();
+        for part in parts(&items)? {
+            sent.extend(part.iter().map(|item| item.id));
+            let request = match revision {
+                None => Request::Set { items: part },
+                Some(base) => Request::Patch {
+                    base,
+                    patch: Patch {
+                        put: part,
+                        remove: Vec::new(),
+                        order: Some(sent.clone()),
+                    },
+                },
+            };
+            revision = Some(revision_of(compositor.request(&request)?)?);
+        }
+        self.hold(items, revision.expect("parts start with one"));
         Ok(())
     }
 
@@ -77,7 +121,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    use driftly_core::model::{Color, Layer, NoteStyle, Shape, Style};
+    use driftly_core::model::{Color, Layer, MAX_FILE_TEXT, NoteStyle, Shape, Style};
     use serde_json::{Value, json};
 
     use super::*;
@@ -125,6 +169,9 @@ mod tests {
             let mut writer = server.try_clone().unwrap();
             for line in BufReader::new(server).lines() {
                 let line = line.unwrap();
+                if line.len() > MAX_REQUEST {
+                    return;
+                }
                 let value: Value = serde_json::from_str(&line).unwrap();
                 let request = serde_json::from_value(value["Annotate"].clone()).unwrap();
                 let reply = match shared.lock().unwrap().answer(request) {
@@ -240,5 +287,32 @@ mod tests {
         let held = held.lock().unwrap();
         assert_eq!(held.heard, ["set", "patch", "set"]);
         assert_eq!(held.items, after);
+    }
+
+    #[test]
+    fn a_board_whose_full_list_is_over_the_request_limit_loads_in_parts() {
+        let (mut compositor, held) = fake();
+        let linked = |id: Id, fill: &str| {
+            let mut item = note(id, id as f64, &fill.repeat(MAX_FILE_TEXT));
+            if let Shape::Note { file, .. } = &mut item.shape {
+                *file = Some(format!("/notes/{id}.md"));
+            }
+            item
+        };
+        let items: Vec<Item> = (1..=40).map(|id| linked(id, "x")).collect();
+        let whole = encode(&Request::Set {
+            items: items.clone(),
+        })
+        .unwrap();
+        assert!(whole.len() > 2 * MAX_REQUEST, "{}", whole.len());
+        let mut published = Published::default();
+        published.publish(&mut compositor, items.clone()).unwrap();
+        let refreshed: Vec<Item> = (1..=40).map(|id| linked(id, "y")).collect();
+        published.publish(&mut compositor, refreshed.clone()).unwrap();
+        let held = held.lock().unwrap();
+        let sets = held.heard.iter().filter(|heard| **heard == "set").count();
+        assert_eq!(sets, 2, "{:?}", held.heard);
+        assert!(held.heard.len() > 4, "{:?}", held.heard);
+        assert_eq!(held.items, refreshed);
     }
 }

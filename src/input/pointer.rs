@@ -1989,6 +1989,10 @@ impl DriftWm {
             self.pointer_context(pos)
         };
 
+        if !over_layer && !recent_pan && self.annotation_scroll(pos, &mods, source, amounts.1) {
+            return;
+        }
+
         // Single lookup: context-aware
         let mut action = self
             .config

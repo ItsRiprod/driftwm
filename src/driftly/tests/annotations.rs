@@ -2333,7 +2333,7 @@ fn a_long_code_line_wraps_inside_its_panel_and_the_note_keeps_its_width() {
 }
 
 #[test]
-fn a_capped_note_is_cut_at_its_cap_and_shows_whole_while_typed_in() {
+fn a_capped_note_is_cut_at_its_cap_even_while_typed_in() {
     fonts();
     let text = format!("{PARAGRAPH}\n{PARAGRAPH}\n{PARAGRAPH}");
     let mut arrow = arrow(2, Anchor::Item(1), Anchor::Point([150.0, 600.0]));
@@ -2354,10 +2354,198 @@ fn a_capped_note_is_cut_at_its_cap_and_shows_whole_while_typed_in() {
         "the arrow leaves from the cut edge: {from_cut}"
     );
     serve(&server, Request::Edit { id: Some(1) }, f.state()).unwrap();
-    let whole = bounds_of(&mut f, 0);
-    assert!(whole.h > 150.0, "{whole:?}");
-    assert_eq!(leaves(&mut f), from_cut + whole.h - cut.h);
-    assert_eq!(under(&mut f, 120.0, 180.0), Some(1));
+    assert!(f.state().annotations.is_editing(1));
+    assert_eq!(bounds_of(&mut f, 0), cut);
+    assert_eq!(leaves(&mut f), from_cut);
+    assert_eq!(under(&mut f, 120.0, 180.0), None);
+}
+
+fn numbered(count: usize) -> String {
+    (0..count)
+        .map(|row| format!("row{row}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn ctrl() -> ModifiersState {
+    ModifiersState {
+        ctrl: true,
+        ..ModifiersState::default()
+    }
+}
+
+fn line_with(text: &str, mark: char) -> Option<usize> {
+    text.lines().position(|line| line.contains(mark))
+}
+
+fn type_at(f: &mut Fixture, at: (f64, f64), key: Keysym) {
+    assert!(click(f, at));
+    assert!(press(f, ModifiersState::default(), key));
+}
+
+fn finish(f: &mut Fixture) -> String {
+    press(f, ModifiersState::default(), Keysym::Escape);
+    text_of(f)
+}
+
+#[test]
+fn the_cursor_stays_in_view_while_typing_below_the_cap() {
+    let item = sized(1, &numbered(40), Some(200.0), Some(120.0));
+    let (mut f, _server, _events) = editing_item(item);
+    press(&mut f, ctrl(), Keysym::End);
+    assert!(press(&mut f, ModifiersState::default(), Keysym::Z));
+    let frame = bounds_of(&mut f, 0);
+    assert_eq!(frame.h, 120.0);
+    type_at(&mut f, (frame.x + 8.0, frame.bottom() - 30.0), Keysym::Y);
+    let typed = finish(&mut f);
+    assert_eq!(line_with(&typed, 'Z'), Some(39), "{typed}");
+    let shown = line_with(&typed, 'Y').unwrap();
+    assert!((36..=39).contains(&shown), "{typed}");
+}
+
+#[test]
+fn page_down_moves_the_cursor_a_window_down_and_the_note_follows() {
+    let item = sized(1, &numbered(40), Some(200.0), Some(120.0));
+    let (mut f, _server, _events) = editing_item(item);
+    press(&mut f, ctrl(), Keysym::Home);
+    press(&mut f, ModifiersState::default(), Keysym::Page_Down);
+    press(&mut f, ModifiersState::default(), Keysym::Page_Down);
+    assert!(press(&mut f, ModifiersState::default(), Keysym::Z));
+    let frame = bounds_of(&mut f, 0);
+    type_at(&mut f, (frame.x + 8.0, frame.y + 12.0), Keysym::Y);
+    let typed = finish(&mut f);
+    let paged = line_with(&typed, 'Z').unwrap();
+    assert!(paged >= 8, "{typed}");
+    assert!(line_with(&typed, 'Y').unwrap() >= 4, "{typed}");
+}
+
+#[test]
+fn the_wheel_scrolls_the_note_being_typed_in_and_pans_the_canvas_elsewhere() {
+    use super::input_backend::{FakeDevice, pointer_to, trackpad_scroll, wheel_notch_down};
+
+    let item = sized(1, &numbered(40), Some(200.0), Some(120.0));
+    let (mut f, _server, _events) = editing_item(item);
+    let (mouse, pad) = (FakeDevice::mouse(), FakeDevice::touchpad());
+    let (camera, zoom) = (f.state().camera(), f.state().zoom());
+    pointer_to(&mut f, &mouse, Point::from((150.0, 150.0)));
+    wheel_notch_down(&mut f, &mouse);
+    trackpad_scroll(&mut f, &pad);
+    assert_eq!((f.state().camera(), f.state().zoom()), (camera, zoom));
+    let frame = bounds_of(&mut f, 0);
+    type_at(&mut f, (frame.x + 8.0, frame.y + 12.0), Keysym::Y);
+    pointer_to(&mut f, &pad, Point::from((900.0, 700.0)));
+    trackpad_scroll(&mut f, &pad);
+    assert_ne!(f.state().camera(), camera, "off the note the canvas pans");
+    let typed = finish(&mut f);
+    assert!(line_with(&typed, 'Y').unwrap() >= 3, "{typed}");
+}
+
+#[test]
+fn a_pan_that_slides_onto_the_note_being_typed_in_keeps_panning() {
+    use super::input_backend::{FakeDevice, pointer_to, trackpad_scroll};
+
+    let item = sized(1, &numbered(40), Some(200.0), Some(120.0));
+    let (mut f, _server, _events) = editing_item(item);
+    let pad = FakeDevice::touchpad();
+    pointer_to(&mut f, &pad, Point::from((900.0, 700.0)));
+    trackpad_scroll(&mut f, &pad);
+    let frame = bounds_of(&mut f, 0);
+    pointer_to(&mut f, &pad, Point::from((frame.x + 50.0, frame.y + 50.0)));
+    let camera = f.state().camera();
+    trackpad_scroll(&mut f, &pad);
+    assert_ne!(f.state().camera(), camera, "the pan goes on over the note");
+    type_at(&mut f, (frame.x + 8.0, frame.y + 12.0), Keysym::Y);
+    assert_eq!(line_with(&finish(&mut f), 'Y'), Some(0));
+}
+
+const SCROLLED: &str = "- [ ] first";
+
+fn scrolled_board() -> (Fixture, UnixStream, BufReader<UnixStream>) {
+    let text = format!(
+        "{SCROLLED}\n{}\n- [ ] task\n```sh\necho hi",
+        numbered(30)
+    );
+    let (mut f, server, events) = editing_item(sized(1, &text, Some(200.0), Some(120.0)));
+    press(&mut f, ctrl(), Keysym::End);
+    (f, server, events)
+}
+
+#[test]
+fn a_code_row_and_a_box_take_their_clicks_where_they_are_drawn_when_scrolled() {
+    let (mut f, _server, mut events) = scrolled_board();
+    let frame = bounds_of(&mut f, 0);
+    type_at(&mut f, (frame.x + 40.0, frame.bottom() - 6.0), Keysym::Z);
+    let typed = finish(&mut f);
+    assert_eq!(typed.lines().count(), 34, "{typed}");
+    assert!(typed.lines().last().unwrap().contains('Z'), "{typed}");
+    received(&mut events);
+    let task = box_on(&mut f, 31).expect("the scrolled box is drawn");
+    assert!(click(&mut f, task));
+    assert_eq!(
+        received(&mut events),
+        [Event::ToggleWanted {
+            id: 1,
+            line: 31,
+            index: 2,
+        }]
+    );
+}
+
+#[test]
+fn rows_scrolled_out_of_the_window_take_no_clicks() {
+    let (mut f, _server, _events) = scrolled_board();
+    finish(&mut f);
+    assert_eq!(box_on(&mut f, 0), None);
+    assert!(box_on(&mut f, 31).is_some());
+}
+
+fn retexted(f: &mut Fixture, text: &str) {
+    let base = f.state().annotations.revision;
+    let mut item = f.state().annotations.items[0].clone();
+    item.shape.set_text(text.into());
+    f.state()
+        .annotations
+        .patch(
+            base,
+            Patch {
+                put: vec![item],
+                remove: Vec::new(),
+                order: None,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_note_keeps_its_scroll_after_typing_and_clamps_it_when_the_text_shrinks() {
+    let (mut f, _server, _events) = scrolled_board();
+    finish(&mut f);
+    assert!(box_on(&mut f, 31).is_some(), "the scroll outlives typing");
+    retexted(&mut f, &format!("{SCROLLED}\nshort"));
+    assert!(box_on(&mut f, 0).is_some(), "the scroll is clamped to the text");
+    assert!(bounds_of(&mut f, 0).h < 120.0);
+}
+
+#[test]
+fn a_note_scrolled_to_its_bottom_stays_there_when_text_is_appended() {
+    let (mut f, _server, _events) = scrolled_board();
+    let text = finish(&mut f);
+    retexted(&mut f, &format!("{text}\n```\n{}\n- [ ] appended", numbered(8)));
+    assert!(box_on(&mut f, 43).is_some(), "the appended end is in view");
+    assert!(box_on(&mut f, 31).is_none());
+}
+
+#[test]
+fn an_auto_note_taller_than_the_largest_cap_scrolls_instead_of_being_cut() {
+    let (mut f, _server, _events) = editing(&numbered(400));
+    let frame = bounds_of(&mut f, 0);
+    assert_eq!(frame.h, driftly_core::model::MAX_NOTE);
+    press(&mut f, ctrl(), Keysym::End);
+    assert!(press(&mut f, ModifiersState::default(), Keysym::Z));
+    type_at(&mut f, (frame.x + 8.0, frame.bottom() - 6.0), Keysym::Y);
+    let typed = finish(&mut f);
+    assert_eq!(line_with(&typed, 'Z'), Some(399), "{typed}");
+    assert_eq!(line_with(&typed, 'Y'), Some(399), "{typed}");
 }
 
 #[test]
@@ -2588,15 +2776,6 @@ fn a_note_file_must_be_an_absolute_path() {
     f.add_output(1, (1920, 1080));
     let error = reply(&mut f, Request::Set { items: vec![item] }).unwrap_err();
     assert!(error.contains("absolute"), "{error}");
-}
-
-#[test]
-fn a_note_taller_than_a_safe_texture_is_cut_there_even_while_typed_in() {
-    let text = "a\n".repeat(1990);
-    let (mut f, _server, _events) = editing(&text);
-    let bounds = f.state().annotation_query()[0].bounds.unwrap();
-    assert!(bounds.h <= 8192.0, "{}", bounds.h);
-    assert!(bounds.h > 8000.0, "{}", bounds.h);
 }
 
 #[test]

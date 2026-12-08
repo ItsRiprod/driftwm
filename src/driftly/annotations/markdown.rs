@@ -4,6 +4,7 @@ use driftly_core::protocol::CodeTheme;
 use pulldown_cmark::{BlockQuoteKind, Event, MetadataBlockKind, Options, Parser, Tag, TagEnd};
 
 use super::code::{self, Block};
+use super::highlight::Cache;
 use super::rewrite::Lines;
 
 const OPTIONS: Options = Options::ENABLE_STRIKETHROUGH
@@ -401,7 +402,7 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn code_block(&mut self, block: &Block) {
+    fn code_block(&mut self, block: &Block, cache: &mut Cache) {
         let text = self.text;
         let lines = Lines::of(text);
         let ink = Tone::Color(super::highlight::foreground(self.theme));
@@ -412,7 +413,7 @@ impl<'a> Painter<'a> {
                 style.mono = false;
             });
         }
-        let painted = super::highlight::spans(
+        let painted = cache.spans(
             self.theme,
             block.lang.as_deref(),
             block.rows.iter().map(|row| &text[row.content.clone()]),
@@ -421,7 +422,7 @@ impl<'a> Painter<'a> {
             let start = row.content.start;
             for (range, color) in spans {
                 self.paint(start + range.start..start + range.end, |style| {
-                    style.tone = Tone::Color(color);
+                    style.tone = Tone::Color(*color);
                 });
             }
         }
@@ -565,7 +566,12 @@ fn runs(cells: &[Style]) -> Spans {
     spans
 }
 
-pub fn spans(text: &str, revealed: Option<usize>, theme: CodeTheme) -> Formatted {
+pub fn spans(
+    text: &str,
+    revealed: Option<usize>,
+    theme: CodeTheme,
+    cache: &mut Cache,
+) -> Formatted {
     let blocks = code::blocks(text);
     let mut painter = Painter::new(text, theme);
     for (event, range) in parse(text) {
@@ -582,8 +588,9 @@ pub fn spans(text: &str, revealed: Option<usize>, theme: CodeTheme) -> Formatted
         }
     }
     for block in &blocks {
-        painter.code_block(block);
+        painter.code_block(block, cache);
     }
+    cache.settle();
     let panels = blocks
         .iter()
         .map(|block| {
@@ -622,7 +629,7 @@ mod tests {
 
     fn line(text: &str, revealed: Option<usize>, index: usize) -> Vec<(String, Style)> {
         let source = text.split('\n').nth(index).unwrap();
-        spans(text, revealed, CodeTheme::default())
+        spans(text, revealed, CodeTheme::default(), &mut Cache::default())
             .lines
             .swap_remove(index)
             .into_iter()
@@ -648,7 +655,7 @@ mod tests {
 
     #[test]
     fn a_line_hangs_after_its_list_marker_quote_prefix_or_code_indent() {
-        let hangs = |text: &str| spans(text, None, CodeTheme::default()).hangs;
+        let hangs = |text: &str| spans(text, None, CodeTheme::default(), &mut Cache::default()).hangs;
         assert_eq!(hangs("plain\n# Title"), [0, 0]);
         assert_eq!(hangs("- item\n12. step\n- [ ] task"), [2, 4, 6]);
         assert_eq!(hangs("> quoted\n> - nested"), [2, 4]);
@@ -822,7 +829,7 @@ mod tests {
 
     #[test]
     fn leading_frontmatter_hides_and_its_rows_fold_away() {
-        let formatted = spans(FRONT, None, CodeTheme::default());
+        let formatted = spans(FRONT, None, CodeTheme::default(), &mut Cache::default());
         assert_eq!(formatted.folded, [0, 1, 2, 3]);
         for index in 0..4 {
             assert!(
@@ -839,7 +846,7 @@ mod tests {
 
     #[test]
     fn frontmatter_shows_as_source_while_the_cursor_is_inside_it() {
-        let formatted = spans(FRONT, Some(1), CodeTheme::default());
+        let formatted = spans(FRONT, Some(1), CodeTheme::default(), &mut Cache::default());
         assert!(formatted.folded.is_empty());
         for index in 0..4 {
             assert!(
@@ -850,7 +857,7 @@ mod tests {
             );
         }
         assert!(
-            !spans(FRONT, Some(5), CodeTheme::default())
+            !spans(FRONT, Some(5), CodeTheme::default(), &mut Cache::default())
                 .folded
                 .is_empty()
         );
@@ -860,7 +867,7 @@ mod tests {
     fn a_dashed_block_after_the_start_stays_a_rule_and_text() {
         let text = "intro\n\n---\nkept: visible\n---";
         assert_eq!(frontmatter(text), None);
-        assert!(spans(text, None, CodeTheme::default()).folded.is_empty());
+        assert!(spans(text, None, CodeTheme::default(), &mut Cache::default()).folded.is_empty());
         assert!(hidden(text, None, 3).is_empty());
         assert_eq!(
             frontmatter("---\n\n---\nx"),
@@ -938,7 +945,7 @@ mod tests {
             (shown[0].1.tone, shown[0].1.mono, shown[0].1.hidden),
             (Tone::Color([r, g, b, a / 2]), true, false)
         );
-        let formatted = spans(text, Some(0), CodeTheme::default());
+        let formatted = spans(text, Some(0), CodeTheme::default(), &mut Cache::default());
         assert_eq!(formatted.panels.len(), 1);
         let panel = &formatted.panels[0];
         assert_eq!((panel.lines.clone(), panel.column), (0..=4, 0));
@@ -951,11 +958,11 @@ mod tests {
         assert_eq!(style_of(text, 0, "> ").tone, Tone::Muted);
         assert_eq!(hidden(text, None, 0), ["```"]);
         assert!(
-            spans(text, None, CodeTheme::default()).panels[0]
+            spans(text, None, CodeTheme::default(), &mut Cache::default()).panels[0]
                 .collapsed
                 .is_empty()
         );
-        let listed = spans("- a\n  ```\n  b\n  ```", None, CodeTheme::default());
+        let listed = spans("- a\n  ```\n  b\n  ```", None, CodeTheme::default(), &mut Cache::default());
         assert_eq!(
             (listed.panels[0].column, listed.panels[0].collapsed.clone()),
             (2, vec![1, 3])

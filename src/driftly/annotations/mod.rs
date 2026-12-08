@@ -148,6 +148,7 @@ pub struct PickState {
 pub struct Editing {
     pub id: Id,
     pub repeat: Option<smithay::reexports::calloop::RegistrationToken>,
+    pub drag: Option<smithay::reexports::calloop::RegistrationToken>,
 }
 
 pub struct Laser {

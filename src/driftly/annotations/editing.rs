@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use driftly_core::model::{Id, Rect, Shape};
 use driftly_core::protocol::Event;
+use smithay::backend::input::AxisSource;
 use smithay::input::SeatHandler;
 use smithay::input::keyboard::{Keysym, ModifiersState, keysyms};
 use smithay::input::pointer::{
@@ -28,6 +29,9 @@ const TEXT_MIME_TYPES: [&str; 4] = [
     "STRING",
 ];
 const LASER_TICK: Duration = Duration::from_millis(16);
+const EDGE_TICK: Duration = Duration::from_millis(16);
+const WHEEL_NOTCH: f64 = 15.0;
+const WHEEL_ROWS: f64 = 3.0;
 const LASER_FADE: Duration = Duration::from_millis(600);
 const LASER_POINTS: usize = 96;
 
@@ -41,12 +45,18 @@ impl EditGrab {
         let Some(id) = data.annotations.editing.as_ref().map(|editing| editing.id) else {
             return;
         };
-        if let Some(view) = data.annotations.texts.borrow_mut().get_mut(id) {
-            view.point(
-                location.x - self.origin[0],
-                location.y - self.origin[1],
-                drag,
-            );
+        let (x, y) = (location.x - self.origin[0], location.y - self.origin[1]);
+        let beyond = data
+            .annotations
+            .texts
+            .borrow_mut()
+            .get_mut(id)
+            .map_or(0.0, |view| {
+                view.point(x, y, drag);
+                view.beyond(y)
+            });
+        if drag && beyond != 0.0 {
+            data.edge_scroll(self.origin);
         }
         data.mark_all_dirty();
     }
@@ -81,6 +91,7 @@ impl PointerGrab<DriftWm> for EditGrab {
 
     fn unset(&mut self, data: &mut DriftWm) {
         data.annotations.grab_active = false;
+        data.stop_edge_scroll();
     }
 
     crate::grabs::forward_pointer_grab_methods!();
@@ -106,29 +117,32 @@ impl DriftWm {
         self.finish_annotation_edit();
         self.cancel_annotation_pick();
         let scale = self.decoration_scale;
-        {
-            let mut texts = self.annotations.texts.borrow_mut();
-            texts.remove(id);
-            texts
-                .view(id, &text, &typeset, font_size, scale, true)
-                .ok_or("fonts are not loaded yet")?;
-        }
-        self.annotations.editing = Some(Editing { id, repeat: None });
+        self.annotations
+            .texts
+            .borrow_mut()
+            .view(id, &text, &typeset, font_size, scale, false)
+            .ok_or("fonts are not loaded yet")?
+            .begin();
+        self.annotations.editing = Some(Editing {
+            id,
+            repeat: None,
+            drag: None,
+        });
         self.mark_all_dirty();
         Ok(())
     }
 
     pub(crate) fn drop_annotation_edit(&mut self) -> Option<(Id, String)> {
         let editing = self.annotations.editing.take()?;
-        if let Some(token) = editing.repeat {
+        for token in editing.repeat.into_iter().chain(editing.drag) {
             self.loop_handle.remove(token);
         }
-        let text = {
-            let mut texts = self.annotations.texts.borrow_mut();
-            let text = texts.get_mut(editing.id).map(|view| view.text());
-            texts.remove(editing.id);
-            text
-        };
+        let text = self
+            .annotations
+            .texts
+            .borrow_mut()
+            .get_mut(editing.id)
+            .map(|view| view.text());
         self.annotations.drop_chrome();
         self.mark_all_dirty();
         Some((editing.id, text?))
@@ -260,6 +274,92 @@ impl DriftWm {
         if let Some(editing) = &mut self.annotations.editing {
             editing.repeat = token;
         }
+    }
+
+    fn edge_scroll(&mut self, origin: [f64; 2]) {
+        if self
+            .annotations
+            .editing
+            .as_ref()
+            .is_none_or(|editing| editing.drag.is_some())
+        {
+            return;
+        }
+        let token = self
+            .loop_handle
+            .insert_source(
+                Timer::from_duration(EDGE_TICK),
+                move |_, _, state: &mut DriftWm| {
+                    let at = state.seat.get_pointer().unwrap().current_location();
+                    let scrolled = state.annotations.grab_active
+                        && state
+                            .with_edited(|view| view.drag_scroll(at.x - origin[0], at.y - origin[1]))
+                            .unwrap_or(false);
+                    if !scrolled {
+                        if let Some(editing) = &mut state.annotations.editing {
+                            editing.drag = None;
+                        }
+                        return TimeoutAction::Drop;
+                    }
+                    state.mark_all_dirty();
+                    TimeoutAction::ToDuration(EDGE_TICK)
+                },
+            )
+            .ok();
+        if let Some(editing) = &mut self.annotations.editing {
+            editing.drag = token;
+        }
+    }
+
+    fn stop_edge_scroll(&mut self) {
+        if let Some(token) = self
+            .annotations
+            .editing
+            .as_mut()
+            .and_then(|editing| editing.drag.take())
+        {
+            self.loop_handle.remove(token);
+        }
+    }
+
+    pub(crate) fn annotation_scroll(
+        &mut self,
+        at: SmithayPoint<f64, Logical>,
+        modifiers: &ModifiersState,
+        source: AxisSource,
+        amount: Option<f64>,
+    ) -> bool {
+        if modifiers.ctrl || modifiers.alt || modifiers.shift || modifiers.logo {
+            return false;
+        }
+        if !self.edited_is_note()
+            || !self
+                .annotation_edit_rect()
+                .is_some_and(|rect| rect.contains([at.x, at.y]))
+        {
+            return false;
+        }
+        let amount = amount.unwrap_or(0.0);
+        let (speed, zoom) = (self.config.trackpad_speed, self.zoom());
+        let scrolled = self
+            .with_edited(|view| {
+                if !view.scrolls() {
+                    return false;
+                }
+                let delta = match source {
+                    AxisSource::Wheel | AxisSource::WheelTilt => {
+                        amount / WHEEL_NOTCH * WHEEL_ROWS * view.row()
+                    }
+                    _ => amount * speed / zoom,
+                };
+                view.scroll_by(delta);
+                true
+            })
+            .unwrap_or(false);
+        if scrolled {
+            self.mark_all_dirty();
+        }
+        scrolled
     }
 
     fn copy_from_edit(&mut self, text: String) {

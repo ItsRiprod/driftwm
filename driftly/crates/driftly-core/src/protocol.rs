@@ -9,6 +9,7 @@ pub const MAX_HINT: usize = 200;
 pub const MAX_MENU_ROWS: usize = 16;
 pub const MAX_MENU_CHOICES: usize = 12;
 pub const MAX_MENU_LABEL: usize = 64;
+pub const MAX_REQUEST: usize = 1 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
