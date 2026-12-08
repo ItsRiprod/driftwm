@@ -85,6 +85,49 @@ impl Published {
         Ok(())
     }
 
+    pub fn publish_only(
+        &mut self,
+        compositor: &mut Compositor,
+        items: Vec<Item>,
+    ) -> Result<bool, String> {
+        let Some(base) = self.revision else {
+            return Ok(false);
+        };
+        let put: Vec<Item> = items
+            .into_iter()
+            .filter(|item| {
+                self.items
+                    .iter()
+                    .any(|held| held.id == item.id && held != item)
+            })
+            .collect();
+        if put.is_empty() {
+            return Ok(true);
+        }
+        let request = Request::Patch {
+            base,
+            patch: Patch {
+                put: put.clone(),
+                remove: Vec::new(),
+                order: None,
+            },
+        };
+        if encode(&request)?.len() >= MAX_REQUEST {
+            return Ok(false);
+        }
+        self.revision = None;
+        let Ok(Response::Revision { revision }) = compositor.request(&request) else {
+            return Ok(false);
+        };
+        for item in put {
+            if let Some(held) = self.items.iter_mut().find(|held| held.id == item.id) {
+                *held = item;
+            }
+        }
+        self.revision = Some(revision);
+        Ok(true)
+    }
+
     pub fn changed(&mut self, changes: &[Change], revision: u64) {
         self.follow(revision, |items| {
             for change in changes {
@@ -122,75 +165,10 @@ impl Published {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-
     use driftly_core::model::{Color, Layer, MAX_FILE_TEXT, NoteStyle, Shape, Style};
-    use serde_json::{Value, json};
 
     use super::*;
-
-    #[derive(Default)]
-    struct Held {
-        revision: u64,
-        items: Vec<Item>,
-        heard: Vec<&'static str>,
-    }
-
-    impl Held {
-        fn answer(&mut self, request: Request) -> Result<u64, String> {
-            match request {
-                Request::Set { items } => {
-                    self.heard.push("set");
-                    self.items = items;
-                }
-                Request::Patch { base, patch } => {
-                    self.heard.push("patch");
-                    if base != self.revision {
-                        return Err("stale".into());
-                    }
-                    patch.apply(&mut self.items)?;
-                }
-                other => panic!("unexpected {other:?}"),
-            }
-            self.revision += 1;
-            Ok(self.revision)
-        }
-
-        fn local(&mut self, id: Id, shape: Shape) -> u64 {
-            let item = self.items.iter_mut().find(|item| item.id == id).unwrap();
-            item.shape = shape;
-            self.revision += 1;
-            self.revision
-        }
-    }
-
-    fn fake() -> (Compositor, Arc<Mutex<Held>>) {
-        let (daemon, server) = UnixStream::pair().unwrap();
-        let held = Arc::new(Mutex::new(Held::default()));
-        let shared = held.clone();
-        thread::spawn(move || {
-            let mut writer = server.try_clone().unwrap();
-            for line in BufReader::new(server).lines() {
-                let line = line.unwrap();
-                if line.len() > MAX_REQUEST {
-                    return;
-                }
-                let value: Value = serde_json::from_str(&line).unwrap();
-                let request = serde_json::from_value(value["Annotate"].clone()).unwrap();
-                let reply = match shared.lock().unwrap().answer(request) {
-                    Ok(revision) => {
-                        json!({ "Ok": { "Annotations": { "revision": { "revision": revision } } } })
-                    }
-                    Err(error) => json!({ "Err": error }),
-                };
-                writer.write_all(format!("{reply}\n").as_bytes()).unwrap();
-            }
-        });
-        (Compositor::over(daemon).unwrap(), held)
-    }
+    use crate::compositor::fake::fake;
 
     fn note(id: Id, x: f64, text: &str) -> Item {
         Item {
@@ -210,6 +188,8 @@ mod tests {
                 font_size: 16.0,
             },
             broken: false,
+            runs: Vec::new(),
+            tail: false,
         }
     }
 
@@ -295,16 +275,17 @@ mod tests {
         assert_eq!(held.items, after);
     }
 
+    fn linked(id: Id, fill: &str) -> Item {
+        let mut item = note(id, id as f64, &fill.repeat(MAX_FILE_TEXT));
+        if let Shape::Note { file, .. } = &mut item.shape {
+            *file = Some(format!("/notes/{id}.md"));
+        }
+        item
+    }
+
     #[test]
     fn a_board_whose_full_list_is_over_the_request_limit_loads_in_parts() {
         let (mut compositor, held) = fake();
-        let linked = |id: Id, fill: &str| {
-            let mut item = note(id, id as f64, &fill.repeat(MAX_FILE_TEXT));
-            if let Shape::Note { file, .. } = &mut item.shape {
-                *file = Some(format!("/notes/{id}.md"));
-            }
-            item
-        };
         let items: Vec<Item> = (1..=40).map(|id| linked(id, "x")).collect();
         let whole = encode(&Request::Set {
             items: items.clone(),
@@ -322,5 +303,60 @@ mod tests {
         assert_eq!(sets, 2, "{:?}", held.heard);
         assert!(held.heard.len() > 4, "{:?}", held.heard);
         assert_eq!(held.items, refreshed);
+    }
+
+    #[test]
+    fn publish_only_sends_one_item_and_keeps_the_copy_in_step() {
+        let (mut compositor, held) = fake();
+        let mut published = Published::default();
+        let output = note(2, 200.0, "output");
+        assert!(
+            !published
+                .publish_only(&mut compositor, vec![output.clone()])
+                .unwrap(),
+            "with nothing held the whole board goes out"
+        );
+        published.publish(&mut compositor, board()).unwrap();
+        assert!(
+            published
+                .publish_only(&mut compositor, vec![note(1, 100.0, "x"), output.clone()])
+                .unwrap()
+        );
+        assert_eq!(held.lock().unwrap().put, [2]);
+        let mut after = board();
+        after[1] = output;
+        published.publish(&mut compositor, after.clone()).unwrap();
+        let held = held.lock().unwrap();
+        assert_eq!(held.heard, ["set", "patch"]);
+        assert_eq!(held.items, after);
+    }
+
+    #[test]
+    fn publish_only_respects_the_request_limit() {
+        let (mut compositor, held) = fake();
+        let mut published = Published::default();
+        let items: Vec<Item> = (1..=20).map(|id| linked(id, "x")).collect();
+        published.publish(&mut compositor, items).unwrap();
+        let sent = held.lock().unwrap().heard.len();
+        let refreshed: Vec<Item> = (1..=20).map(|id| linked(id, "y")).collect();
+        assert!(
+            !published
+                .publish_only(&mut compositor, refreshed.clone())
+                .unwrap()
+        );
+        assert_eq!(
+            held.lock().unwrap().heard.len(),
+            sent,
+            "nothing over the limit is sent"
+        );
+        assert!(
+            published
+                .publish_only(&mut compositor, vec![refreshed[0].clone()])
+                .unwrap(),
+            "the held revision is kept"
+        );
+        let held = held.lock().unwrap();
+        assert_eq!(held.heard.last(), Some(&"patch"));
+        assert_eq!(held.items[0], refreshed[0]);
     }
 }

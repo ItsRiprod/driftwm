@@ -143,6 +143,12 @@ pub struct NoteArgs {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockRef {
+    pub id: Id,
+    pub block: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenPlace {
     File,
@@ -271,6 +277,16 @@ pub enum Command {
     Board {
         action: BoardAction,
     },
+    Run {
+        block: Option<BlockRef>,
+        term: bool,
+        yes: bool,
+    },
+    Stop {
+        block: Option<BlockRef>,
+        all: bool,
+    },
+    Runs,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

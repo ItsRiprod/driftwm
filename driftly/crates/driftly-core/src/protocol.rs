@@ -52,6 +52,8 @@ pub enum Request {
     Ui {
         scale: f64,
         code_theme: CodeTheme,
+        #[serde(default)]
+        runners: Vec<String>,
     },
     Pick {
         pick: Pick,
@@ -102,6 +104,7 @@ pub enum Request {
     Menu {
         menu: Option<Menu>,
     },
+    Typing,
     Subscribe,
 }
 
@@ -209,6 +212,16 @@ pub enum Response {
         windows: Vec<u64>,
         columns: usize,
     },
+    Typing {
+        typing: Option<Typed>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Typed {
+    pub id: Id,
+    pub text: String,
+    pub cursor: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -285,6 +298,7 @@ pub enum Event {
     Chosen { token: u64, id: u32 },
     EditWanted { id: Id },
     ToggleWanted { id: Id, line: usize, index: usize },
+    RunWanted { id: Id, block: usize },
 }
 
 #[cfg(test)]
@@ -308,6 +322,8 @@ mod tests {
                     font_size: 16.0,
                 },
                 broken: false,
+                runs: Vec::new(),
+                tail: false,
             }],
         };
         let text = serde_json::to_string(&request).unwrap();
@@ -482,6 +498,39 @@ mod tests {
             "{\"toggle_wanted\":{\"id\":4,\"line\":2,\"index\":6}}"
         );
         assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), toggle);
+    }
+
+    #[test]
+    fn run_clicks_and_the_typing_question_have_a_stable_wire_form() {
+        let run = Event::RunWanted { id: 4, block: 1 };
+        let text = serde_json::to_string(&run).unwrap();
+        assert_eq!(text, "{\"run_wanted\":{\"id\":4,\"block\":1}}");
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), run);
+        assert_eq!(
+            serde_json::to_string(&Request::Typing).unwrap(),
+            "\"typing\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>("\"typing\"").unwrap(),
+            Request::Typing
+        );
+        let typing = Response::Typing {
+            typing: Some(Typed {
+                id: 4,
+                text: "a\nb".into(),
+                cursor: 2,
+            }),
+        };
+        let text = serde_json::to_string(&typing).unwrap();
+        assert_eq!(
+            text,
+            "{\"typing\":{\"typing\":{\"id\":4,\"text\":\"a\\nb\",\"cursor\":2}}}"
+        );
+        assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), typing);
+        let idle = Response::Typing { typing: None };
+        let text = serde_json::to_string(&idle).unwrap();
+        assert_eq!(text, "{\"typing\":{\"typing\":null}}");
+        assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), idle);
     }
 
     #[test]

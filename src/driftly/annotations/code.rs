@@ -1,25 +1,9 @@
-use std::ops::{Range, RangeInclusive};
+use driftly_core::code::{Block, Row, blocks};
+use driftly_core::markdown::Lines;
 
-use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd};
-
-use super::markdown::parse;
-use super::rewrite::{Lines, Position, Rewrite, Shift, applied, blank, leading, shifted};
+use super::rewrite::{Position, Rewrite, Shift, applied, blank, leading, shifted};
 
 pub const TAB_WIDTH: u16 = 4;
-
-pub struct Row {
-    pub line: usize,
-    pub content: Range<usize>,
-}
-
-pub struct Block {
-    pub lang: Option<String>,
-    pub start: usize,
-    pub open: Option<usize>,
-    pub close: Option<usize>,
-    pub rows: Vec<Row>,
-    pub lines: RangeInclusive<usize>,
-}
 
 enum Indent {
     Tab,
@@ -40,121 +24,26 @@ impl Indent {
             Self::Spaces(width) => " ".repeat(width - column % width),
         }
     }
-}
 
-impl Block {
-    pub fn fences(&self) -> impl Iterator<Item = usize> {
-        self.open.into_iter().chain(self.close)
-    }
-
-    fn row(&self, line: usize) -> Option<&Row> {
-        self.rows.iter().find(|row| row.line == line)
-    }
-
-    fn indent(&self, text: &str) -> Indent {
-        let leads = self.rows.iter().map(|row| &text[row.content.clone()]);
+    fn of(block: &Block, text: &str) -> Self {
+        let leads = block.rows.iter().map(|row| &text[row.content.clone()]);
         if leads.clone().any(|body| body.starts_with('\t')) {
-            return Indent::Tab;
+            return Self::Tab;
         }
         let narrowest = leads
             .filter(|body| !body.trim().is_empty())
             .map(|body| leading(body, |byte| byte == b' '))
             .filter(|spaces| *spaces > 0)
             .min();
-        Indent::Spaces(narrowest.map_or(usize::from(TAB_WIDTH), |spaces| {
+        Self::Spaces(narrowest.map_or(usize::from(TAB_WIDTH), |spaces| {
             spaces.min(usize::from(TAB_WIDTH))
         }))
     }
-
-    fn fence<'a>(&self, text: &'a str) -> &'a str {
-        let marker = text.as_bytes()[self.start];
-        &text[self.start..self.start + leading(&text[self.start..], |byte| byte == marker)]
-    }
 }
 
-fn language(kind: &CodeBlockKind<'_>) -> Option<String> {
-    match kind {
-        CodeBlockKind::Fenced(info) => info
-            .split(|c: char| c.is_whitespace() || c == ',')
-            .next()
-            .filter(|lang| !lang.is_empty())
-            .map(str::to_string),
-        CodeBlockKind::Indented => None,
-    }
-}
-
-fn rows_of(text: &str, lines: &Lines, pieces: Vec<Range<usize>>) -> Vec<Row> {
-    let mut rows: Vec<Row> = Vec::new();
-    for piece in pieces {
-        let mut start = piece.start;
-        let breaks = text[piece.clone()]
-            .match_indices('\n')
-            .map(|(found, _)| piece.start + found);
-        for end in breaks.chain([piece.end]) {
-            match rows.last_mut() {
-                Some(last) if last.content.end == start => last.content.end = end,
-                _ if start < end || end < piece.end => rows.push(Row {
-                    line: lines.line(start),
-                    content: start..end,
-                }),
-                _ => {}
-            }
-            start = end + 1;
-        }
-    }
-    rows
-}
-
-fn block(
-    text: &str,
-    lines: &Lines,
-    kind: &CodeBlockKind<'_>,
-    range: Range<usize>,
-    pieces: Vec<Range<usize>>,
-) -> Option<Block> {
-    let rows = rows_of(text, lines, pieces);
-    let fenced = matches!(kind, CodeBlockKind::Fenced(_));
-    let open = fenced.then(|| lines.line(range.start));
-    let last = lines.line(range.end.saturating_sub(1).max(range.start));
-    let close = open.filter(|open| last != *open && rows.last().is_none_or(|row| row.line < last));
-    let close = close.map(|_| last);
-    let first = open.or(rows.first().map(|row| row.line))?;
-    let end = close.or(rows.last().map(|row| row.line)).unwrap_or(first);
-    Some(Block {
-        lang: language(kind),
-        start: if fenced {
-            range.start
-        } else {
-            rows.first()?.content.start
-        },
-        open,
-        close,
-        rows,
-        lines: first..=end,
-    })
-}
-
-pub fn blocks(text: &str) -> Vec<Block> {
-    let lines = Lines::of(text);
-    let mut found = Vec::new();
-    let mut open = None;
-    for (event, range) in parse(text) {
-        match event {
-            Event::Start(Tag::CodeBlock(kind)) => open = Some((kind, range, Vec::new())),
-            Event::Text(_) => {
-                if let Some((_, _, pieces)) = &mut open {
-                    pieces.push(range);
-                }
-            }
-            Event::End(TagEnd::CodeBlock) => {
-                if let Some((kind, range, pieces)) = open.take() {
-                    found.extend(block(text, &lines, &kind, range, pieces));
-                }
-            }
-            _ => {}
-        }
-    }
-    found
+fn fence<'a>(block: &Block, text: &'a str) -> &'a str {
+    let marker = text.as_bytes()[block.start];
+    &text[block.start..block.start + leading(&text[block.start..], |byte| byte == marker)]
 }
 
 fn continuation(prefix: &str) -> String {
@@ -180,7 +69,7 @@ pub fn enter(text: &str, cursor: Position, keep: bool) -> Option<Rewrite> {
         }
         let prefix = continuation(&text[line.start..block.start]);
         let closing = match block.close {
-            None if !keep => format!("\n{prefix}{}", block.fence(text)),
+            None if !keep => format!("\n{prefix}{}", fence(block, text)),
             _ => String::new(),
         };
         return Some(Rewrite {
@@ -227,7 +116,7 @@ pub fn nest(
     let lines = Lines::of(text);
     let blocks = blocks(text);
     let block = holding(&blocks, cursor.0)?;
-    let indent = block.indent(text);
+    let indent = Indent::of(block, text);
     let anchor = anchor.filter(|anchor| *anchor != cursor);
     let (first, last) = match anchor {
         Some(anchor) => (cursor.min(anchor), cursor.max(anchor)),
@@ -297,7 +186,7 @@ pub fn backspace(text: &str, cursor: Position) -> Option<Rewrite> {
     let line = lines.range(cursor.0)?;
     let blocks = blocks(text);
     let block = holding(&blocks, cursor.0)?;
-    let Indent::Spaces(width) = block.indent(text) else {
+    let Indent::Spaces(width) = Indent::of(block, text) else {
         return None;
     };
     let row = block.row(cursor.0)?;
@@ -326,52 +215,8 @@ pub fn backspace(text: &str, cursor: Position) -> Option<Rewrite> {
 mod tests {
     use super::*;
 
-    fn rows(text: &str) -> Vec<(usize, &str)> {
-        blocks(text)
-            .into_iter()
-            .flat_map(|block| block.rows)
-            .map(|row| (row.line, &text[row.content]))
-            .collect()
-    }
-
     fn entered(text: &str, cursor: Position, keep: bool) -> Option<(String, Position)> {
         enter(text, cursor, keep).map(|rewrite| (rewrite.text, rewrite.cursor))
-    }
-
-    #[test]
-    fn a_block_knows_its_fences_body_and_language() {
-        let text = "intro\n```rust\nfn a() {}\n\n    b\n```\nafter";
-        let found = blocks(text);
-        assert_eq!(found.len(), 1);
-        let block = &found[0];
-        assert_eq!(block.lang.as_deref(), Some("rust"));
-        assert_eq!((block.open, block.close), (Some(1), Some(5)));
-        assert_eq!(block.lines, 1..=5);
-        assert_eq!(block.start, 6);
-        assert_eq!(rows(text), [(2, "fn a() {}"), (3, ""), (4, "    b")]);
-    }
-
-    #[test]
-    fn an_unclosed_fence_runs_to_the_end() {
-        let found = blocks("```\nx\n");
-        assert_eq!((found[0].open, found[0].close), (Some(0), None));
-        assert_eq!(found[0].lines, 0..=1);
-        let bare = blocks("```");
-        assert_eq!(
-            (bare[0].open, bare[0].close, bare[0].lines.clone()),
-            (Some(0), None, 0..=0)
-        );
-        let empty = blocks("```\n```");
-        assert_eq!((empty[0].close, empty[0].rows.len()), (Some(1), 0));
-    }
-
-    #[test]
-    fn a_quoted_or_listed_block_leaves_its_container_out_of_the_body() {
-        assert_eq!(rows("> ```\n> a\n>   b\n> ```"), [(1, "a"), (2, "  b")]);
-        let listed = "- item\n  ```\n  code\n  ```";
-        assert_eq!(rows(listed), [(2, "code")]);
-        assert_eq!(blocks(listed)[0].start, 9);
-        assert_eq!(rows("para\n\n    indented"), [(2, "indented")]);
     }
 
     #[test]

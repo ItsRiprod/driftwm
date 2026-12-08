@@ -1,5 +1,7 @@
 use cosmic_text::Buffer;
+use driftly_core::model::RunState;
 
+use super::editor::dimmed;
 use super::markdown::Drawn;
 use super::rewrite::Position;
 
@@ -7,6 +9,11 @@ const BULLET: usize = 1;
 const OPEN: usize = 2;
 const CHECKED: usize = 3;
 const TASK_SCALE: f32 = 0.5;
+const BUTTON_RADIUS: f32 = 0.55;
+const BUTTON_GAP: f32 = 0.3;
+const BUTTON_DISC: f32 = 0.16;
+const PASSED: [u8; 4] = [46, 160, 67, 255];
+const FAILED: [u8; 4] = [218, 54, 51, 255];
 
 pub fn scale(drawn: Drawn) -> f32 {
     match drawn {
@@ -84,6 +91,16 @@ fn segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
     (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
+}
+
+fn triangle(p: (f32, f32), corners: [(f32, f32); 3]) -> f32 {
+    (0..3)
+        .map(|index| {
+            let (a, b) = (corners[index], corners[(index + 1) % 3]);
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            ((p.1 - a.1) * dx - (p.0 - a.0) * dy) / dx.hypot(dy)
+        })
+        .fold(f32::MAX, f32::min)
 }
 
 fn rounded_box(x: f32, y: f32, half: (f32, f32), round: f32) -> f32 {
@@ -178,6 +195,75 @@ impl Mark {
                             - segment((x, y), start, corner).min(segment((x, y), corner, end))
                     });
                 }
+            }
+        }
+    }
+}
+
+pub struct Button {
+    pub block: usize,
+    center: (f32, f32),
+    radius: f32,
+}
+
+impl Button {
+    pub fn pinned(block: usize, right: f32, top: f32, bottom: f32, size: f32) -> Self {
+        let (radius, gap) = (BUTTON_RADIUS * size, BUTTON_GAP * size);
+        let y = (top.max(0.0) + gap + radius).min(bottom - gap - radius);
+        Self {
+            block,
+            center: (right - gap - radius, y),
+            radius,
+        }
+    }
+
+    pub fn hit(&self, x: f32, y: f32) -> bool {
+        y >= 0.0 && (x - self.center.0).hypot(y - self.center.1) <= self.radius
+    }
+
+    pub fn draw(
+        &self,
+        target: &mut Target<'_>,
+        state: Option<RunState>,
+        (ink, panel): ([u8; 4], [u8; 4]),
+        dim: bool,
+    ) {
+        let pad = target.pad as f32;
+        let (cx, cy) = (self.center.0 + pad, self.center.1 + pad);
+        let radius = self.radius;
+        let [r, g, b, _] = match state {
+            Some(RunState::Passed) => PASSED,
+            Some(RunState::Failed) => FAILED,
+            _ => ink,
+        };
+        let disc = |x: f32, y: f32| radius - (x - cx).hypot(y - cy);
+        target.shade((cx, cy), (radius, radius), dimmed(panel, dim), disc);
+        let tint = dimmed([r, g, b, (255.0 * BUTTON_DISC) as u8], dim);
+        target.shade((cx, cy), (radius, radius), tint, disc);
+        if state == Some(RunState::Armed) {
+            let stroke = (0.12 * radius).max(1.0);
+            let reach = radius + stroke;
+            target.shade((cx, cy), (reach, reach), dimmed(FAILED, dim), |x, y| {
+                stroke / 2.0 - ((x - cx).hypot(y - cy) - radius).abs()
+            });
+        }
+        let symbol = dimmed([r, g, b, 255], dim);
+        match state {
+            Some(RunState::Running) => {
+                let half = 0.32 * radius;
+                target.shade((cx, cy), (half, half), symbol, |x, y| {
+                    -rounded_box(x - cx, y - cy, (half, half), 0.2 * half)
+                });
+            }
+            _ => {
+                let corners = [
+                    (cx - 0.3 * radius, cy - 0.42 * radius),
+                    (cx + 0.46 * radius, cy),
+                    (cx - 0.3 * radius, cy + 0.42 * radius),
+                ];
+                target.shade((cx, cy), (radius, radius), symbol, |x, y| {
+                    triangle((x, y), corners)
+                });
             }
         }
     }

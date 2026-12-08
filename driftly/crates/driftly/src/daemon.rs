@@ -62,20 +62,23 @@ pub fn notification(error: &str) -> std::process::Command {
     command
 }
 
-fn flush(session: &mut Session, rx: &Receiver<Msg>) {
+pub(crate) fn flush(session: &mut Session, rx: &Receiver<Msg>) {
     let deadline = Instant::now() + FLUSH;
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        let wait = match session.writing() {
-            true => left,
+        let busy = session.writing() || session.running();
+        let wait = match busy {
+            true => session.patience(left),
             false => left.min(SETTLE),
         };
         match rx.recv_timeout(wait) {
             Ok(Msg::Linked(path, outcome)) => session.linked(path, outcome),
             Ok(Msg::Event(event @ Event::Edited { .. })) => session.event(event),
+            Ok(Msg::Run(run, update)) => session.run_update(run, update),
             Ok(_) => {}
-            Err(RecvTimeoutError::Timeout) if session.writing() => {}
+            Err(RecvTimeoutError::Timeout) if busy => {}
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
         }
+        session.expire(Instant::now());
     }
 }
 
@@ -86,6 +89,7 @@ pub enum Msg {
     CompositorGone(String),
     Linked(String, crate::linked::Outcome),
     Portal(u64, Result<Option<String>, String>),
+    Run(u64, crate::runs::Update),
 }
 
 fn serve(stream: UnixStream, tx: &Sender<Msg>) {
@@ -147,6 +151,7 @@ pub fn run() -> Result<(), String> {
             Ok(Msg::Windows(state)) => session.windows(state),
             Ok(Msg::Linked(path, outcome)) => session.linked(path, outcome),
             Ok(Msg::Portal(token, chosen)) => session.portal(token, chosen),
+            Ok(Msg::Run(run, update)) => session.run_update(run, update),
             Ok(Msg::CompositorGone(reason)) => {
                 failure = Some(reason);
                 break;

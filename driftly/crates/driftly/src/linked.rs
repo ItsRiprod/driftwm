@@ -39,6 +39,7 @@ pub enum Job {
         path: String,
         text: String,
         newline: bool,
+        durable: bool,
     },
 }
 
@@ -122,14 +123,14 @@ fn check(path: &Path, known: Option<Stamp>) -> Result<Outcome, Fault> {
     })
 }
 
-fn write(path: &Path, text: &str, newline: bool) -> Result<Outcome, Fault> {
+fn write(path: &Path, text: &str, newline: bool, durable: bool) -> Result<Outcome, Fault> {
     usable(path)?;
     contents(path)?;
     let mut bytes = text.as_bytes().to_vec();
     if newline {
         bytes.push(b'\n');
     }
-    let meta = write_atomically(path, &bytes)
+    let meta = write_atomically(path, &bytes, durable)
         .and_then(|()| std::fs::metadata(path))
         .map_err(|e| fault(&e))?;
     Ok(Outcome::Wrote {
@@ -144,7 +145,8 @@ pub fn run(job: &Job) -> Outcome {
             path,
             text,
             newline,
-        } => write(Path::new(path), text, *newline),
+            durable,
+        } => write(Path::new(path), text, *newline, *durable),
     };
     done.unwrap_or_else(Outcome::Failed)
 }
@@ -180,6 +182,7 @@ struct Link {
     busy: bool,
     sent: Option<String>,
     write: Option<String>,
+    durable: bool,
     check: bool,
 }
 
@@ -206,6 +209,7 @@ impl Links {
                 path: path.to_string(),
                 text: text.clone(),
                 newline: link.newline,
+                durable: link.durable,
             });
         }
         if link.check {
@@ -222,6 +226,7 @@ impl Links {
     fn link(&mut self, path: &str) -> &mut Link {
         self.links.entry(path.to_string()).or_insert_with(|| Link {
             newline: true,
+            durable: true,
             ..Link::default()
         })
     }
@@ -232,13 +237,14 @@ impl Links {
         Self::dispatch(path, link)
     }
 
-    pub fn write(&mut self, path: &str, text: String) -> Option<Job> {
+    pub fn write(&mut self, path: &str, text: String, durable: bool) -> Option<Job> {
         if self.unusable(path) {
             return None;
         }
         let link = self.link(path);
         link.text = Some(text.clone());
         link.write = Some(text);
+        link.durable = durable;
         match link.broken {
             Some(Fault::Missing) => None,
             _ => Self::dispatch(path, link),
@@ -442,7 +448,7 @@ mod tests {
         let mut links = Links::default();
         let job = links.refresh(&path);
         settle(&mut links, &path, job);
-        let job = links.write(&path, "new".into());
+        let job = links.write(&path, "new".into(), true);
         settle(&mut links, &path, job);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
@@ -465,7 +471,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let link = link.to_str().unwrap().to_string();
         let mut links = Links::default();
-        let job = links.write(&link, "new".into());
+        let job = links.write(&link, "new".into(), true);
         settle(&mut links, &link, job);
         assert!(
             std::fs::symlink_metadata(&link)
@@ -480,10 +486,10 @@ mod tests {
     fn a_write_queued_behind_another_sends_only_the_last_text_and_a_check_waits() {
         let mut links = Links::default();
         let path = "/nowhere/plan.md";
-        let first = links.write(path, "a".into());
+        let first = links.write(path, "a".into(), true);
         assert!(matches!(&first, Some(Job::Write { text, .. }) if text == "a"));
-        assert_eq!(links.write(path, "b".into()), None);
-        assert_eq!(links.write(path, "c".into()), None);
+        assert_eq!(links.write(path, "b".into(), true), None);
+        assert_eq!(links.write(path, "c".into(), true), None);
         assert_eq!(links.refresh(path), None);
         assert!(links.writing());
         let next = links
@@ -506,7 +512,7 @@ mod tests {
         let mut links = Links::default();
         let path = "/nowhere/plan.md";
         assert!(links.refresh(path).is_some());
-        assert_eq!(links.write(path, "typed".into()), None);
+        assert_eq!(links.write(path, "typed".into(), true), None);
         let stamp = Stamp {
             modified: None,
             len: 4,
@@ -529,7 +535,7 @@ mod tests {
         let dir = scratch("linked-unsaved");
         let path = dir.join("plan.md").to_str().unwrap().to_string();
         let mut links = Links::default();
-        let job = links.write(&path, "offline edit".into());
+        let job = links.write(&path, "offline edit".into(), true);
         settle(&mut links, &path, job);
         assert_eq!(links.broken(&path), Some("the file is missing"));
         assert!(
@@ -578,7 +584,7 @@ mod tests {
             links.broken(&path),
             Some(format!("the file is longer than {MAX_FILE_TEXT} characters").as_str())
         );
-        assert_eq!(links.write(&path, "again".into()), None);
+        assert_eq!(links.write(&path, "again".into(), true), None);
         assert!(links.unsaved().is_empty());
     }
 }

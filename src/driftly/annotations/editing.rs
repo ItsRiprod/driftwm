@@ -3,7 +3,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use driftly_core::model::{Id, Rect, Shape};
-use driftly_core::protocol::Event;
+use driftly_core::protocol::{Event, Typed};
 use smithay::backend::input::AxisSource;
 use smithay::input::SeatHandler;
 use smithay::input::keyboard::{Keysym, ModifiersState, keysyms};
@@ -164,6 +164,7 @@ impl DriftWm {
         };
         let text: String = text.chars().take(item.shape.text_limit()).collect();
         item.shape.set_text(text.clone());
+        self.annotations.arrived(|changed| changed == id);
         let revision = self.annotations.revise();
         self.emit_annotation(&Event::Edited { id, text, revision });
     }
@@ -171,6 +172,15 @@ impl DriftWm {
     fn with_edited<R>(&self, f: impl FnOnce(&mut super::editor::TextView) -> R) -> Option<R> {
         let id = self.annotations.editing.as_ref()?.id;
         self.annotations.texts.borrow_mut().get_mut(id).map(f)
+    }
+
+    pub(crate) fn annotation_typing(&self) -> Option<Typed> {
+        let id = self.annotations.editing.as_ref()?.id;
+        if !self.edited_is_note() {
+            return None;
+        }
+        let (text, cursor) = self.with_edited(|view| view.typed())?;
+        Some(Typed { id, text, cursor })
     }
 
     fn edited_is_note(&self) -> bool {
@@ -527,6 +537,48 @@ impl DriftWm {
         };
         self.emit_annotation(&Event::ToggleWanted { id, line, index });
         true
+    }
+
+    fn want_run(&mut self, id: Id, rect: Rect, at: SmithayPoint<f64, Logical>) -> bool {
+        let block = self
+            .annotations
+            .texts
+            .borrow_mut()
+            .get_mut(id)
+            .and_then(|view| view.run_at(at.x - rect.x, at.y - rect.y));
+        let Some(block) = block else {
+            return false;
+        };
+        self.emit_annotation(&Event::RunWanted { id, block });
+        true
+    }
+
+    pub(crate) fn run_edited(&mut self, rect: Rect, at: SmithayPoint<f64, Logical>) -> bool {
+        self.annotations
+            .editing
+            .as_ref()
+            .map(|editing| editing.id)
+            .is_some_and(|id| self.want_run(id, rect, at))
+    }
+
+    pub(crate) fn run_note(&mut self, at: SmithayPoint<f64, Logical>) -> bool {
+        if !self.annotations.runs_shown() || self.annotations.subscribers.is_empty() {
+            return false;
+        }
+        let Some(id) = self
+            .annotation_under(self.screen_of(at), at)
+            .filter(|id| self.annotations.runnable.contains(id))
+        else {
+            return false;
+        };
+        let Some(rect) = self
+            .annotations
+            .item(id)
+            .and_then(|item| self.annotation_rect(item))
+        else {
+            return false;
+        };
+        self.want_run(id, rect, at)
     }
 
     pub(crate) fn edit_grab(

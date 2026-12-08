@@ -9,6 +9,7 @@ mod history;
 mod linked;
 mod paths;
 mod published;
+mod runs;
 mod session;
 mod snapshot;
 mod window;
@@ -25,8 +26,8 @@ use driftly_core::tools::Tool;
 use serde_json::Value;
 
 use command::{
-    ArrowArgs, BoardAction, Command, FitTarget, Flag, FrameAction, FrameTarget, Geometry, LayerArg,
-    MarkArgs, NoteArgs, OpenPlace, Reply, SetArgs, Switch, Target, flip_point,
+    ArrowArgs, BlockRef, BoardAction, Command, FitTarget, Flag, FrameAction, FrameTarget, Geometry,
+    LayerArg, MarkArgs, NoteArgs, OpenPlace, Reply, SetArgs, Switch, Target, flip_point,
 };
 
 #[derive(Parser)]
@@ -449,6 +450,29 @@ enum Sub {
         #[command(subcommand)]
         action: BoardSub,
     },
+    /// Run a note's run block: ID, or ID:N for its Nth run block; without it the block the cursor is in while typing, else the selected note's only run block
+    Run {
+        /// note id, or ID:N for its Nth run block
+        #[arg(value_name = "ID[:N]")]
+        block: Option<String>,
+        /// Run it in whiteboard.terminal
+        #[arg(long)]
+        term: bool,
+        /// Start a confirm block without the second click
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Stop runs: ID stops every run of that note, ID:N one block; without it the selected note's runs
+    Stop {
+        /// note id, or ID:N for its Nth run block
+        #[arg(value_name = "ID[:N]", conflicts_with = "all")]
+        block: Option<String>,
+        /// Stop every run
+        #[arg(long)]
+        all: bool,
+    },
+    /// List the running blocks and each block's last result as JSON
+    Runs,
 }
 
 fn point(text: &str) -> Result<Point, String> {
@@ -483,6 +507,23 @@ fn link(path: Option<String>, id: Option<String>, choose: bool) -> Result<Comman
     Ok(Command::Link {
         file,
         target: target(id.as_deref(), Target::Selected)?,
+    })
+}
+
+fn block_ref(text: &str) -> Result<BlockRef, String> {
+    let error = || format!("'{text}' is not a run block like 12 or 12:2");
+    let (id, block) = match text.split_once(':') {
+        Some((id, block)) => (id, Some(block)),
+        None => (text, None),
+    };
+    let block = match block.map(str::parse::<usize>) {
+        None => None,
+        Some(Ok(block)) if block > 0 => Some(block - 1),
+        Some(_) => return Err(error()),
+    };
+    Ok(BlockRef {
+        id: id.parse().map_err(|_| error())?,
+        block,
     })
 }
 
@@ -882,6 +923,16 @@ fn command(sub: Sub) -> Result<Command, String> {
                 BoardSub::Delete { name } => BoardAction::Delete { name },
             },
         },
+        Sub::Run { block, term, yes } => Command::Run {
+            block: block.as_deref().map(block_ref).transpose()?,
+            term,
+            yes,
+        },
+        Sub::Stop { block, all } => Command::Stop {
+            block: block.as_deref().map(block_ref).transpose()?,
+            all,
+        },
+        Sub::Runs => Command::Runs,
     })
 }
 
@@ -1064,6 +1115,52 @@ mod tests {
         };
         assert_eq!(note.file.as_deref(), Some("/notes/plan.md"));
         assert!(Cli::try_parse_from(["driftly", "note", "--file", "a.md", "--text", "x"]).is_err());
+    }
+
+    #[test]
+    fn run_and_stop_take_an_id_and_a_block_counted_from_one() {
+        let built = |args: &[&str]| command(Cli::try_parse_from(args).unwrap().command);
+        assert_eq!(
+            built(&["driftly", "run"]),
+            Ok(Command::Run {
+                block: None,
+                term: false,
+                yes: false,
+            })
+        );
+        assert_eq!(
+            built(&["driftly", "run", "12:2", "--term", "--yes"]),
+            Ok(Command::Run {
+                block: Some(BlockRef {
+                    id: 12,
+                    block: Some(1)
+                }),
+                term: true,
+                yes: true,
+            })
+        );
+        assert_eq!(
+            built(&["driftly", "stop", "12"]),
+            Ok(Command::Stop {
+                block: Some(BlockRef {
+                    id: 12,
+                    block: None
+                }),
+                all: false,
+            })
+        );
+        assert_eq!(
+            built(&["driftly", "stop", "--all"]),
+            Ok(Command::Stop {
+                block: None,
+                all: true,
+            })
+        );
+        for bad in ["12:0", "12:x", "x", "12:"] {
+            assert!(built(&["driftly", "run", bad]).is_err(), "{bad}");
+        }
+        assert!(Cli::try_parse_from(["driftly", "stop", "3", "--all"]).is_err());
+        assert_eq!(built(&["driftly", "runs"]), Ok(Command::Runs));
     }
 
     #[test]

@@ -580,6 +580,25 @@ pub struct Item {
     pub style: Style,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub broken: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<RunMark>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tail: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    Running,
+    Armed,
+    Passed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunMark {
+    pub block: usize,
+    pub state: RunState,
 }
 
 pub fn valid_file(file: &str) -> Result<(), String> {
@@ -676,6 +695,8 @@ mod tests {
                 font_size: 16.0,
             },
             broken: false,
+            runs: Vec::new(),
+            tail: false,
         }
     }
 
@@ -880,6 +901,49 @@ mod tests {
                 .contains("\"broken\":true")
         );
         assert!(!serde_json::to_string(&linked).unwrap().contains("broken"));
+    }
+
+    #[test]
+    fn run_marks_and_the_tail_flag_are_sent_only_when_set() {
+        let plain = item(Shape::Note {
+            at: [0.0, 0.0],
+            text: "```sh run\nls\n```".into(),
+            style: NoteStyle::Plain,
+            wrap: None,
+            max_height: None,
+            file: None,
+        });
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("runs") && !json.contains("tail"), "{json}");
+        assert_eq!(serde_json::from_str::<Item>(&json).unwrap(), plain);
+        let running = Item {
+            runs: vec![
+                RunMark {
+                    block: 0,
+                    state: RunState::Running,
+                },
+                RunMark {
+                    block: 2,
+                    state: RunState::Armed,
+                },
+            ],
+            tail: true,
+            ..plain
+        };
+        let json = serde_json::to_string(&running).unwrap();
+        assert!(
+            json.contains(
+                "\"runs\":[{\"block\":0,\"state\":\"running\"},{\"block\":2,\"state\":\"armed\"}],\"tail\":true"
+            ),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<Item>(&json).unwrap(), running);
+        for (state, wire) in [
+            (RunState::Passed, "\"passed\""),
+            (RunState::Failed, "\"failed\""),
+        ] {
+            assert_eq!(serde_json::to_string(&state).unwrap(), wire);
+        }
     }
 
     #[test]

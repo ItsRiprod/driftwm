@@ -217,6 +217,10 @@ fn the_whiteboard_module_starts_the_daemon_and_binds_its_keys() {
         json!("spawn driftly --notify note")
     );
     assert_eq!(
+        config["keybindings"]["mod+alt+Return"],
+        json!("spawn driftly --notify run")
+    );
+    assert_eq!(
         config["keybindings"]["mod+1"],
         json!("spawn driftly --notify frame go 1")
     );

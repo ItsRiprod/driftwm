@@ -1,39 +1,12 @@
 use std::ops::{Range, RangeInclusive};
 
+use driftly_core::code::{Block, blocks};
+use driftly_core::fence;
+use driftly_core::markdown::{Lines, frontmatter, parse};
 use driftly_core::protocol::CodeTheme;
-use pulldown_cmark::{BlockQuoteKind, Event, MetadataBlockKind, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{BlockQuoteKind, Event, Tag, TagEnd};
 
-use super::code::{self, Block};
 use super::highlight::Cache;
-use super::rewrite::Lines;
-
-const OPTIONS: Options = Options::ENABLE_STRIKETHROUGH
-    .union(Options::ENABLE_TASKLISTS)
-    .union(Options::ENABLE_WIKILINKS)
-    .union(Options::ENABLE_GFM);
-
-pub(super) fn frontmatter(text: &str) -> Option<Range<usize>> {
-    if !text.starts_with("---") {
-        return None;
-    }
-    let mut probe =
-        Parser::new_ext(text, Options::ENABLE_YAML_STYLE_METADATA_BLOCKS).into_offset_iter();
-    match probe.next()? {
-        (Event::Start(Tag::MetadataBlock(MetadataBlockKind::YamlStyle)), range)
-            if range.start == 0 =>
-        {
-            Some(range)
-        }
-        _ => None,
-    }
-}
-
-pub(super) fn parse(text: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
-    let skip = frontmatter(text).map_or(0, |range| range.end);
-    Parser::new_ext(&text[skip..], OPTIONS)
-        .into_offset_iter()
-        .map(move |(event, range)| (event, range.start + skip..range.end + skip))
-}
 
 fn callout_color(kind: BlockQuoteKind) -> [u8; 4] {
     match kind {
@@ -80,6 +53,7 @@ pub struct Panel {
     pub column: usize,
     pub floor: usize,
     pub collapsed: Vec<usize>,
+    pub run: Option<usize>,
 }
 
 pub struct Formatted {
@@ -570,9 +544,10 @@ pub fn spans(
     text: &str,
     revealed: Option<usize>,
     theme: CodeTheme,
+    runners: &[String],
     cache: &mut Cache,
 ) -> Formatted {
-    let blocks = code::blocks(text);
+    let blocks = blocks(text);
     let mut painter = Painter::new(text, theme);
     for (event, range) in parse(text) {
         painter.event(event, range);
@@ -591,11 +566,19 @@ pub fn spans(
         painter.code_block(block, cache);
     }
     cache.settle();
+    let mut ordinal = 0;
     let panels = blocks
         .iter()
         .map(|block| {
             let first = starts[*block.lines.start()];
+            let run = fence::spec(&block.info).and_then(|spec| {
+                ordinal += 1;
+                spec.ok()
+                    .filter(|spec| fence::runnable(spec, &block.body(text), runners))
+                    .map(|_| ordinal - 1)
+            });
             Panel {
+                run,
                 lines: block.lines.clone(),
                 column: block.start - first,
                 floor: text[first..block.start].rfind('>').map_or(0, |at| at + 1),
@@ -629,12 +612,18 @@ mod tests {
 
     fn line(text: &str, revealed: Option<usize>, index: usize) -> Vec<(String, Style)> {
         let source = text.split('\n').nth(index).unwrap();
-        spans(text, revealed, CodeTheme::default(), &mut Cache::default())
-            .lines
-            .swap_remove(index)
-            .into_iter()
-            .map(|(range, style)| (source[range].to_string(), style))
-            .collect()
+        spans(
+            text,
+            revealed,
+            CodeTheme::default(),
+            &[],
+            &mut Cache::default(),
+        )
+        .lines
+        .swap_remove(index)
+        .into_iter()
+        .map(|(range, style)| (source[range].to_string(), style))
+        .collect()
     }
 
     fn hidden(text: &str, revealed: Option<usize>, index: usize) -> Vec<String> {
@@ -656,7 +645,7 @@ mod tests {
     #[test]
     fn a_line_hangs_after_its_list_marker_quote_prefix_or_code_indent() {
         let hangs =
-            |text: &str| spans(text, None, CodeTheme::default(), &mut Cache::default()).hangs;
+            |text: &str| spans(text, None, CodeTheme::default(), &[], &mut Cache::default()).hangs;
         assert_eq!(hangs("plain\n# Title"), [0, 0]);
         assert_eq!(hangs("- item\n12. step\n- [ ] task"), [2, 4, 6]);
         assert_eq!(hangs("> quoted\n> - nested"), [2, 4]);
@@ -830,7 +819,13 @@ mod tests {
 
     #[test]
     fn leading_frontmatter_hides_and_its_rows_fold_away() {
-        let formatted = spans(FRONT, None, CodeTheme::default(), &mut Cache::default());
+        let formatted = spans(
+            FRONT,
+            None,
+            CodeTheme::default(),
+            &[],
+            &mut Cache::default(),
+        );
         assert_eq!(formatted.folded, [0, 1, 2, 3]);
         for index in 0..4 {
             assert!(
@@ -847,7 +842,13 @@ mod tests {
 
     #[test]
     fn frontmatter_shows_as_source_while_the_cursor_is_inside_it() {
-        let formatted = spans(FRONT, Some(1), CodeTheme::default(), &mut Cache::default());
+        let formatted = spans(
+            FRONT,
+            Some(1),
+            CodeTheme::default(),
+            &[],
+            &mut Cache::default(),
+        );
         assert!(formatted.folded.is_empty());
         for index in 0..4 {
             assert!(
@@ -858,9 +859,15 @@ mod tests {
             );
         }
         assert!(
-            !spans(FRONT, Some(5), CodeTheme::default(), &mut Cache::default())
-                .folded
-                .is_empty()
+            !spans(
+                FRONT,
+                Some(5),
+                CodeTheme::default(),
+                &[],
+                &mut Cache::default()
+            )
+            .folded
+            .is_empty()
         );
     }
 
@@ -869,7 +876,7 @@ mod tests {
         let text = "intro\n\n---\nkept: visible\n---";
         assert_eq!(frontmatter(text), None);
         assert!(
-            spans(text, None, CodeTheme::default(), &mut Cache::default())
+            spans(text, None, CodeTheme::default(), &[], &mut Cache::default())
                 .folded
                 .is_empty()
         );
@@ -902,14 +909,6 @@ mod tests {
             assert_eq!(style_of(text, 1, "> body").tone, Tone::Muted, "{text}");
             assert!(hidden(text, None, 0).is_empty(), "{text}");
         }
-    }
-
-    #[test]
-    fn a_code_block_is_found_after_the_frontmatter_and_never_inside_it() {
-        let text = "---\nrun: |\n  ```\n---\n```sh\nls\n```";
-        let blocks = code::blocks(text);
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(*blocks[0].lines.start(), 4);
     }
 
     #[test]
@@ -950,11 +949,31 @@ mod tests {
             (shown[0].1.tone, shown[0].1.mono, shown[0].1.hidden),
             (Tone::Color([r, g, b, a / 2]), true, false)
         );
-        let formatted = spans(text, Some(0), CodeTheme::default(), &mut Cache::default());
+        let formatted = spans(
+            text,
+            Some(0),
+            CodeTheme::default(),
+            &[],
+            &mut Cache::default(),
+        );
         assert_eq!(formatted.panels.len(), 1);
         let panel = &formatted.panels[0];
         assert_eq!((panel.lines.clone(), panel.column), (0..=4, 0));
         assert_eq!(panel.collapsed, [4], "the typed fence keeps its height");
+    }
+
+    #[test]
+    fn the_language_still_colors_with_run_flags() {
+        let (loaded, wait) = std::sync::mpsc::channel();
+        super::super::highlight::warm(move || loaded.send(()).unwrap());
+        wait.recv().unwrap();
+        let body = "x=\"hi\" # note";
+        let flagged = line(&format!("```sh run >> file:log\n{body}\n```"), None, 1);
+        let plain = line(&format!("```sh\n{body}\n```"), None, 1);
+        assert_eq!(flagged, plain);
+        let mut tones: Vec<Tone> = flagged.iter().map(|(_, style)| style.tone).collect();
+        tones.dedup();
+        assert!(tones.len() >= 2, "{flagged:?}");
     }
 
     #[test]
@@ -963,7 +982,7 @@ mod tests {
         assert_eq!(style_of(text, 0, "> ").tone, Tone::Muted);
         assert_eq!(hidden(text, None, 0), ["```"]);
         assert!(
-            spans(text, None, CodeTheme::default(), &mut Cache::default()).panels[0]
+            spans(text, None, CodeTheme::default(), &[], &mut Cache::default()).panels[0]
                 .collapsed
                 .is_empty()
         );
@@ -971,6 +990,7 @@ mod tests {
             "- a\n  ```\n  b\n  ```",
             None,
             CodeTheme::default(),
+            &[],
             &mut Cache::default(),
         );
         assert_eq!(

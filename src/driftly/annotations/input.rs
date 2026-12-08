@@ -321,9 +321,12 @@ impl DriftWm {
         }
         let canvas = pointer.current_location();
         let typing = self.annotations.editing.is_some();
+        let modifiers = self.seat.get_keyboard().unwrap().modifier_state();
+        let plain = !(modifiers.ctrl || modifiers.alt || modifiers.logo || modifiers.shift);
         if let Some(rect) = self.annotation_edit_rect() {
             if button == BTN_LEFT && rect.contains(canvas_point(canvas)) {
-                if self.toggle_edited_task(rect, canvas) {
+                if (plain && self.run_edited(rect, canvas)) || self.toggle_edited_task(rect, canvas)
+                {
                     self.swallowed_buttons.insert(button);
                     return true;
                 }
@@ -345,7 +348,10 @@ impl DriftWm {
             }
             self.finish_annotation_edit();
         }
-        let modifiers = self.seat.get_keyboard().unwrap().modifier_state();
+        if button == BTN_LEFT && plain && self.run_note(canvas) {
+            self.swallowed_buttons.insert(button);
+            return true;
+        }
         if button == BTN_RIGHT {
             return !typing && self.annotation_context(canvas, &modifiers);
         }

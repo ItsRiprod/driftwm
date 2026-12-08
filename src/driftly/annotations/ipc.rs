@@ -135,12 +135,17 @@ impl DriftWm {
                 return Ok(Response::Revision { revision });
             }
             Request::Select { ids } => self.annotations.select(ids)?,
-            Request::Ui { scale, code_theme } => {
+            Request::Ui {
+                scale,
+                code_theme,
+                runners,
+            } => {
                 if !(scale.is_finite() && (0.25..=8.0).contains(&scale)) {
                     return Err("the scale must be 0.25 to 8".into());
                 }
                 self.annotations.ui_scale = scale;
                 self.annotations.texts.get_mut().theme = code_theme;
+                self.annotations.runners(runners);
                 self.annotations.drop_chrome();
             }
             Request::Pick { pick } => self.start_pick(pick)?,
@@ -201,6 +206,11 @@ impl DriftWm {
             }
             Request::Menu { menu: Some(menu) } => self.open_annotation_menu(menu)?,
             Request::Menu { menu: None } => self.close_annotation_menu(),
+            Request::Typing => {
+                return Ok(Response::Typing {
+                    typing: self.annotation_typing(),
+                });
+            }
             Request::Subscribe => unreachable!("Subscribe needs the stream"),
         }
         self.mark_all_dirty();

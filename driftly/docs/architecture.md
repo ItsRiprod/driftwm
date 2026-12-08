@@ -27,12 +27,12 @@ reference, at any z position.
 
 | Component | Language | Lives in | Owns |
 |---|---|---|---|
-| `driftly-core` | Rust | `driftly/crates/driftly-core` in this repo, no smithay | item model, IPC types, anchor resolution, connector routing, hit-testing, reveal timing, the tiling geometry (`tiling`); text measurement is passed in by the caller |
+| `driftly-core` | Rust | `driftly/crates/driftly-core` in this repo, no smithay | item model, IPC types, anchor resolution, connector routing, hit-testing, reveal timing, the tiling geometry (`tiling`), the Markdown parse, code block finding and run fences (`markdown`, `code`, `fence`); text measurement is passed in by the caller |
 | `driftly-config` | Rust | `driftly/crates/driftly-config` in this repo, no smithay | evaluates `driftly.lua` (mlua, Lua 5.4 vendored), the `dl` API and the built-in `driftly.whiteboard` and `driftly.frames` modules |
 | annotation glue (bin crate) | Rust | the compositor (`src/driftly/annotations`, `src/driftly/render.rs`, `src/driftly/shaders`) | render elements, text layout, input hit-testing and grabs, keyboard intercept for note editing, pick sessions, IPC dispatch, effects |
 | tiling glue (bin crate) | Rust | the compositor (`src/driftly/tiling/`) | where windows sit inside a frame: the hole a closed one leaves, send, shove and grid (`mod.rs`); where a new window opens: the half of the window under the pointer, or the free spot nearest the pointer (`opening.rs`) |
 | config glue (lib and bin crate) | Rust | the compositor (`src/driftly/config.rs`, `src/driftly/config_watch.rs`) | turns `driftly.lua` into driftwm's config, hot reload |
-| `driftly` | Rust | `driftly/crates/driftly` in this repo | board, persistence, undo, selection, pen, whiteboard settings, CLI |
+| `driftly` | Rust | `driftly/crates/driftly` in this repo | board, persistence, undo, selection, pen, whiteboard settings, run blocks, CLI |
 
 Both the fork and the daemon depend on `driftly-core`, so they share one definition of the
 protocol, and on `driftly-config`, so they read the same config file. VERIFIED: upstream driftwm
@@ -126,7 +126,7 @@ out-of-range input with a message and changes nothing.
 | `set { items }` | replace the whole list; caches of unchanged items are kept; answered with `revision { revision }` |
 | `patch { base, put, remove, order }` | change the list held at revision `base` (`driftly_core::patch::Patch`): `put` adds or replaces items by id, `remove` drops ids, `order` is the full id order and is required when an id is new, left out the order stays; refused whole when `base` is not the current revision or any part does not fit; answered with `revision { revision }` |
 | `select { ids }` | the selected items; one shows its outline and handles, several share one dashed outline and show no handles |
-| `ui { scale, code_theme }` | size of handles and the pick hint; the theme of fenced code blocks |
+| `ui { scale, code_theme, runners }` | size of handles and the pick hint; the theme of fenced code blocks; the languages that have a runner (lowercase), which decide with a `#!` first line which run blocks get a button |
 | `pick { pick: { token, mode, hint } }` | start a pick session; the result arrives as an event |
 | `cancel_pick` | end the pick session |
 | `edit { id }` | start typing into a note, a frame's title or an arrow's label; `null` ends it |
@@ -142,6 +142,7 @@ out-of-range input with a message and changes nothing.
 | `standin { app_id, rect, csd }` | a dormant stand-in (driftwm's suspended window) whose visual frame is `rect` (canvas, Y down, top-left corner); answered with `standin { id }`, its window id |
 | `dismiss { ids }` | close those of the windows that are still stand-ins; answered with `dismissed { ids }`, the ones it closed; a live window is never closed |
 | `menu { menu: { token, around, rows } }` | open the actions menu on the focused output beside `around` (canvas, Y down; a point is a rectangle of size 0); `null` closes it. A row is `action { id, label }` or `choices { label, choices: [{ id, label, swatch, current }] }`; the compositor draws them and reports the chosen `id`, it never learns what an entry does. Refused without a subscriber, while locked or hidden, on a fullscreen output, while the pointer is in another drag, and for 0 or more than 16 rows, 0 or more than 12 choices in a row, a label over 64 characters (empty only on a swatch) or an id used twice |
+| `typing` | answered with `typing { typing }`: `null`, or `{ id, text, cursor }` for the note being typed in, with the text as typed and the cursor as a byte offset into it; a title or label being typed answers `null` |
 | `view` | the focused output: name, logical `size`, `zoom`, `usable` (the output minus layer-shell exclusive zones, output-local px, what driftwm's own fit uses) and `area` (that rectangle on the canvas, Y down), at the view an animation in flight lands on |
 | `subscribe` | turn the connection into the event stream |
 
@@ -153,7 +154,11 @@ from the top-left corner and absent when automatic, optional `file`, the absolut
 file it is linked to; a note written before
 styles carries `sticky: true` and still loads). An item also carries `broken: true` while its
 linked file cannot be read; it is never saved, the daemon sets it from what it knows at run time,
-and the compositor dims the note and draws a red chip with the file's name for it. An anchor is
+and the compositor dims the note and draws a red chip with the file's name for it. A note also
+carries `runs`, a list of `{ block, state }` for its run blocks that have a state (`running`,
+`armed`, `passed`, `failed`; `block` counts the note's run fences from 0), and `tail: true` while
+a run writes into it, which keeps its view scrolled to the end unless it is being typed in. Both
+are runtime only like `broken`, never saved and left out of the JSON when empty. An anchor is
 `{point: [x, y]}`, `{window: ID}` or `{item: ID}`; a connector is below or above, never attached,
 and cannot anchor to a connector. A below or above item is in canvas coordinates (Y down, as inside
 driftwm); an attached one is relative to its window's content origin. The compositor resolves the
@@ -176,7 +181,9 @@ activates a workspace, `config_reloaded` when a changed `driftly.lua` has been a
 when an entry of the actions menu is chosen, `edit_wanted { id }` on a double-click on a note,
 title or label (the compositor never starts typing itself; the daemon answers with `edit`),
 `toggle_wanted { id, line, index }` on a click on a drawn checkbox outside typing (the daemon
-toggles the text with `driftly_core::edit::toggle_task` and patches).
+toggles the text with `driftly_core::edit::toggle_task` and patches), `run_wanted { id, block }`
+on a click on a run button, typing or not (the daemon starts the block, or stops it while it
+runs).
 The token lets the daemon ignore the cancellation of a pick it has already replaced.
 
 The revision counts every change to the item list: each `set` and `patch`, and the two changes
@@ -190,6 +197,10 @@ instead: a `set` with the first items that fit, then `patch` puts of the rest, e
 order of everything sent so far, so the last one carries the whole order. An event whose revision is
 the copy's plus one is applied to the copy; one at or below it was already overwritten by a later
 list and is ignored; any other gap, and any refused patch, makes the next list go as `set`.
+`Published::publish_only` sends a `patch` that puts only the given items, those that differ from
+the copy, for the daemon's run output: it needs a held copy, stays under `MAX_REQUEST` and keeps
+the revision rules, and answers `false` when it cannot (no copy, too big, refused), so the caller
+falls back to a whole `sync`.
 
 Stand-ins (`src/driftly/annotations/standins.rs`, served from `ipc.rs`):
 
@@ -292,9 +303,10 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
 - a note's raster is at most 8192 physical pixels high and wide (`MAX_RASTER` in `editor.rs`),
   typed into or not, so a long note never asks for a texture the GPU refuses; a note's window
   (below) is clamped to fit it
-- code blocks are found once per text by `code::blocks` (`src/driftly/annotations/code.rs`): each
-  block's fence lines, the byte range of every body line without its quote or list prefix, and its
-  language. Painting, the panel and code editing all read this one list
+- code blocks are found once per text by `code::blocks` (`driftly-core`, `code.rs`): each block's
+  fence lines, its info string, the byte range of every body line without its quote or list
+  prefix, and its language (the info string's first word). Painting, the panel, code editing and
+  `fence::run_blocks` all read this one list
 - code is colored on every text change (not on cursor moves) by syntect, through a per-view
   `highlight::Cache` keyed by theme, language, readiness and the block's body lines: a text change
   colors again only the blocks whose lines changed (syntect's state runs through a whole block,
@@ -309,7 +321,8 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
 - the theme is `CodeTheme` (`driftly-core` protocol), read from `whiteboard.code_theme` and sent in
   `ui`; `Texts` holds it and puts it in each view's cache key, so a new theme rebuilds every note
   that is not being typed in
-- a plain or sticky note is Markdown (`src/driftly/annotations/markdown.rs`): pulldown-cmark
+- a plain or sticky note is Markdown (`src/driftly/annotations/markdown.rs`, over the parse in
+  `driftly-core`'s `markdown`, which the daemon's run blocks share): pulldown-cmark
   parses the raw text on every change, each element paints its style over the bytes it covers,
   and what no text event covers is syntax. Strong emphasis written with underscores underlines
   instead of emboldening, told apart by the first byte of its range. The result is one list of styled byte ranges per line,
@@ -318,8 +331,9 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
   always holds the source and cursor offsets never need mapping. The line the cursor is on is
   styled with its syntax shown instead, restyled when the cursor changes line; a view that is not
   typed into reveals nothing
-- every parse goes through `markdown::parse` (styling, `code::blocks`, list editing), which skips a
-  leading YAML frontmatter block. pulldown-cmark 0.13's `ENABLE_YAML_STYLE_METADATA_BLOCKS` is
+- every parse goes through `markdown::parse` (`driftly-core`; styling, `code::blocks`, list
+  editing), which skips a leading YAML frontmatter block. pulldown-cmark 0.13's
+  `ENABLE_YAML_STYLE_METADATA_BLOCKS` is
   checked at any unindented block start, not only at the top, so it only probes a text that
   starts with `---`, and a block found at byte 0 is cut off before the real parse. Its lines are
   hidden and fold to a row of almost no height (`FOLDED_ROW`, a row of exactly 0 hangs
@@ -353,6 +367,20 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
   touches only the lists on the edited lines
 - a click on a drawn box outside typing sends `toggle_wanted` and the daemon changes the text, as
   one undo step; the press is swallowed so the client under it never sees the release
+- run buttons (`marks::Button`): a panel carries `run`, its block's ordinal among the note's run
+  fences, when the fence parses (`fence::spec`) and the block is runnable (`fence::runnable`:
+  a `#!` first line, or a language in the `ui` runner list). The button is placed from the
+  windowed `reach()` on every draw, pinned to the panel's visible top, and never cached; its
+  state comes from `Item.runs`, which `raster()` takes as an argument and keeps in its cache key.
+  `run_at` hit-tests the same layout as `task_at`. A plain left press (no modifier) on a button
+  sends `run_wanted` and is swallowed: inside the note being typed in it is checked before the
+  checkbox, outside typing before the `locked` return, so buttons work on a locked board.
+  `Annotations::arrived` keeps the set of shown notes with a runnable block, so a press over a
+  board without any skips the hit-test; a hidden board or one without a subscriber has no buttons
+- a view knows its item's text by a stamp (hash) in `Texts`, taken on the first draw after
+  `Annotations::arrived` drops it (`replace` and the commit of typed text call it), so draws never
+  copy or hash the text; `arrived` also applies `Item.tail` (the view's `bottom` flag). Run output
+  reaches the view through the normal item update and `retext`, never a rebuilt view
 - colors come from the look at raster time (`Ground`), so a change of ink restyles without a new
   layout: dimmed tones are the ink at lower alpha; code keeps the theme's colors on either note
   because it always sits on the theme's background, and so does the cursor while it is in a block
@@ -487,7 +515,7 @@ Small hook calls in upstream files; everything else is in new files under `src/d
 
 | File | Hook |
 |---|---|
-| `Cargo.toml` | path dependencies on `driftly-core` and `driftly-config`; the `driftly` crates as workspace members; `pulldown-cmark`; cosmic-text 0.19 instead of 0.17, for text decorations (drop this hook when upstream moves) |
+| `Cargo.toml` | path dependencies on `driftly-core` and `driftly-config`; the `driftly` crates as workspace members; `pulldown-cmark` as a workspace dependency, shared with `driftly-core`; cosmic-text 0.19 instead of 0.17, for text decorations (drop this hook when upstream moves) |
 | `src/main.rs` | `mod driftly;`; installs `driftly::config_watch` on the event loop |
 | `src/render/mod.rs` | `mod annotations;` with `#[path = "../driftly/render.rs"]` |
 | `src/tests/mod.rs` | `mod activation;`, `mod annotations;`, `mod tiling;`, the focus warp, the virtual pointer and the `lua_types` generator tests, each with `#[path]` into `src/driftly/tests/` |
@@ -570,7 +598,7 @@ Small hook calls in upstream files; everything else is in new files under `src/d
     `Waiter` with a deadline (1 s before typing starts on the copy, 5 s for replies), checked on
     every pass of the loop
   - writes go through `board::write_atomically`, shared with the board store: a temp file in the
-    target's folder, fsync, the old mode, rename over the symlink's target. A file that is gone is
+    target's folder, fsync (skipped while a run writes the file, see "Runs"), the old mode, rename over the symlink's target. A file that is gone is
     never created; the text stays queued, is kept in `state.json` as `unsaved`, and is written by
     the next read of that path. At exit the daemon ends typing, takes the last `edited`, and waits
     up to 3 s for writes in flight
@@ -586,6 +614,102 @@ Small hook calls in upstream files; everything else is in new files under `src/d
 - rofi 2 starts script modes detached (their parent is the user's systemd, not rofi), so
   `rofi-driftly` exports its own pid as `DRIFTLY_ROFI_PID` before it execs rofi, and every action
   waits on that pid to end before running; walking the parent chain finds no rofi
+
+### Runs
+
+Run blocks split in two: `runs.rs` holds the processes and knows nothing of the board or the
+compositor (unit-tested with real `sh` runs), `session/runs.rs` holds what the board sees. Fences
+are parsed once, in `driftly_core::fence` (`spec` for an info string, `run_blocks` for a text,
+`runnable` for the button rule), on top of `code::blocks`, so the daemon, the menu and the
+compositor count blocks the same way.
+
+- one entry: every start (button, `driftly run`, the key, the menu) ends in `start_block`. A click
+  (`run_wanted`) and the CLI go through `run_block` (`session/links.rs`) first, which reads a
+  linked note in a `Then::Run` waiter: a read that changed the note drops the start
+  (`waiter.changed`, as `Then::Toggle` does) and a broken note is refused with `refuse()`. While
+  typing, `driftly run` without an id and a `run_wanted` for the note being typed in both ask the
+  compositor with `typing` (`typed`) and go through `start_typed`, which refuses a broken note and
+  starts the block under the cursor, or block N, from the typed text, without a read. A
+  `run_wanted` for a running block stops it
+- `start_block` checks the fence, the runner and that the block is not running, then `confirm`:
+  a first start without `--yes` only arms the block for 3 s (`Ledger::armed`). Then the working
+  folder, the environment and the target (`fence::Target`): none writes to `/dev/null`, `path:`
+  to the file, `temp` to a note it makes or reuses (`Ledger::temps`), `temp:NAME` and `note:NAME`
+  to the note with no file whose first line is `# NAME` (`titled`, lowest id, never the source
+  note) or a new one, `file:NAME` to a note already linked to the path or, through `note_file`
+  with `Placed::Output`, a new one placed when its file has been read (`output_placed`). A
+  `Page` carries what an output needs (file, title, write mode, cap, whether a stop deletes
+  it) into `Output` and through `Launch`. The one `Request::Query` that gives the source note's
+  bounds (`query`, `bounds_in`) also places a new output note (`column`): right of the source by
+  `GAP`, top aligned, walked down below every shown item its reserved rect (`file_note_fit`, else
+  the source's size) overlaps, skipping connectors and items that enclose the source.
+  `output_note` copies the source's style, color and font; a new output note gets its arrow,
+  in the source's color, from `arrow()`, then `History::forget` drops the arrow's step, so the
+  note and the arrow undo together, and the selection is put back
+- `Runs::begin` starts one worker thread per run (256 KiB stack). A plain run gets
+  `Command::process_group(0)`, one `std::io::pipe()` whose writer is cloned for stdout and
+  stderr, stdin from `/dev/null`, the environment and the working folder; a spawn that meets
+  `ETXTBSY` (the script was just written while another fork held it) is retried. The worker
+  reads the pipe and posts `Msg::Run(run, Update)`: `Started(pid)`, `Output(text)` at most every
+  250 ms and only when it changed, `WriteFailed`, `Failed` and `Exited(exit, text)`. For a note
+  the worker cleans the bytes (`Tail`: ANSI escape sequences, `\r` keeps the text after it,
+  other control bytes) and keeps only the end, trimmed a quarter at a time at a line end; a file
+  target is written raw by the worker itself, and a failed write stops the run
+- the script goes to `$XDG_RUNTIME_DIR/driftly/runs/PID-RUN` (folder 0700, file 0700) and is
+  removed when the worker ends. A `#!` first line is run directly, otherwise the interpreter
+  from `whiteboard.runners`, else the built-in table, gets the script's path as its last argument
+- stop: the worker shares a `Group { pid, stopping, ended }` with `Runs`. `stop` sends SIGTERM
+  to the whole process group (`kill(-pid)`) and sets a deadline 2 s out (`GRACE`); `stop_due`
+  sends SIGKILL when it passes. A stop that comes before the pid is known is applied when the
+  pid arrives. The kill deadlines and the 3 s arming join `Session::patience`, and `expire` runs
+  `stop_due` and `disarm_due`
+- terminal: the worker makes a FIFO (0600) next to the script, opens it for reading without
+  blocking, and starts `terminal.cmd` (with `{dir}`), `terminal.exec`, then `sh -c WRAPPER` with
+  the FIFO, the folder, `env` with the run's variables and the script's command. The wrapper turns
+  on job control (`set -m`) so the script gets its own process group, writes `pid N` from inside
+  that group, then `exit N` after it, and waits for Enter. The run is followed through the FIFO
+  only, EOF being its end, never through the terminal's own process, because a terminal like
+  Ghostty may hand the window to another instance and exit at once
+- output into a note (`show_output`, `put_output`): `runs::entry` formats the entry (time, state,
+  a `text` fence longer than any backtick run in the output) and `runs::written` puts it after or
+  in place of the text the note held when the run started (nothing for a note the run made),
+  dropping the oldest part outside any code block when it does not fit. A named target's
+  `# NAME` line is kept above that (`runs::below` strips it, `runs::room` takes it off the cap
+  for both the entry and the trim) and put on top of a text that lacks it. The text is set on the board without an undo step, then
+  `reconcile_links(Some(ids))` writes only that note's file (and copies the text to its twins),
+  and `publish_only(ids)` patches only those items. Paths that a running output writes to are
+  `Ledger::quick`, and their writes skip fsync (`write_atomically(.., durable: false)` through
+  `linked::Job::Write`); the last write, once the run has ended, is durable again
+- the run's end (`end_run`, `settle_output`) records the result in `Ledger::last` (passed: exit
+  code 0, not stopped, no error), writes the final entry and runs `History::retext` once on every
+  recorded copy of the note whose text the run wrote or started from (`Output::seen`, hashes), so
+  undo never brings back a mid-run or pre-run copy. A `temp` note whose run was stopped is
+  deleted instead, with the normal `remove` (one step). A failed start ends the same way, with
+  the reason as the output
+- the note being typed in is not written: its text waits in `Ledger::waiting`. `edited` tells
+  `typed_out` whether typing changed the note. Unchanged, the waiting text is applied; changed,
+  `Ledger::forget_output` detaches every run writing there, as when the note goes away (the run
+  goes on, its output mapping, waiting text and temp entry are dropped, `tail` clears), and the
+  typed text stays
+- blocks: each block that a run, an arming, a result or a temp note refers to is remembered in
+  `Ledger::seen` (info string, body, run block count, text hash). While any is, `sync()` calls
+  `follow_blocks`, which skips the note being typed in and notes whose text hash is unchanged.
+  With the same run block count the ordinal stays and the info and body are refreshed, so editing
+  a running block's code keeps it running; with another count the block is found again by an exact
+  info and body match (the old ordinal first when several match), and `Ledger::remap` moves the
+  run, its arming, result, temp note and `Item.runs` mark to the new ordinal. A block found
+  nowhere, or a note that is gone, stops its run as an `orphan` (no result is recorded, its
+  ordinal is free) and drops the rest
+- `switch()` (a board switch) and `shutdown()` call `leave_runs` before the board is saved: each
+  output note gets its final entry (`Status::Stopped`, `stopped after`) through `settle_output`,
+  so a linked one writes its file through reconcile, then `Ledger::leave` marks every run gone and
+  stopped and drops results, arming, temp notes, remembered blocks and waiting output, so nothing
+  is written into the new board. `shutdown()` also sets `closing`, which refuses new runs;
+  the exit `flush` keeps the loop going while runs are alive (`Session::running`) or files are
+  being written, for up to 3 s, so the SIGKILL 2 s after the SIGTERM is sent and the final
+  entries reach their files before the daemon exits
+- `driftly runs` lists `Ledger` state; `driftly stop` picks runs by note or block. Block numbers
+  are 0-based inside the daemon and on the wire, 1-based in the CLI and its replies
 
 ### Frames
 

@@ -62,6 +62,8 @@ fn frame(id: u64, rect: Rect) -> Item {
             font_size: 16.0,
         },
         broken: false,
+        runs: Vec::new(),
+        tail: false,
     }
 }
 

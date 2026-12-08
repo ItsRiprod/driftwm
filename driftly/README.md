@@ -15,7 +15,7 @@ are relative to this folder.
 
 | Path | What |
 |---|---|
-| `crates/driftly-core` | shapes, outlines, hit-testing, reshaping and the protocol; no compositor dependencies |
+| `crates/driftly-core` | shapes, outlines, hit-testing, reshaping, the protocol, and the Markdown parse shared by drawing and run blocks; no compositor dependencies |
 | `crates/driftly` | the daemon and the `driftly` command |
 | `crates/driftly-config` | evaluates `driftly.lua` for the compositor and the daemon; holds the built-in `driftly.whiteboard` and `driftly.frames` modules |
 | `../src/driftly/` | the fork's code inside the compositor: the annotation layer (`annotations/`, `render.rs`, `shaders/`), the Lua config glue (`config.rs`), hot reload (`config_watch.rs`) and their in-process tests (`tests/`) |
@@ -60,7 +60,10 @@ window's top-left corner, Y downward.
 | `driftly link PATH [ID]` / `link --choose [ID]` | link the selected note (or the id) to an existing file, whose text replaces the note's, in one undo step; `--choose` picks the file in a file dialog; `~` and relative paths are taken from where the command runs |
 | `driftly unlink [ID]` | stop syncing the selected linked note (or the id) with its file, in one undo step: the note keeps its text and style and becomes an ordinary note, the file is neither read nor written, and undo links it again; a note that is not linked is an error |
 | `driftly refresh [ID...]` | read linked notes again from their files: these ids, or every linked note on the board; the reply lists `changed`, `unchanged`, `broken` (with `reason`) and `pending` (a file that did not answer in 5 s), each with `id` and `file`; an id that is not linked is an error |
-| `driftly open file\|folder\|terminal [ID]` | for a linked note: open its file in the default app, show it in the file manager, or start `whiteboard.terminal` in its folder |
+| `driftly open file\|folder\|terminal [ID]` | for a linked note: open its file in the default app, show it in the file manager, or start `whiteboard.terminal.cmd` in its folder |
+| `driftly run [ID[:N]] [--term] [--yes]` | run a note's run block (see "Run blocks"): `N` counts the note's run blocks from 1, and without it the note must have only one (the error lists them otherwise); without an id, the block the cursor is in while typing, else the selected note's. `--term` runs it in `whiteboard.terminal`; `--yes` starts a `confirm` block at once. The reply has `id`, `block`, `target` and the output `note`, or `armed` when a `confirm` block waits for a second run |
+| `driftly stop [ID[:N]\|--all]` | stop that block's run, every run of note ID, or without an argument every run of the selected note; `--all` stops every run. The reply lists what it `stopped` |
+| `driftly runs` | every block that is running, armed or has a result, as JSON: `id`, `block` (from 1), `state` (`running`, `armed`, `passed`, `failed`), `pid`, `started` (Unix seconds), `target` (a path, `temp`, `temp:NAME`, `note:NAME` or `terminal`), `exit` or `signal`, and `error` when it could not start or write |
 | `driftly arrow` | drag from the start to the end, or click the start and then the end; an end over a window or a shape attaches to it |
 | `driftly arrow --from END --to END` | an end is `X,Y`, `window:ID` or `item:ID` |
 | `... --route straight\|elbow\|curve --heads end\|both --dashed --label T --layer below\|above` | a straight arrow bends around a window that is in its way; an arrow above the windows never does |
@@ -127,9 +130,10 @@ Several at once:
 Actions menu: a right-click on an annotation opens a small panel at the pointer with what can be
 done to the selection (a right-click on an annotation outside the selection selects just that
 one first); `mod+alt+space` opens it beside the selection. Each row is one driftly command: Edit,
+a single note's Run, Run in terminal and Stop for each of its run blocks (see "Run blocks"),
 Color, Width, Fill, Text size, Note (plain or sticky), Route, Heads, Line, Layer, a single
 frame's Number and Save frame, a single note's Link to file... (a file dialog), a linked note's
-Reload, Open file, Show in folder, Open terminal here (only with `whiteboard.terminal` set) and
+Reload, Open file, Show in folder, Open terminal here (only with `whiteboard.terminal.cmd` set) and
 Unlink file, Duplicate, Fit view and Delete. A row only shows when it fits a
 selected annotation, the same rule `driftly set` follows, and the current value is marked. Click
 an entry, or move with the arrow keys and press Enter, to run it; Escape or a click outside closes
@@ -208,6 +212,122 @@ app id and title is open again, the same as attached marks.
 While a command waits for a click or drag the screen dims and a hint says what to do; Escape or a
 right click cancels.
 
+## Run blocks
+
+A fenced code block in a note becomes a run block when its opening fence says `run` after the
+language. Without `run` a code block stays an ordinary one.
+
+````markdown
+```sh run >> note:"build log"
+make test
+```
+````
+
+The options come after `run`, in any order: `LANG run [term] [confirm] [> TARGET | >> TARGET]`.
+
+| Option | Does |
+|---|---|
+| `term` | runs the block in `whiteboard.terminal` instead of in the background; it cannot have a target |
+| `confirm` | the first click arms the button for 3 seconds (it shows a red ring) and a second click runs it; the menu and `driftly run --yes` start it at once |
+| `> TARGET` | each run replaces what the target holds with its output |
+| `>> TARGET` | each run adds its output to the target after the earlier runs |
+
+| Target | Output goes to |
+|---|---|
+| `temp` | a scratch note with no file, used again by the block's next runs while it exists (until another board opens or the daemon restarts). Stopping the run deletes it, as one undo step; a run that ends by itself keeps it |
+| `temp:NAME` | a scratch note with no file, titled `# NAME`. Stopping the run deletes it, as `temp` |
+| `note:NAME` | a note with no file, titled `# NAME`. A run never deletes it |
+| `file:NAME` | a linked note showing a Markdown file, titled `# NAME` with the file's name without `.md`. NAME is a name or a path: `~` is expanded, and a relative one starts in the folder of the note's own file when the note is linked, else in `whiteboard.output_dir`; `.md` is added when NAME does not end in it. A note on the board already linked to that file is used, otherwise the file is made if it is missing. A file a linked note cannot hold (too long, not text) refuses the run |
+| `path:PATH` | a file: `~` is expanded and a relative path starts in the run's working folder. It gets the output exactly as the program wrote it, with nothing cut, and no note shows it |
+
+A NAME or PATH with spaces goes in double quotes (`note:"build log"`); it cannot hold a `"`.
+`temp:` and `note:` names share one list per board: the block writes into the note on the board
+with no file whose first line is `# NAME` (the lowest id when there are several, never the block's
+own note), so blocks naming the same note share it, and the note is found again after another
+board was open or the daemon restarted. The title stays the note's first line, above a blank line
+and the entries: `>` replaces everything under it, `>>` drops the oldest entries under it, and a
+target whose text does not start with it gets it on top. A `temp` note has no title.
+
+A note a run makes goes to the right of the block's note, its top level with the note's top, and
+moves down below any annotation in the way (an earlier output note, a shape; not an arrow, and
+not a frame or shape around the block's note), with an arrow from the block's note;
+note and arrow are one undo step. It takes the block's note's style (plain or sticky), color and
+text size, and the arrow its color; its wrap width and height cap are those of `note --file`. A
+target note that already exists keeps its own look.
+
+Without a target the output is thrown away and the button's color is the only result. A fence
+with an unknown option, a `>` without a target, a target that is not one of the five above, a
+quote with no end, two targets, or `term` with a target is a mistake:
+the block gets no button, and `driftly run` names the mistake.
+
+The button sits in the top right corner of the block's panel, and stays at the top of the part
+you see when the note is scrolled. Only a block whose language has a runner, or whose code starts
+with a `#!` line, gets one. ▶ starts the block and ■ stops it. When a run ends the button turns
+green for exit code 0 and red for anything else (a failure, a stop, a program that could not
+start); the color lasts until the next run and is not saved. A block runs once at a time. A click
+with no modifier held presses the button, also while annotations are locked and while you type in
+the note (it then runs the block as typed, as `mod+alt+Return` does); while the board is hidden
+there are no buttons.
+
+Other ways to start a block:
+
+- `mod+alt+Return` (`driftly run`) runs the selected note's run block. While you type in a note it
+  runs the block the cursor is in, as typed, and typing goes on.
+- The actions menu of a single selected note has a row per run block: Run, Run in terminal (with
+  `whiteboard.terminal` set, for a block without `term` or a target) and Stop while it runs, each
+  named after the block's first line of code. The menu skips the `confirm` arming.
+- `driftly run ID:N` from a script.
+
+A linked note is read from its file before it runs. When the read changed the note, the click
+does nothing and `driftly run` asks to run it again, so what runs is always what was shown. A
+broken linked note refuses to run, with the reason, as it refuses typing.
+
+Output in a note: each run is an entry, a bold start time and the run's state (`running`, then
+`exit 0 after 1.2 s`, `signal 15 after 3.0 s`, `ended after 0.1 s` or `stopped after 4.0 s`) above
+a `text` code block
+of the output. Standard output and errors come in the order they were written; colors and other
+terminal codes are dropped, and a line a program rewrites with `\r` (a progress bar) keeps its
+last version. The entry updates up to four times a second, and the note stays scrolled to its end
+while a run writes into it. A note with no file keeps the last 4000 characters and a `file:` note
+the last 65536, its title included; with `>>` the oldest entries go first, a quarter of the room at a time. A run that
+cannot start leaves an entry that ends with the reason. Output is not an undo step, and undo does
+not bring back what a note held before. While you type in a note that a run writes into, it does
+not change. When typing ends without a change, the output catches up; when you changed the note,
+your text stays and the run stops writing into it (the run goes on, and the note no longer keeps
+to its end). A note that is deleted during a run is not made again until the block's next run.
+
+What runs it: the block's code is written to a file in `$XDG_RUNTIME_DIR/driftly/runs`, removed
+when the run ends. A `#!` first line wins and the file is run directly. Otherwise the language
+picks the program: `sh`, `bash`, `zsh`, `fish`, `python` or `py` (`python3`), `lua`, `node` or
+`js` (`node`), `ruby` or `rb` (`ruby`), `perl` or `pl` (`perl`). `whiteboard.runners` adds
+languages or replaces these. The program runs in the folder of the note's file when the note is
+linked, else in your home folder, with nothing on its standard input, and with these variables:
+
+| Variable | Holds |
+|---|---|
+| `DRIFTLY_NOTE` | the note's id |
+| `DRIFTLY_NOTE_FILE` | the note's file, when it is linked |
+| `DRIFTLY_BOARD` | the open board's name |
+| `DRIFTLY_FRAME`, `DRIFTLY_FRAME_NUMBER` | the title and number of the frame the note is in, when it is in one (the number only when the frame has one) |
+| `DRIFTLY_OUTPUT` | the target's path, for a `file:` or `path:` target |
+
+In a terminal (`term`, `--term` or Run in terminal) driftly starts `whiteboard.terminal.cmd` with
+`exec` after it, running the block through a small shell script that prints the exit code and
+waits for Enter. The button follows the program, not the terminal window, so it works with a
+terminal that hands its windows to one process; closing the terminal ends the run. Nothing is
+written to a target.
+
+A run stops on ■, `driftly stop` or the menu's Stop, and also when another board opens, when the
+daemon stops, and when its note or its block goes away (deleted, undone, cleared, or edited out of
+the note). Editing the code of a running block does not stop it, and adding or removing other
+blocks keeps a run, and its result, on its own block's button. Stopping sends SIGTERM to the
+program and everything it started, then SIGKILL 2 seconds later. A run stopped by a board switch
+or by the daemon stopping ends its output note's entry with `stopped after`, saved with the board
+and written to the note's file.
+
+Results are never desktop notifications. A click or key that cannot start a block (a broken note,
+no `whiteboard.terminal`) says why in one, as every bound command does.
+
 ## Key bindings
 
 `require("driftly.whiteboard")` in `driftly.lua` binds this set, all on `mod+alt`, and starts the
@@ -218,6 +338,7 @@ To move one key, `dl.unbind` it after the `require` and bind your own.
 |---|---|
 | `mod+alt+n` / `shift+n` | note / sticky note at the pointer |
 | `mod+alt+t` | type into the selected note, title or label |
+| `mod+alt+Return` | run the selected note's run block; while typing, the block the cursor is in |
 | `mod+alt+b` / `o` / `u` / `m` / `f` | box / ellipse / underline / highlighter pen / frame |
 | `mod+alt+shift+f` | frame around clicked windows |
 | `mod+alt+a` / `e` / `r` | arrow: straight / right-angle / curved |
@@ -520,16 +641,29 @@ dl.config({
       file_note_wrap = 560,
       file_note_max_height = 700,
     },
-    terminal = { "ghostty", "--working-directory={dir}" },
+    terminal = { cmd = { "ghostty", "--working-directory={dir}" }, exec = { "-e" } },
+    runners = { python = { "uv", "run" }, sh = {} },
+    output_dir = "~/notes/output",
   },
 })
 ```
 
 `defaults.file_note_wrap` and `defaults.file_note_max_height` are what a note made with
 `note --file` starts with (0 for none): 560 is about 60 characters and 700 about 30 lines at size
-`m`. `terminal` is the program and arguments the menu's Open terminal here runs, started in the
-note's folder with `{dir}` replaced by it; it has no default, and the entry is hidden while it is
-unset.
+`m`. A note a run block makes starts with them too.
+
+`terminal.cmd` is the program and arguments the menu's Open terminal here runs, started in the
+note's folder with `{dir}` replaced by it. `terminal.exec` is what goes after `cmd` to make the
+terminal run a command (`-e` for Ghostty, foot and most others), and run blocks in a terminal use
+both. It has no default; while `cmd` is unset, Open terminal here and Run in terminal are hidden
+and a `term` block refuses to run. `exec` without `cmd` is a mistake.
+
+`runners` maps a run block's language (any case) to the program and arguments that run its code,
+with the path of the code's file added last. It adds to the built-in languages or replaces one,
+and an empty list turns a language off, so its blocks lose their button unless they start with
+`#!`. `output_dir` is the
+folder where a run block's relative `file:` target starts when its note is not linked: an absolute path
+or one starting with `~`, by default `$XDG_DATA_HOME/driftly/output`. See "Run blocks".
 
 `code_theme` colors fenced code blocks, panel included. Darkest panel first:
 
@@ -567,6 +701,8 @@ renamed to `NAME.json.unreadable-TIMESTAMP`, never overwritten.
   and makes a linked note broken.
 - Linked files are found by the path they were linked with; two paths to one file are two links.
 - Nothing watches linked files; a change on disk shows at the next read.
+- A run block's program gets nothing on its standard input; one that asks questions needs
+  `term`. Output in a note is plain text, without colors.
 - Code is colored with syntect's bundled syntaxes; TypeScript, TOML, Kotlin and Swift are not among
   them. The eighteen bundled themes are the only choices; there is no theme file of your own.
 - Only tested on one output at scale 1.

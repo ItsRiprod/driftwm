@@ -1,4 +1,7 @@
+pub mod code;
 pub mod edit;
+pub mod fence;
+pub mod markdown;
 pub mod model;
 pub mod outline;
 pub mod patch;

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use driftly_core::edit;
 use driftly_core::model::{
-    Anchor, Color, Heads, Id, Item, Layer, NoteStyle, Point as CorePoint, Rect, Shape, Style,
-    bounds_of,
+    Anchor, Color, Heads, Id, Item, Layer, NoteStyle, Point as CorePoint, Rect, RunMark, Shape,
+    Style, bounds_of,
 };
 use driftly_core::outline::{self, Fill, Outline, Path};
 use driftly_core::protocol::PickMode;
@@ -533,11 +533,12 @@ impl<R: DriftRenderer> Painter<'_, R> {
         font_size: f64,
         look: Look,
         editing: bool,
+        runs: &[RunMark],
     ) -> Option<(MemoryRenderBuffer, Rect)> {
         let mut texts = self.texts.borrow_mut();
         let view = texts.view(id, text, typeset, font_size, self.text_scale, editing)?;
         let frame = view.frame()?;
-        Some((view.raster(look)?.clone(), frame))
+        Some((view.raster(look, runs)?.clone(), frame))
     }
 
     fn chip(
@@ -563,6 +564,7 @@ impl<R: DriftRenderer> Painter<'_, R> {
                 chip.font_size,
                 look,
                 true,
+                &[],
             )?;
             (buffer, frame.w, frame.h, LIVE_PAD)
         } else {
@@ -624,6 +626,7 @@ impl<R: DriftRenderer> Painter<'_, R> {
             item.style.font_size,
             look,
             editing,
+            &item.runs,
         )?;
         let rect = frame.translate(at[0], at[1]);
         if let Some(file) = file

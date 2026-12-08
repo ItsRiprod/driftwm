@@ -238,6 +238,110 @@ pub fn subscribe_windows(tx: Sender<Msg>) -> Result<(), String> {
 }
 
 #[cfg(test)]
+pub mod fake {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    use driftly_core::model::{Id, Item, Rect, Shape};
+    use driftly_core::protocol::{MAX_REQUEST, Request, Resolved, Response, Typed};
+    use serde_json::{Value, json};
+
+    use super::Compositor;
+
+    #[derive(Default)]
+    pub struct Held {
+        pub revision: u64,
+        pub items: Vec<Item>,
+        pub heard: Vec<&'static str>,
+        pub put: Vec<Id>,
+        pub typing: Option<Typed>,
+    }
+
+    impl Held {
+        fn answer(&mut self, request: Request) -> Result<Response, String> {
+            match request {
+                Request::Set { items } => {
+                    self.heard.push("set");
+                    self.items = items;
+                }
+                Request::Patch { base, patch } => {
+                    self.heard.push("patch");
+                    if base != self.revision {
+                        return Err("stale".into());
+                    }
+                    self.put = patch.put.iter().map(|item| item.id).collect();
+                    patch.apply(&mut self.items)?;
+                }
+                Request::Query => {
+                    let items = self.items.iter().map(resolved).collect();
+                    return Ok(Response::Items { items });
+                }
+                Request::Typing => {
+                    return Ok(Response::Typing {
+                        typing: self.typing.clone(),
+                    });
+                }
+                _ => return Ok(Response::Done),
+            }
+            self.revision += 1;
+            Ok(Response::Revision {
+                revision: self.revision,
+            })
+        }
+
+        pub fn local(&mut self, id: Id, shape: Shape) -> u64 {
+            let item = self.items.iter_mut().find(|item| item.id == id).unwrap();
+            item.shape = shape;
+            self.revision += 1;
+            self.revision
+        }
+    }
+
+    fn resolved(item: &Item) -> Resolved {
+        let bounds = match &item.shape {
+            Shape::Note { at, .. } => Rect::new(at[0], at[1], 200.0, 100.0),
+            shape => shape.bounds(),
+        };
+        Resolved {
+            id: item.id,
+            origin: None,
+            bounds: Some(bounds),
+            ends: None,
+            selected: false,
+        }
+    }
+
+    pub fn fake() -> (Compositor, Arc<Mutex<Held>>) {
+        let (daemon, server) = UnixStream::pair().unwrap();
+        let held = Arc::new(Mutex::new(Held::default()));
+        let shared = held.clone();
+        thread::spawn(move || {
+            let mut writer = server.try_clone().unwrap();
+            for line in BufReader::new(server).lines() {
+                let Ok(line) = line else {
+                    return;
+                };
+                if line.len() > MAX_REQUEST {
+                    return;
+                }
+                let value: Value = serde_json::from_str(&line).unwrap();
+                let request = serde_json::from_value(value["Annotate"].clone()).unwrap();
+                let reply = match shared.lock().unwrap().answer(request) {
+                    Ok(response) => json!({ "Ok": { "Annotations": response } }),
+                    Err(error) => json!({ "Err": error }),
+                };
+                if writer.write_all(format!("{reply}\n").as_bytes()).is_err() {
+                    return;
+                }
+            }
+        });
+        (Compositor::over(daemon).unwrap(), held)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

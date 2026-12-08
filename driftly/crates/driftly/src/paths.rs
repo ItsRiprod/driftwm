@@ -56,15 +56,19 @@ fn data_dir() -> PathBuf {
     xdg("XDG_DATA_HOME", ".local/share").join(NAME)
 }
 
-pub fn boards_dir() -> PathBuf {
+fn boards_dir() -> PathBuf {
     data_dir().join("boards")
 }
 
-pub fn saved_frames_dir() -> PathBuf {
+fn saved_frames_dir() -> PathBuf {
     data_dir().join("frames")
 }
 
-pub fn state_file() -> PathBuf {
+pub fn output_dir() -> PathBuf {
+    data_dir().join("output")
+}
+
+fn state_file() -> PathBuf {
     xdg("XDG_STATE_HOME", ".local/state")
         .join(NAME)
         .join("state.json")
@@ -92,6 +96,28 @@ pub fn control_socket() -> Result<PathBuf, String> {
     Ok(runtime_dir()?
         .join(NAME)
         .join(format!("ctl-{}.sock", display()?)))
+}
+
+fn runs_dir() -> Result<PathBuf, String> {
+    Ok(runtime_dir()?.join(NAME).join("runs"))
+}
+
+pub struct Places {
+    pub boards: PathBuf,
+    pub frames: PathBuf,
+    pub runs: PathBuf,
+    pub state: PathBuf,
+}
+
+impl Places {
+    pub fn user() -> Result<Self, String> {
+        Ok(Self {
+            boards: boards_dir(),
+            frames: saved_frames_dir(),
+            runs: runs_dir()?,
+            state: state_file(),
+        })
+    }
 }
 
 pub fn compositor_socket() -> Result<PathBuf, String> {

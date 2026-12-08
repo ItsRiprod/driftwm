@@ -43,7 +43,7 @@ calloop = { version = "0.14", features = ["signals"] }
 drm-ffi = "0.9"
 bytemuck = { version = "1.25", features = ["derive"] }
 cosmic-text = { version = "0.19.0", features = ["shape-run-cache"] }
-pulldown-cmark = { version = "0.13", default-features = false }
+pulldown-cmark.workspace = true
 driftly-core = { path = "driftly/crates/driftly-core" }
 driftly-config = { path = "driftly/crates/driftly-config" }
 serde_path_to_error = "0.1"
@@ -116,3 +116,4 @@ license = "GPL-3.0-or-later"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
+pulldown-cmark = { version = "0.13", default-features = false }

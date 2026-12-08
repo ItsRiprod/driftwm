@@ -284,7 +284,7 @@ pub fn valid_name(name: &str, noun: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_atomically(path: &Path, bytes: &[u8], durable: bool) -> std::io::Result<()> {
     let target = match std::fs::canonicalize(path) {
         Ok(target) => target,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
@@ -308,7 +308,10 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .open(&partial)?;
     let written = file
         .write_all(bytes)
-        .and_then(|()| file.sync_all())
+        .and_then(|()| match durable {
+            true => file.sync_all(),
+            false => Ok(()),
+        })
         .and_then(|()| match mode {
             Some(mode) => file.set_permissions(std::fs::Permissions::from_mode(mode)),
             None => Ok(()),
@@ -380,7 +383,7 @@ impl<T: Document> Store<T> {
         let fail = |e: std::io::Error| format!("cannot save {}: {e}", path.display());
         std::fs::create_dir_all(&self.dir).map_err(fail)?;
         let text = serde_json::to_string_pretty(document).map_err(|e| e.to_string())?;
-        write_atomically(&path, (text + "\n").as_bytes()).map_err(fail)
+        write_atomically(&path, (text + "\n").as_bytes(), true).map_err(fail)
     }
 
     pub fn list(&self) -> Vec<String> {

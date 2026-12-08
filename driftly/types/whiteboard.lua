@@ -55,11 +55,17 @@
 ---@class driftly.Whiteboard
 ---@field code_theme? driftly.CodeTheme Colors fenced code blocks, panel included (default "ocean_dark")
 ---@field defaults? driftly.WhiteboardDefaults What new marks, notes, arrows and frames start with
+---@field output_dir? string Folder where a run block's relative file: target starts when its note has no file; empty for $XDG_DATA_HOME/driftly/output, ~ is expanded (default "")
 ---@field palette? table<string, string> Color names to "#rrggbb" or "#rrggbbaa"; renames, overrides or adds entries
+---@field runners? table<string, string[]> Run block languages to the program and arguments that run the block's script, its path added last; adds to or overrides sh, bash, zsh, fish, python, lua, node, ruby and perl; an empty list turns a language off
 ---@field scale? number Multiplies every font, stroke and handle: 0.25 to 8 (default 1.0)
 ---@field sizes? table<string, number> Text size names to 6 to 100
----@field terminal? string[] The terminal a linked note's Open terminal here runs: the program, then its arguments, {dir} is the note's folder; unset hides the entry
+---@field terminal? driftly.WhiteboardTerminal The terminal for a linked note's Open terminal here and for run blocks in a terminal; unset hides both
 ---@field widths? table<string, number> Stroke width names to 0.5 to 64
+
+---@class driftly.WhiteboardTerminal
+---@field cmd? string[] The program, then its arguments; {dir} is the folder it opens in
+---@field exec? string[] Arguments after cmd that make the terminal run a command, like -e
 
 ---@class driftly.WhiteboardDefaults
 ---@field arrow? driftly.Color An arrow's color (default "blue")

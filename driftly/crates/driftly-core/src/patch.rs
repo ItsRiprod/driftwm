@@ -108,6 +108,8 @@ mod tests {
                 font_size: 16.0,
             },
             broken: false,
+            runs: Vec::new(),
+            tail: false,
         }
     }
 

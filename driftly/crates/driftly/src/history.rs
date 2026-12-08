@@ -84,14 +84,14 @@ impl History {
         self.mark
     }
 
-    pub fn retext(&mut self, file: &str, old: &str, new: &str) {
+    pub fn retext(&mut self, which: impl Fn(&Object) -> bool, new: &str) {
         for object in self
             .undo
             .iter_mut()
             .chain(self.redo.iter_mut())
             .flat_map(|step| step.objects.iter_mut())
         {
-            if object.shape.file() == Some(file) && object.shape.text() == Some(old) {
+            if which(object) && object.shape.text() != Some(new) {
                 let mut retexted = Object::clone(object);
                 retexted.shape.set_text(new.to_string());
                 *object = Arc::new(retexted);
@@ -362,7 +362,13 @@ mod tests {
             mark(3, None),
         ]);
         assert_ne!(history.mark(), before, "a step moves the mark");
-        history.retext("/notes/plan.md", "cached", "from disk");
+        history.retext(
+            |object| {
+                object.shape.file() == Some("/notes/plan.md")
+                    && object.shape.text() == Some("cached")
+            },
+            "from disk",
+        );
         let (objects, _) = history.undo(&[], |_| Ok(Vec::new())).unwrap();
         let texts: Vec<Option<&str>> = objects.iter().map(|object| object.shape.text()).collect();
         assert_eq!(texts, [Some("from disk"), Some("typed by hand"), None]);

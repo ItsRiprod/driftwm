@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use cosmic_text::{
     Action, Attrs, AttrsList, Buffer, BufferLine, Color, Cursor, Edit, Editor, Family, FontSystem,
     LayoutGlyph, LayoutLine, LayoutRun, LineEnding, LineIter, Metrics, Motion, PhysicalGlyph,
     Renderer, Scroll, Selection, Shaping, Style as Slant, SwashCache, UnderlineStyle, Weight,
 };
-use driftly_core::model::{Id, MAX_NOTE, Rect, Shape};
+use driftly_core::markdown::Lines;
+use driftly_core::model::{Id, MAX_NOTE, Rect, RunMark, Shape};
 use driftly_core::protocol::CodeTheme;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
@@ -17,7 +19,7 @@ use super::code::{self, TAB_WIDTH};
 use super::highlight::{self, Cache};
 use super::lists;
 use super::markdown::{self, Panel, Tone};
-use super::marks::{self, Target};
+use super::marks::{self, Button, Target};
 use super::rewrite::{Position, Rewrite};
 
 const PAD: f64 = 5.0;
@@ -155,6 +157,18 @@ fn reach(buffer: &Buffer, panel: &Panel, inset: f32) -> Option<(f32, f32, f32)> 
             run.line_top + run.line_height
         });
     Some((left, first.line_top, bottom))
+}
+
+fn buttons(buffer: &Buffer, panels: &[Panel], right: f32, inset: f32) -> Vec<Button> {
+    let size = buffer.metrics().font_size;
+    panels
+        .iter()
+        .filter_map(|panel| {
+            let block = panel.run?;
+            let (_, top, bottom) = reach(buffer, panel, inset)?;
+            Some(Button::pinned(block, right + inset, top, bottom, size))
+        })
+        .collect()
 }
 
 fn hung(rows: &[LayoutLine], column: usize, width: Option<f32>) -> f32 {
@@ -446,10 +460,16 @@ pub fn key_for(modifiers: &ModifiersState, sym: Keysym) -> Option<Key> {
     }
 }
 
-type Source = (String, u32, i32, TextKind, CodeTheme, bool);
+type Source = (u64, u32, i32, TextKind, CodeTheme, bool, u64);
+
+fn stamp(text: &str) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
 
 fn same_but_text(a: &Source, b: &Source) -> bool {
-    (a.1, a.2, a.3, a.4, a.5) == (b.1, b.2, b.3, b.4, b.5)
+    (a.1, a.2, a.3, a.4, a.5, a.6) == (b.1, b.2, b.3, b.4, b.5, b.6)
 }
 
 pub struct TextView {
@@ -457,6 +477,7 @@ pub struct TextView {
     source: Source,
     kind: TextKind,
     theme: CodeTheme,
+    runners: Rc<[String]>,
     scale: i32,
     revealed: Option<usize>,
     open: bool,
@@ -503,10 +524,10 @@ pub(super) fn blend(
 }
 
 impl TextView {
-    fn new(source: Source) -> Option<Self> {
-        let (text, font_bits, scale, kind, theme, _) = &source;
+    fn new(text: &str, source: Source, runners: Rc<[String]>) -> Option<Self> {
+        let (_, font_bits, scale, kind, theme, _, _) = source;
         let mut view = driftwm::text::with_text_engine(|fs, _| {
-            let size = f32::from_bits(*font_bits) * *scale as f32;
+            let size = f32::from_bits(font_bits) * scale as f32;
             let mut buffer = Buffer::new(fs, line_metrics(size));
             buffer.set_size(None, None);
             buffer.set_tab_width(TAB_WIDTH);
@@ -520,10 +541,11 @@ impl TextView {
             editor.action(fs, Action::Motion(Motion::BufferEnd));
             Self {
                 editor,
-                kind: *kind,
-                theme: *theme,
-                scale: *scale,
-                source: source.clone(),
+                kind,
+                theme,
+                runners,
+                scale,
+                source,
                 revealed: None,
                 open: false,
                 fit: Fit::default(),
@@ -836,6 +858,7 @@ impl TextView {
             &self.text(),
             self.revealed,
             self.theme,
+            &self.runners,
             &mut self.highlights,
         );
         let mut lines = formatted.lines.into_iter();
@@ -879,6 +902,13 @@ impl TextView {
                 .collect::<Vec<_>>()
                 .join("\n")
         })
+    }
+
+    pub fn typed(&self) -> (String, usize) {
+        let text = self.text();
+        let cursor = self.editor.cursor();
+        let offset = Lines::of(&text).starts[cursor.line] + cursor.index;
+        (text, offset)
     }
 
     fn restructure(&mut self, key: Key, room: usize) -> Option<Rewrite> {
@@ -972,8 +1002,8 @@ impl TextView {
         });
     }
 
-    fn retext(&mut self, source: Source) {
-        self.splice(&source.0);
+    fn retext(&mut self, text: &str, source: Source) {
+        self.splice(text);
         let cursor = self.editor.cursor();
         let kept = self.editor.with_buffer(|buffer| {
             let line = cursor.line.min(buffer.lines.len() - 1);
@@ -1001,6 +1031,25 @@ impl TextView {
                 .find(|mark| mark.hit(x, y))
                 .and_then(|mark| mark.task())
         })
+    }
+
+    pub fn run_at(&mut self, x: f64, y: f64) -> Option<usize> {
+        let scale = f64::from(self.scale);
+        let pad = self.margin();
+        let (x, y) = (((x - pad) * scale) as f32, ((y - pad) * scale) as f32);
+        self.lay_out()?;
+        let (right, inset) = (self.right(), (PANEL_INSET * scale) as f32);
+        self.editor.with_buffer(|buffer| {
+            buttons(buffer, &self.panels, right, inset)
+                .iter()
+                .find(|button| button.hit(x, y))
+                .map(|button| button.block)
+        })
+    }
+
+    fn follow_end(&mut self) {
+        self.bottom = true;
+        self.laid = false;
     }
 
     pub fn toggle_task_at(&mut self, x: f64, y: f64) -> bool {
@@ -1127,20 +1176,21 @@ impl TextView {
         Some(Rect::new(-outset, -outset, width, self.capped(height)))
     }
 
-    pub fn raster(&mut self, look: Look) -> Option<&MemoryRenderBuffer> {
+    pub fn raster(&mut self, look: Look, runs: &[RunMark]) -> Option<&MemoryRenderBuffer> {
         self.stand_on(Ground::of(&look));
         let (width, full) = self.extent()?;
         let height = self.capped(full);
         let mut hasher = std::hash::DefaultHasher::new();
-        self.text().hash(&mut hasher);
+        self.source.0.hash(&mut hasher);
         format!(
-            "{:?}{:?}{:?}{}{}{}",
+            "{:?}{:?}{:?}{}{}{}{:?}",
             self.editor.cursor(),
             self.editor.selection(),
             self.fit,
             self.open,
             self.offset,
-            self.limit()
+            self.limit(),
+            runs
         )
         .hash(&mut hasher);
         look.hash(&mut hasher);
@@ -1254,6 +1304,22 @@ impl TextView {
                     below,
                 );
             }
+            let mut target = Target {
+                pixels: &mut pixels,
+                width,
+                height,
+                pad,
+            };
+            let colors = (highlight::foreground(theme), highlight::background(theme));
+            editor.with_buffer(|buffer| {
+                for button in buttons(buffer, panels, right, inset) {
+                    let state = runs
+                        .iter()
+                        .find(|run| run.block == button.block)
+                        .map(|run| run.state);
+                    button.draw(&mut target, state, colors, look.dim);
+                }
+            });
             MemoryRenderBuffer::from_slice(
                 &pixels,
                 Fourcc::Abgr8888,
@@ -1272,7 +1338,11 @@ impl TextView {
 #[derive(Default)]
 pub struct Texts {
     pub theme: CodeTheme,
+    runners: Rc<[String]>,
+    runners_stamp: u64,
     views: HashMap<Id, TextView>,
+    stamps: HashMap<Id, u64>,
+    tails: HashMap<Id, bool>,
 }
 
 impl Texts {
@@ -1285,13 +1355,15 @@ impl Texts {
         scale: i32,
         editing: bool,
     ) -> Option<&mut TextView> {
+        let stamp = *self.stamps.entry(id).or_insert_with(|| stamp(text));
         let source = (
-            text.to_string(),
+            stamp,
             (font_size as f32).to_bits(),
             scale,
             typeset.kind,
             self.theme,
             highlight::ready(),
+            self.runners_stamp,
         );
         let known = self
             .views
@@ -1300,14 +1372,20 @@ impl Texts {
         match known {
             Some((true, _)) => {}
             Some(_) if editing => {}
-            Some((false, true)) => self.views.get_mut(&id)?.retext(source),
+            Some((false, true)) => self.views.get_mut(&id)?.retext(text, source),
             _ => {
                 let scroll = self
                     .views
                     .get(&id)
                     .map_or((0.0, false), |view| (view.offset, view.bottom));
-                let mut view = TextView::new(source)?;
+                let mut view = TextView::new(text, source, Rc::clone(&self.runners))?;
                 (view.offset, view.bottom) = scroll;
+                if let Some(writing) = self.tails.get(&id).copied() {
+                    view.follow_end();
+                    if !writing {
+                        self.tails.remove(&id);
+                    }
+                }
                 self.views.insert(id, view);
             }
         }
@@ -1321,8 +1399,44 @@ impl Texts {
         self.views.get_mut(&id)
     }
 
+    pub fn runners(&self) -> &[String] {
+        &self.runners
+    }
+
+    pub fn set_runners(&mut self, runners: Vec<String>) -> bool {
+        if *self.runners == *runners {
+            return false;
+        }
+        self.runners_stamp = stamp(&runners.join("\n"));
+        self.runners = runners.into();
+        true
+    }
+
+    pub fn arrived(&mut self, id: Id, tail: bool) {
+        self.stamps.remove(&id);
+        let view = self.views.get_mut(&id);
+        match (tail, view) {
+            (true, view) => {
+                self.tails.insert(id, true);
+                if let Some(view) = view {
+                    view.follow_end();
+                }
+            }
+            (false, Some(_)) => {
+                self.tails.remove(&id);
+            }
+            (false, None) => {
+                if let Some(writing) = self.tails.get_mut(&id) {
+                    *writing = false;
+                }
+            }
+        }
+    }
+
     pub fn retain(&mut self, keep: impl Fn(Id) -> bool) {
         self.views.retain(|id, _| keep(*id));
+        self.stamps.retain(|id, _| keep(*id));
+        self.tails.retain(|id, _| keep(*id));
     }
 }
 
@@ -1351,6 +1465,7 @@ mod tests {
             fit: Fit::default(),
         };
         let shown = |texts: &mut Texts, text: &str| {
+            texts.arrived(1, false);
             let view = texts.view(1, text, &typeset, 16.0, 1, false).unwrap();
             let fresh = unshaped(view);
             view.extent();
@@ -1368,5 +1483,39 @@ mod tests {
         assert_eq!(shown(&mut texts, &grown), [13, 14]);
         let shrunk = grown.replace("row 3\nrow 4\n", "");
         assert_eq!(shown(&mut texts, &shrunk), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn the_text_cache_key_changes_with_the_text_but_copies_nothing() {
+        crate::tests::fonts();
+        let mut texts = Texts::default();
+        let typeset = Typeset {
+            kind: TextKind::Markdown,
+            fit: Fit::default(),
+        };
+        let look = Look {
+            color: [255; 4],
+            backing: None,
+            cursor: false,
+            dim: false,
+        };
+        let drawn = |texts: &mut Texts, text: &str| {
+            let view = texts.view(1, text, &typeset, 16.0, 1, false).unwrap();
+            view.raster(look, &[]).unwrap();
+            (view.text(), view.drawn.unwrap())
+        };
+        let (shown, first) = drawn(&mut texts, "one");
+        assert_eq!(shown, "one");
+        assert_eq!(
+            drawn(&mut texts, "two"),
+            ("one".to_string(), first),
+            "a draw reads the stamp taken when the text arrived, never the text"
+        );
+        texts.arrived(1, false);
+        let (shown, second) = drawn(&mut texts, "two");
+        assert_eq!(shown, "two");
+        assert_ne!(first, second);
+        let source = &texts.get_mut(1).unwrap().source;
+        assert_eq!(source.0, stamp("two"));
     }
 }

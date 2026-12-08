@@ -1,9 +1,10 @@
 use std::ops::Range;
 
+use driftly_core::markdown::{Lines, parse};
 use pulldown_cmark::{Event, Tag, TagEnd};
 
-use super::markdown::{marker, parse};
-use super::rewrite::{Lines, Position, Rewrite, Shift, applied, blank, leading, shifted};
+use super::markdown::marker;
+use super::rewrite::{Position, Rewrite, Shift, applied, blank, leading, shifted};
 
 struct Item {
     start: usize,

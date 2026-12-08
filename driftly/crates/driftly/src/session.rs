@@ -1,7 +1,9 @@
 mod actions;
 mod links;
+mod runs;
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
 use driftly_core::model::{
@@ -9,7 +11,7 @@ use driftly_core::model::{
     SLOTS, Shape, Style,
 };
 use driftly_core::protocol::{
-    Change, Event, Menu, Pick, PickMode, Picked, Request, Response, SelectMode, WindowRef,
+    Change, Event, Menu, Pick, PickMode, Picked, Request, Resolved, Response, SelectMode, WindowRef,
 };
 use driftly_core::tiling::{self, Direction};
 use driftly_core::tools::Tool;
@@ -26,6 +28,7 @@ use crate::config::Config;
 use crate::daemon::{Msg, Responder};
 use crate::frame::{self, Frame, View};
 use crate::history::{History, Placeholder};
+use crate::paths::Places;
 use crate::published::Published;
 use crate::snapshot::{self, Resolution};
 
@@ -110,6 +113,8 @@ pub struct Session {
     actions: Option<(u64, Vec<Command>)>,
     typing: Option<Id>,
     files: links::Files,
+    runs: runs::Ledger,
+    state: PathBuf,
     next_token: u64,
     windows: Vec<WindowInfo>,
     dirty: bool,
@@ -363,24 +368,42 @@ impl Session {
         tx: Sender<Msg>,
     ) -> Result<Self, String> {
         let mut compositor = Compositor::connect()?;
-        let saved: Saved = std::fs::read_to_string(crate::paths::state_file())
+        let places = Places::user()?;
+        let saved: Saved = std::fs::read_to_string(&places.state)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
         let name = saved
             .board
+            .clone()
             .filter(|name| valid_name(name, "board").is_ok())
             .unwrap_or_else(|| DEFAULT_BOARD.to_string());
-        let chosen_scale = saved.scale.filter(|scale| (0.25..=8.0).contains(scale));
         let mirrored = bookmarks(&mut compositor)?;
-        let mut session = Self {
+        let mut session = Self::new(config, config_error, tx, compositor, places, saved);
+        session.mirrored = mirrored;
+        session.present(session.scale())?;
+        session.open(&name);
+        session.sync()?;
+        Ok(session)
+    }
+
+    fn new(
+        config: Config,
+        config_error: Option<String>,
+        tx: Sender<Msg>,
+        compositor: Compositor,
+        places: Places,
+        saved: Saved,
+    ) -> Self {
+        let chosen_scale = saved.scale.filter(|scale| (0.25..=8.0).contains(scale));
+        Self {
             config,
             config_error,
             warnings: Vec::new(),
             compositor,
             published: Published::default(),
-            store: Store::new(crate::paths::boards_dir()),
-            saved: Store::new(crate::paths::saved_frames_dir()),
+            store: Store::new(places.boards),
+            saved: Store::new(places.frames),
             board: Board::default(),
             name: String::new(),
             selection: Vec::new(),
@@ -390,6 +413,8 @@ impl Session {
             naming: None,
             actions: None,
             typing: None,
+            runs: runs::Ledger::new(crate::runs::Runs::new(places.runs, tx.clone())),
+            state: places.state,
             files: links::Files::new(tx, saved.unsaved),
             next_token: 1,
             windows: Vec::new(),
@@ -400,13 +425,9 @@ impl Session {
             hide: false,
             laser: false,
             jumps: HashMap::new(),
-            mirrored,
+            mirrored: [None; SLOTS as usize],
             quit: false,
-        };
-        session.present(session.scale())?;
-        session.open(&name);
-        session.sync()?;
-        Ok(session)
+        }
     }
 
     fn scale(&self) -> f64 {
@@ -417,6 +438,7 @@ impl Session {
         self.compositor.request(&Request::Ui {
             scale,
             code_theme: self.config.code_theme,
+            runners: crate::runs::languages(&self.config.runners),
         })?;
         let defaults = &self.config.defaults;
         self.compositor.request(&Request::Tiling {
@@ -457,7 +479,7 @@ impl Session {
     }
 
     fn remember(&mut self) {
-        let path = crate::paths::state_file();
+        let path = self.state.clone();
         let saved = Saved {
             board: Some(self.name.clone()),
             scale: self.chosen_scale,
@@ -550,13 +572,18 @@ impl Session {
                     .clamp(6.0, 200.0),
             },
             broken: self.files.broken(&object.shape).is_some(),
+            runs: self.runs.marks(object.id),
+            tail: self.runs.tail(object.id),
         })
     }
 
     fn sync(&mut self) -> Result<(), String> {
         let board = &self.board;
         self.typing = self.typing.filter(|id| board.object(*id).is_some());
-        self.reconcile_links();
+        if self.runs.watching() {
+            self.follow_blocks();
+        }
+        self.reconcile_links(None);
         let items: Vec<Item> = self
             .board
             .objects
@@ -577,6 +604,18 @@ impl Session {
         self.compositor.request(&Request::Select { ids: shown })?;
         self.mirror();
         Ok(())
+    }
+
+    fn publish_only(&mut self, ids: &[Id]) -> Result<(), String> {
+        let items = ids
+            .iter()
+            .filter_map(|id| self.board.object(*id))
+            .filter_map(|object| self.item(object))
+            .collect();
+        match self.published.publish_only(&mut self.compositor, items)? {
+            true => Ok(()),
+            false => self.sync(),
+        }
     }
 
     fn mirror(&mut self) {
@@ -692,9 +731,7 @@ impl Session {
         if !ids.iter().any(|id| attached(&self.board, id)) {
             return Ok(vec![[0.0, 0.0]; ids.len()]);
         }
-        let Response::Items { items } = self.compositor.request(&Request::Query)? else {
-            return Err("bad reply from driftwm".into());
-        };
+        let items = self.query()?;
         ids.iter()
             .map(|id| {
                 if !attached(&self.board, id) {
@@ -1171,9 +1208,7 @@ impl Session {
     }
 
     fn shown_bounds(&mut self, wanted: Option<&[Id]>) -> Result<Rect, String> {
-        let Response::Items { items } = self.compositor.request(&Request::Query)? else {
-            return Err("bad reply from driftwm".into());
-        };
+        let items = self.query()?;
         items
             .iter()
             .filter(|item| wanted.is_none_or(|ids| ids.contains(&item.id)))
@@ -1570,6 +1605,7 @@ impl Session {
 
     fn switch(&mut self, name: &str) -> Result<Value, String> {
         self.dirty |= !self.store.exists(&self.name) && !self.board.objects.is_empty();
+        self.leave_runs();
         self.save();
         self.open(name);
         self.remember();
@@ -1640,7 +1676,9 @@ impl Session {
             }
             Command::Mark(args) => self.mark(args, reply.clone()),
             Command::Arrow(args) => self.arrow(args, reply.clone()),
-            Command::Note(args) if args.file.is_some() => self.note_file(args, reply),
+            Command::Note(args) if args.file.is_some() => {
+                self.note_file(args, links::Placed::Reply(reply.clone()))
+            }
             Command::Note(args) => self.note(args).map(Some),
             Command::Edit { target } => {
                 let id = self.single(target, "edit")?;
@@ -1748,6 +1786,9 @@ impl Session {
                 Ok(Some(json!({ "scale": scale })))
             }
             Command::Board { action } => self.board_command(action).map(Some),
+            Command::Run { block, term, yes } => self.run_command(block, term, yes, reply),
+            Command::Stop { block, all } => self.stop_command(block, all).map(Some),
+            Command::Runs => Ok(Some(self.runs_list())),
         }
     }
 
@@ -1988,9 +2029,7 @@ impl Session {
                 resolution.frames.insert(id, rect);
             }
         }
-        let Response::Items { items } = self.compositor.request(&Request::Query)? else {
-            return Err("bad reply from driftwm".into());
-        };
+        let items = self.query()?;
         for item in items {
             if let Some(bounds) = item.bounds {
                 resolution.bounds.insert(item.id, bounds);
@@ -2543,10 +2582,19 @@ impl Session {
         value.map(Some)
     }
 
+    fn query(&mut self) -> Result<Vec<Resolved>, String> {
+        match self.compositor.request(&Request::Query)? {
+            Response::Items { items } => Ok(items),
+            _ => Err("bad reply from driftwm".into()),
+        }
+    }
+
     fn bounds(&mut self, id: Id) -> Result<Rect, String> {
-        let Response::Items { items } = self.compositor.request(&Request::Query)? else {
-            return Err("bad reply from driftwm".into());
-        };
+        let items = self.query()?;
+        self.bounds_in(&items, id)
+    }
+
+    fn bounds_in(&self, items: &[Resolved], id: Id) -> Result<Rect, String> {
         let half = self
             .board
             .object(id)
@@ -2595,6 +2643,7 @@ impl Session {
             Event::Clicked { id } => self.clicked(id),
             Event::EditWanted { id } => self.begin_edit(id, Responder::Notify).map(drop),
             Event::ToggleWanted { id, line, index } => self.toggle(id, line, index),
+            Event::RunWanted { id, block } => self.run_wanted(id, block),
             Event::Context { id, at } => self
                 .clicked(id)
                 .and_then(|()| self.open_actions(Rect::new(at[0], at[1], 0.0, 0.0)))
@@ -2615,7 +2664,11 @@ impl Session {
             Event::Edited { id, text, revision } => {
                 self.published.edited(id, &text, revision);
                 self.typing = self.typing.filter(|typing| *typing != id);
-                self.edited(id, text)
+                let changed = self.board.object(id).and_then(|object| object.shape.text())
+                    != Some(text.as_str());
+                let edited = self.edited(id, text);
+                self.typed_out(id, changed);
+                edited
             }
             Event::Workspace { name } => self.workspace(&name),
             Event::ConfigReloaded => self.reload_config(),
@@ -2689,7 +2742,11 @@ impl Session {
         if selected.is_empty() {
             return Err("nothing is selected".into());
         }
-        let (rows, commands) = actions::build(&selected, &self.config);
+        let running = match &selected[..] {
+            [only] => self.runs.running_blocks(only.id),
+            _ => Vec::new(),
+        };
+        let (rows, commands) = actions::build(&selected, &self.config, &running);
         let token = self.next_token;
         self.next_token += 1;
         self.compositor.request(&Request::Menu {
@@ -2750,7 +2807,13 @@ impl Session {
         }
     }
 
+    pub fn running(&self) -> bool {
+        self.runs.busy()
+    }
+
     pub fn shutdown(&mut self) {
+        self.runs.closing = true;
+        self.leave_runs();
         if let Some(pending) = self.pending.take() {
             respond(&pending.reply, Err("the daemon is stopping".into()));
             let _ = self.compositor.request(&Request::CancelPick);

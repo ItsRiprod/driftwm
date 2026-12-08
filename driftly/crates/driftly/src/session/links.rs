@@ -6,6 +6,7 @@ use driftly_core::model::{Id, Shape};
 use driftly_core::protocol::{Request, Response};
 use serde_json::{Value, json};
 
+use super::runs::{Launch, Wanted, answer_run};
 use super::{Session, respond};
 use crate::board::Object;
 use crate::command::{NoteArgs, OpenPlace, Target};
@@ -15,13 +16,19 @@ use crate::linked::{self, Links, Outcome};
 const EDIT_WAIT: Duration = Duration::from_secs(1);
 const REPLY_WAIT: Duration = Duration::from_secs(5);
 
+pub(super) enum Placed {
+    Reply(Responder),
+    Output(Box<Launch>),
+}
+
 enum Then {
     Nothing,
     Reply(Vec<Id>, Responder),
     Edit(Id, Responder),
     Toggle(Id, usize, usize),
+    Run(Wanted, Option<Responder>),
     Link(Id, String, Responder),
-    Place(Box<NoteArgs>, Responder),
+    Place(Box<NoteArgs>, Placed),
 }
 
 struct Waiter {
@@ -124,10 +131,17 @@ fn reconcile(
     objects: &mut [Object],
     links: &mut Links,
     typing: Option<Id>,
+    ids: Option<&[Id]>,
+    quick: &[String],
 ) -> (Vec<linked::Job>, bool) {
     let mut jobs = Vec::new();
     let mut changed = false;
-    for path in linked_paths(objects.iter()) {
+    let paths = linked_paths(
+        objects
+            .iter()
+            .filter(|object| ids.is_none_or(|ids| ids.contains(&object.id))),
+    );
+    for path in paths {
         if links.unusable(&path) {
             continue;
         }
@@ -148,7 +162,7 @@ fn reconcile(
         let Some(new) = texts.into_iter().find(|text| *text != known) else {
             continue;
         };
-        jobs.extend(links.write(&path, new.clone()));
+        jobs.extend(links.write(&path, new.clone(), !quick.contains(&path)));
         for object in objects.iter_mut().filter(|object| on_path(object)) {
             if object.shape.text() != Some(new.as_str()) {
                 object.shape.set_text(new.clone());
@@ -246,11 +260,14 @@ impl Session {
             .waiters
             .iter()
             .filter_map(|waiter| waiter.deadline)
+            .chain(self.runs.due())
             .map(|deadline| deadline.saturating_duration_since(now))
             .fold(longest, Duration::min)
     }
 
     pub fn expire(&mut self, now: Instant) {
+        self.runs.stop_due(now);
+        self.disarm_due(now);
         while let Some(index) = self
             .files
             .waiters
@@ -303,8 +320,12 @@ impl Session {
         for waiter in std::mem::take(&mut self.files.waiters) {
             match waiter.then {
                 Then::Reply(..) => self.answer(waiter),
-                Then::Edit(_, reply) | Then::Link(_, _, reply) | Then::Place(_, reply) => {
-                    respond(&reply, Err(reason.into()))
+                Then::Edit(_, reply)
+                | Then::Link(_, _, reply)
+                | Then::Place(_, Placed::Reply(reply)) => respond(&reply, Err(reason.into())),
+                Then::Run(_, reply) => answer_run(reply.as_ref(), Err(reason.into())),
+                Then::Place(_, Placed::Output(launch)) => {
+                    answer_run(launch.reply(), Err(reason.into()))
                 }
                 Then::Toggle(..) | Then::Nothing => {}
             }
@@ -344,10 +365,16 @@ impl Session {
         self.join_links(&relinked);
     }
 
-    pub(super) fn reconcile_links(&mut self) {
+    pub(super) fn reconcile_links(&mut self, ids: Option<&[Id]>) {
         let unsaved = self.files.links.unsaved();
-        let (jobs, changed) =
-            reconcile(&mut self.board.objects, &mut self.files.links, self.typing);
+        let quick = self.runs.quick();
+        let (jobs, changed) = reconcile(
+            &mut self.board.objects,
+            &mut self.files.links,
+            self.typing,
+            ids,
+            &quick,
+        );
         for job in jobs {
             self.spawn(Some(job));
         }
@@ -424,6 +451,39 @@ impl Session {
         }
     }
 
+    pub(super) fn run_block(
+        &mut self,
+        wanted: Wanted,
+        reply: Option<Responder>,
+    ) -> Result<Option<Value>, String> {
+        match self
+            .board
+            .object(wanted.id)
+            .and_then(|object| object.shape.file())
+        {
+            Some(path) => {
+                let paths = vec![path.to_string()];
+                self.wait_for(paths, Then::Run(wanted, reply), true, Some(EDIT_WAIT));
+                Ok(None)
+            }
+            None => self.start_block(wanted, None, reply),
+        }
+    }
+
+    pub(super) fn refuse_broken(&self, id: Id, doing: &str) -> Result<(), String> {
+        refuse(&self.files.links, &self.board.objects, id, doing)
+    }
+
+    pub(super) fn unusable_file(&self, path: &str) -> Option<String> {
+        self.files.links.unusable(path).then(|| {
+            self.files
+                .links
+                .broken(path)
+                .unwrap_or_default()
+                .to_string()
+        })
+    }
+
     fn apply_toggle(&mut self, id: Id, line: usize, index: usize) -> Result<(), String> {
         let Some(text) = self
             .board
@@ -443,7 +503,7 @@ impl Session {
     pub(super) fn note_file(
         &mut self,
         mut args: NoteArgs,
-        reply: &Responder,
+        placed: Placed,
     ) -> Result<Option<Value>, String> {
         let path = args.file.clone().unwrap_or_default();
         driftly_core::model::valid_file(&path)?;
@@ -455,7 +515,7 @@ impl Session {
             args.at = Some(at);
             args.window = args.window.or(window.map(|window| window.id));
         }
-        let then = Then::Place(Box::new(args), reply.clone());
+        let then = Then::Place(Box::new(args), placed);
         self.wait_for(vec![path], then, true, Some(REPLY_WAIT));
         Ok(None)
     }
@@ -578,7 +638,12 @@ impl Session {
         if place == OpenPlace::Terminal && self.config.terminal.is_none() {
             return Err("set whiteboard.terminal to open a terminal".into());
         }
-        crate::desktop::open(place, path, self.config.terminal.clone(), reply.clone());
+        let terminal = self
+            .config
+            .terminal
+            .as_ref()
+            .map(|terminal| terminal.cmd.clone());
+        crate::desktop::open(place, path, terminal, reply.clone());
         Ok(None)
     }
 
@@ -649,7 +714,12 @@ impl Session {
             }
             Policy::Retext => {
                 for (_, old) in &stale {
-                    self.history.retext(path, old, text);
+                    self.history.retext(
+                        |object| {
+                            object.shape.file() == Some(path) && object.shape.text() == Some(old)
+                        },
+                        text,
+                    );
                 }
             }
             Policy::Fresh => self.checkpoint(),
@@ -717,6 +787,21 @@ impl Session {
                 }
             }
             Then::Toggle(..) => Ok(()),
+            Then::Run(wanted, reply) if !waiter.changed.contains(&wanted.id) => {
+                let launched = refuse(&self.files.links, &self.board.objects, wanted.id, "run it")
+                    .and_then(|()| self.start_block(wanted, None, reply.clone()));
+                answer_run(reply.as_ref(), launched);
+                Ok(())
+            }
+            Then::Run(_, reply) => {
+                if let Some(reply) = reply {
+                    respond(
+                        &reply,
+                        Err("the note changed on disk before it ran; run it again".into()),
+                    );
+                }
+                Ok(())
+            }
             Then::Link(id, path, reply) => {
                 let linked = match (pending(&path), failed(&path, &self.files.links)) {
                     (true, _) => Err(format!("{path} did not answer in time")),
@@ -726,7 +811,8 @@ impl Session {
                 respond(&reply, linked);
                 Ok(())
             }
-            Then::Place(mut args, reply) => {
+            Then::Place(mut args, then) => {
+                let selected = self.selection.clone();
                 let path = args.file.clone().unwrap_or_default();
                 let placed = match (pending(&path), failed(&path, &self.files.links)) {
                     (true, _) => Err(format!("{path} did not answer in time")),
@@ -740,10 +826,20 @@ impl Session {
                                 .to_string(),
                         );
                         self.note(*args)
-                            .map(|value| json!({ "id": value["id"], "file": path }))
                     }
                 };
-                respond(&reply, placed);
+                match then {
+                    Placed::Reply(reply) => respond(
+                        &reply,
+                        placed.map(|value| json!({ "id": value["id"], "file": path })),
+                    ),
+                    Placed::Output(launch) => {
+                        let reply = launch.reply().cloned();
+                        let started =
+                            placed.and_then(|value| self.output_placed(*launch, &value, selected));
+                        answer_run(reply.as_ref(), started);
+                    }
+                }
                 Ok(())
             }
         };
@@ -874,7 +970,7 @@ mod tests {
         let mut objects = vec![note(1, "copy", Some(PLAN))];
         let mut links = Links::default();
         assert_eq!(
-            reconcile(&mut objects, &mut links, None),
+            reconcile(&mut objects, &mut links, None, None, &[]),
             (Vec::new(), false)
         );
         assert_eq!(links.known(PLAN), Some("copy"));
@@ -889,14 +985,14 @@ mod tests {
         ];
         let mut links = Links::default();
         links.adopt(PLAN, "old");
-        let (jobs, changed) = reconcile(&mut objects, &mut links, None);
+        let (jobs, changed) = reconcile(&mut objects, &mut links, None, None, &[]);
         assert!(changed);
         assert!(
             matches!(&jobs[..], [Job::Write { path, text, .. }] if path == PLAN && text == "typed")
         );
         assert_eq!(texts(&objects), ["typed", "typed", "old"]);
         assert_eq!(
-            reconcile(&mut objects, &mut links, None),
+            reconcile(&mut objects, &mut links, None, None, &[]),
             (Vec::new(), false)
         );
     }
@@ -910,7 +1006,7 @@ mod tests {
         let mut links = Links::default();
         links.adopt(PLAN, "old");
         assert_eq!(
-            reconcile(&mut objects, &mut links, Some(1)),
+            reconcile(&mut objects, &mut links, Some(1), None, &[]),
             (Vec::new(), false)
         );
         assert_eq!(
@@ -927,7 +1023,7 @@ mod tests {
         let mut objects = vec![note(1, "old", Some(&path)), note(2, "old", Some(&path))];
         objects[0].shape.set_text("typed before the refresh".into());
         assert_eq!(
-            reconcile(&mut objects, &mut links, None),
+            reconcile(&mut objects, &mut links, None, None, &[]),
             (Vec::new(), false)
         );
         assert_eq!(texts(&objects), ["typed before the refresh", "old"]);
@@ -968,7 +1064,7 @@ mod tests {
         let (path, long, mut links) = grown("links-undo");
         let mut objects = vec![note(1, "old", Some(&path))];
         objects[0].shape.set_text("an older version".into());
-        let (jobs, _) = reconcile(&mut objects, &mut links, None);
+        let (jobs, _) = reconcile(&mut objects, &mut links, None, None, &[]);
         assert!(jobs.is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), long);
         std::fs::write(&path, "fixed\n").unwrap();
@@ -993,7 +1089,7 @@ mod tests {
         links.adopt(PLAN, "old");
         links.done(PLAN, Outcome::Failed(linked::Fault::Missing));
         let mut objects = vec![note(1, "undone", Some(PLAN)), note(2, "old", Some(PLAN))];
-        let (jobs, changed) = reconcile(&mut objects, &mut links, None);
+        let (jobs, changed) = reconcile(&mut objects, &mut links, None, None, &[]);
         assert!(jobs.is_empty());
         assert!(changed);
         assert_eq!(texts(&objects), ["undone", "undone"]);
@@ -1039,7 +1135,7 @@ mod tests {
         assert_eq!(objects, [unlinked]);
         assert_eq!(links.known(&path), None);
         assert_eq!(
-            reconcile(&mut objects, &mut links, None),
+            reconcile(&mut objects, &mut links, None, None, &[]),
             (Vec::new(), false)
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer on disk\n");
@@ -1067,12 +1163,17 @@ mod tests {
         assert!(released(&objects, &undone).is_empty());
         absorb(&mut undone, &mut links, Some(&[1]), None);
         assert_eq!(
-            reconcile(&mut undone, &mut links, None),
+            reconcile(&mut undone, &mut links, None, None, &[]),
             (Vec::new(), false)
         );
         assert_eq!(read_through(&mut links, &path).as_deref(), Some("v2"));
         assert_eq!(stale(&undone, &path, "v2", None), [(1, "v1".to_string())]);
-        history.retext(&path, "v1", "v2");
+        history.retext(
+            |object| {
+                object.shape.file() == Some(path.as_str()) && object.shape.text() == Some("v1")
+            },
+            "v2",
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "v2\n");
         let redone = history.redo(&undone, |_| unreachable!()).unwrap().objects;
         assert_eq!(texts(&redone), ["v1"], "the unlinked copy keeps its text");
@@ -1091,7 +1192,7 @@ mod tests {
         absorb(&mut relinked_copy, &mut links, Some(&[1]), None);
         assert_eq!(texts(&relinked_copy), ["v3", "v3"]);
         assert_eq!(
-            reconcile(&mut relinked_copy, &mut links, None),
+            reconcile(&mut relinked_copy, &mut links, None, None, &[]),
             (Vec::new(), false)
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "v3\n");
@@ -1103,7 +1204,7 @@ mod tests {
         links.adopt(PLAN, "old");
         links.done(PLAN, Outcome::Failed(linked::Fault::Missing));
         let mut objects = vec![note(1, "offline edit", Some(PLAN))];
-        reconcile(&mut objects, &mut links, None);
+        reconcile(&mut objects, &mut links, None, None, &[]);
         assert!(!links.unsaved().is_empty());
         detach(&mut objects, &mut links, 1);
         assert!(links.unsaved().is_empty());
@@ -1121,7 +1222,7 @@ mod tests {
         assert_eq!(links.known(PLAN), Some("old"));
         objects[0].shape.set_text("mine now".into());
         objects[1].shape.set_text("typed".into());
-        let (jobs, _) = reconcile(&mut objects, &mut links, None);
+        let (jobs, _) = reconcile(&mut objects, &mut links, None, None, &[]);
         assert!(
             matches!(&jobs[..], [Job::Write { path, text, .. }] if path == PLAN && text == "typed")
         );
@@ -1139,8 +1240,39 @@ mod tests {
         absorb(&mut objects, &mut links, Some(&[2]), None);
         assert_eq!(texts(&objects), ["fresh", "fresh"]);
         assert_eq!(
-            reconcile(&mut objects, &mut links, None),
+            reconcile(&mut objects, &mut links, None, None, &[]),
             (Vec::new(), false)
+        );
+    }
+
+    #[test]
+    fn publish_only_reconciles_only_its_notes() {
+        let other = "/notes/other.md";
+        let mut objects = vec![
+            note(1, "output", Some(PLAN)),
+            note(2, "typed", Some(other)),
+            note(3, "old", Some(PLAN)),
+        ];
+        let mut links = Links::default();
+        links.adopt(PLAN, "old");
+        links.adopt(other, "old");
+        let quick = [PLAN.to_string()];
+        let (jobs, changed) = reconcile(&mut objects, &mut links, None, Some(&[1, 3]), &quick);
+        assert!(changed);
+        assert!(
+            matches!(&jobs[..], [Job::Write { path, text, durable: false, .. }] if path == PLAN && text == "output"),
+            "{jobs:?}"
+        );
+        assert_eq!(texts(&objects), ["output", "typed", "output"]);
+        assert_eq!(
+            links.known(other),
+            Some("old"),
+            "a note outside the ids waits"
+        );
+        let (jobs, _) = reconcile(&mut objects, &mut links, None, None, &[]);
+        assert!(
+            matches!(&jobs[..], [Job::Write { path, durable: true, .. }] if path == other),
+            "{jobs:?}"
         );
     }
 }

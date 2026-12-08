@@ -4,7 +4,7 @@ use std::os::unix::net::UnixStream;
 
 use driftly_core::edit::Handle;
 use driftly_core::model::{
-    Anchor, Color, Heads, Item, Layer, NoteStyle, Rect, Route, Shape, Style,
+    Anchor, Color, Heads, Item, Layer, NoteStyle, Rect, Route, RunMark, RunState, Shape, Style,
 };
 use driftly_core::patch::Patch;
 use driftly_core::protocol::{
@@ -38,6 +38,8 @@ fn rect(id: u64, layer: Layer, x: f64, y: f64) -> Item {
             font_size: 16.0,
         },
         broken: false,
+        runs: Vec::new(),
+        tail: false,
     }
 }
 
@@ -389,6 +391,7 @@ fn editing_item(item: Item) -> (Fixture, UnixStream, BufReader<UnixStream>) {
     fonts();
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));
+    present(&mut f, &["sh", "py"]);
     f.state().annotations.set(vec![item]).unwrap();
     let (server, client) = UnixStream::pair().unwrap();
     let mut events = BufReader::new(client);
@@ -639,9 +642,19 @@ fn received(events: &mut BufReader<UnixStream>) -> Vec<Event> {
     seen
 }
 
+fn present(f: &mut Fixture, runners: &[&str]) {
+    let ui = Request::Ui {
+        scale: 1.0,
+        code_theme: CodeTheme::default(),
+        runners: runners.iter().map(|lang| lang.to_string()).collect(),
+    };
+    assert_eq!(reply(f, ui), Ok(Response::Done));
+}
+
 fn board(items: Vec<Item>) -> (Fixture, UnixStream, BufReader<UnixStream>) {
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));
+    present(&mut f, &["sh", "py"]);
     f.state().annotations.set(items).unwrap();
     let (server, events) = subscribed(&mut f);
     (f, server, events)
@@ -1322,6 +1335,7 @@ fn a_code_block_repaints_its_panel_in_the_theme_the_daemon_sends() {
     let light = Request::Ui {
         scale: 1.0,
         code_theme: CodeTheme::SolarizedLight,
+        runners: Vec::new(),
     };
     assert_eq!(reply(&mut f, light), Ok(Response::Done));
     let second = probe(&render(&mut f));
@@ -1825,6 +1839,370 @@ fn shift_enter_and_shift_tab_stay_inside_the_list() {
     assert_eq!(text_of(&mut f), "1. a\n2. b\n   x");
 }
 
+fn buttons(f: &mut Fixture) -> Vec<(usize, (f64, f64))> {
+    let bounds = f.state().annotation_query()[0].bounds.unwrap();
+    let state = f.state();
+    let mut texts = state.annotations.texts.borrow_mut();
+    let Some(view) = texts.get_mut(1) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(usize, Vec<(f64, f64)>)> = Vec::new();
+    for y in 0..bounds.h as i32 {
+        for x in 0..bounds.w as i32 {
+            let (x, y) = (f64::from(x), f64::from(y));
+            let Some(block) = view.run_at(x, y) else {
+                continue;
+            };
+            match found.iter_mut().find(|(seen, _)| *seen == block) {
+                Some((_, spots)) => spots.push((x, y)),
+                None => found.push((block, vec![(x, y)])),
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|(block, spots)| {
+            let count = spots.len() as f64;
+            let (sx, sy) = spots
+                .iter()
+                .fold((0.0, 0.0), |(sx, sy), (x, y)| (sx + x, sy + y));
+            (block, (bounds.x + sx / count, bounds.y + sy / count))
+        })
+        .collect()
+}
+
+fn button_on(f: &mut Fixture, block: usize) -> Option<(f64, f64)> {
+    buttons(f)
+        .into_iter()
+        .find(|(seen, _)| *seen == block)
+        .map(|(_, at)| at)
+}
+
+const TWO_RUNS: &str =
+    "```sh run\necho a\n```\n\n```rust\nfn x() {}\n```\n\n- [ ] task\n\n```py run\nprint(1)\n```";
+
+#[test]
+fn clicking_the_button_asks_the_daemon_to_run() {
+    fonts();
+    let (mut f, _server, mut events) = board(vec![note(1, TWO_RUNS)]);
+    let found = buttons(&mut f);
+    assert_eq!(
+        found.iter().map(|(block, _)| *block).collect::<Vec<_>>(),
+        [0, 1],
+        "only run blocks get a button, counted among run blocks"
+    );
+    assert!(click(&mut f, found[1].1));
+    assert!(
+        f.state().swallowed_buttons.contains(&BTN_LEFT),
+        "the release never reaches a client"
+    );
+    assert!(click(&mut f, found[0].1));
+    assert_eq!(
+        received(&mut events),
+        [
+            Event::RunWanted { id: 1, block: 1 },
+            Event::RunWanted { id: 1, block: 0 },
+        ],
+        "no click, selection or drag reaches the daemon"
+    );
+    assert!(!f.state().annotations.grab_active);
+    assert!(f.state().annotations.editing.is_none());
+}
+
+#[test]
+fn the_button_works_while_locked_and_nothing_else_does() {
+    fonts();
+    let (mut f, _server, mut events) = board(vec![note(1, TWO_RUNS)]);
+    let run = button_on(&mut f, 0).unwrap();
+    let task = box_on(&mut f, 8).unwrap();
+    let bounds = f.state().annotation_query()[0].bounds.unwrap();
+    f.state().annotations.locked = true;
+    assert!(click(&mut f, run));
+    assert!(!click(&mut f, task));
+    assert!(!click(&mut f, (bounds.x + 8.0, bounds.y + bounds.h - 8.0)));
+    assert_eq!(
+        received(&mut events),
+        [Event::RunWanted { id: 1, block: 0 }]
+    );
+}
+
+#[test]
+fn the_button_works_while_typing_in_its_note() {
+    let (mut f, _server, mut events) = editing(TWO_RUNS);
+    events.get_ref().set_nonblocking(true).unwrap();
+    let run = button_on(&mut f, 1).expect("the typed note keeps its buttons");
+    assert!(click(&mut f, run));
+    assert!(f.state().annotations.editing.is_some());
+    let seen = received(&mut events);
+    assert!(
+        seen.contains(&Event::RunWanted { id: 1, block: 1 }),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_block_with_bad_flags_has_no_button() {
+    fonts();
+    let text = "```sh run nope\nls\n```\n\n```sh run confirm\nls\n```";
+    let (mut f, _server, mut events) = board(vec![note(1, text)]);
+    let found = buttons(&mut f);
+    assert_eq!(
+        found.iter().map(|(block, _)| *block).collect::<Vec<_>>(),
+        [1],
+        "the bad block still takes its place in the count"
+    );
+    f.state()
+        .annotations
+        .set(vec![note(1, "```sh run nope\nls\n```")])
+        .unwrap();
+    assert!(buttons(&mut f).is_empty());
+    let bounds = f.state().annotation_query()[0].bounds.unwrap();
+    click(&mut f, (bounds.right() - 14.0, bounds.y + 14.0));
+    let seen = received(&mut events);
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, Event::RunWanted { .. })),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_language_without_a_runner_has_no_button() {
+    fonts();
+    let text = "```lua run\nprint(1)\n```\n\n```lua run\n#!/usr/bin/env lua\nprint(2)\n```\n\n```sh run\nls\n```";
+    let (mut f, _server, mut events) = board(vec![note(1, text)]);
+    let shown = |f: &mut Fixture| {
+        buttons(f)
+            .iter()
+            .map(|(block, _)| *block)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&mut f), [1, 2], "a shebang runs without a runner");
+    present(&mut f, &["sh", "lua"]);
+    assert_eq!(shown(&mut f), [0, 1, 2]);
+    present(&mut f, &[]);
+    f.state()
+        .annotations
+        .set(vec![note(1, "```lua run\nprint(1)\n```")])
+        .unwrap();
+    assert!(buttons(&mut f).is_empty());
+    let bounds = f.state().annotation_query()[0].bounds.unwrap();
+    click(&mut f, (bounds.right() - 14.0, bounds.y + 14.0));
+    let seen = received(&mut events);
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, Event::RunWanted { .. })),
+        "{seen:?}"
+    );
+}
+
+fn capped(id: u64, text: &str, max_height: f64) -> Item {
+    let mut item = note(id, text);
+    if let Shape::Note {
+        max_height: cap, ..
+    } = &mut item.shape
+    {
+        *cap = Some(max_height);
+    }
+    item
+}
+
+fn scroll(f: &mut Fixture, delta: f64) {
+    let state = f.state();
+    let mut texts = state.annotations.texts.borrow_mut();
+    assert!(texts.get_mut(1).unwrap().scroll_by(delta));
+}
+
+#[test]
+fn the_button_follows_the_scroll_and_a_hidden_one_is_not_clickable() {
+    fonts();
+    let prose = |from: usize| {
+        (from..from + 15)
+            .map(|row| format!("row {row}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let code = (0..20)
+        .map(|row| format!("echo {row}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = format!("{}\n```sh run\n{code}\n```\n{}", prose(0), prose(15));
+    let (mut f, _server, mut events) = board(vec![capped(1, &text, 200.0)]);
+    let top = f.state().annotation_query()[0].bounds.unwrap().y;
+    assert_eq!(button_on(&mut f, 0), None, "the panel starts below the cut");
+    scroll(&mut f, 200.0);
+    let entered = button_on(&mut f, 0).expect("the panel scrolled into view");
+    scroll(&mut f, 20.0);
+    let lifted = button_on(&mut f, 0).unwrap();
+    assert!(
+        (entered.1 - lifted.1 - 20.0).abs() < 1.5,
+        "{entered:?} {lifted:?}"
+    );
+    scroll(&mut f, 300.0);
+    let pinned = button_on(&mut f, 0).expect("a panel partly in view keeps its button");
+    assert!(
+        pinned.1 - top < 30.0,
+        "pinned to the visible top: {pinned:?}"
+    );
+    assert!((pinned.0 - entered.0).abs() < 1.5);
+    assert!(click(&mut f, pinned));
+    assert_eq!(
+        received(&mut events),
+        [Event::RunWanted { id: 1, block: 0 }]
+    );
+    scroll(&mut f, -1000.0);
+    assert_eq!(button_on(&mut f, 0), None);
+    click(&mut f, pinned);
+    click(&mut f, entered);
+    let seen = received(&mut events);
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, Event::RunWanted { .. })),
+        "{seen:?}"
+    );
+}
+
+fn at_end(f: &mut Fixture) -> bool {
+    f.state().annotation_query();
+    let state = f.state();
+    let mut texts = state.annotations.texts.borrow_mut();
+    let view = texts.get_mut(1).unwrap();
+    assert!(view.scrolls());
+    let row = view.row();
+    let moved = view.scroll_by(row);
+    if moved {
+        view.scroll_by(-row);
+    }
+    !moved
+}
+
+#[test]
+fn a_tailed_note_stays_at_its_end_as_output_grows() {
+    fonts();
+    let output = |rows: usize| {
+        (0..rows)
+            .map(|row| format!("out {row}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let (mut f, _server, _events) = board(vec![capped(1, &output(20), 100.0)]);
+    assert!(!at_end(&mut f), "an untailed note opens at its top");
+    let mut tailed = capped(1, &output(20), 100.0);
+    tailed.tail = true;
+    f.state().annotations.set(vec![tailed.clone()]).unwrap();
+    assert!(at_end(&mut f), "the same text starts tailing");
+    for rows in [40, 80] {
+        tailed.shape.set_text(output(rows));
+        f.state().annotations.set(vec![tailed.clone()]).unwrap();
+        assert!(at_end(&mut f), "{rows} rows");
+    }
+    let mut fresh = Fixture::new();
+    fresh.add_output(1, (1920, 1080));
+    fresh.state().annotations.set(vec![tailed.clone()]).unwrap();
+    assert!(
+        at_end(&mut fresh),
+        "a view made for a tailed note starts at its end"
+    );
+    let mut quick = Fixture::new();
+    quick.add_output(1, (1920, 1080));
+    quick.state().annotations.set(vec![tailed.clone()]).unwrap();
+    tailed.tail = false;
+    tailed.shape.set_text(output(100));
+    quick.state().annotations.set(vec![tailed]).unwrap();
+    assert!(
+        at_end(&mut quick),
+        "a run that ends before its note is first drawn leaves the note at its end"
+    );
+}
+
+#[test]
+fn output_reaches_the_view_without_a_rebuild() {
+    fonts();
+    let (mut f, _server, _events) = board(vec![note(1, "a\nb")]);
+    f.state().annotation_query();
+    {
+        let state = f.state();
+        let mut texts = state.annotations.texts.borrow_mut();
+        let view = texts.get_mut(1).unwrap();
+        view.point(5.5, 10.0, false);
+        assert_eq!(view.typed().1, 0);
+    }
+    f.state().annotations.set(vec![note(1, "a\nb\nc")]).unwrap();
+    f.state().annotation_query();
+    let state = f.state();
+    let mut texts = state.annotations.texts.borrow_mut();
+    assert_eq!(
+        texts.get_mut(1).unwrap().typed(),
+        ("a\nb\nc".to_string(), 0),
+        "a rebuilt view would put the cursor at the end"
+    );
+}
+
+#[test]
+#[ignore = "needs Mesa surfaceless EGL; run with --include-ignored"]
+fn a_running_block_shows_stop() {
+    fonts();
+    let _gl = super::gl::lock();
+    let Some((mut f, output)) = gl_scene() else {
+        return;
+    };
+    present(&mut f, &["sh"]);
+    let mut item = note(1, "```sh run\nsleep 10\n```");
+    item.style.font_size = 48.0;
+    f.state().annotations.set(vec![item.clone()]).unwrap();
+    let (_, image) = composed(&mut f, &output, true);
+    let idle = image.unwrap();
+    let (cx, cy) = button_on(&mut f, 0).unwrap();
+    let pixel = |image: &[u8], dx: f64, dy: f64| {
+        let at = (((cy + dy) as usize) * 1920 + (cx + dx) as usize) * 4;
+        [image[at], image[at + 1], image[at + 2]]
+    };
+    let shown = |f: &mut Fixture, item: &Item, state: RunState| {
+        let mut item = item.clone();
+        item.runs = vec![RunMark { block: 0, state }];
+        f.state().annotations.set(vec![item]).unwrap();
+        composed(f, &output, true).1.unwrap()
+    };
+    let running = shown(&mut f, &item, RunState::Running);
+    let corner = |image: &[u8]| pixel(image, 6.0, -6.5);
+    let bright = |rgb: [u8; 3]| rgb.iter().map(|c| u32::from(*c)).sum::<u32>();
+    assert!(
+        bright(corner(&running)) > bright(corner(&idle)) + 90,
+        "the stop square fills the corner the play triangle leaves empty: {:?} {:?}",
+        corner(&running),
+        corner(&idle)
+    );
+    let differs = |a: &[u8], b: &[u8]| {
+        (0..1080usize)
+            .flat_map(|y| (0..1920usize).map(move |x| (x, y)))
+            .find(|(x, y)| {
+                let at = (y * 1920 + x) * 4;
+                a[at..at + 3] != b[at..at + 3]
+            })
+    };
+    let outside = (0..1080usize)
+        .flat_map(|y| (0..1920usize).map(move |x| (x, y)))
+        .find(|(x, y)| {
+            let at = (y * 1920 + x) * 4;
+            let near = (*x as f64 - cx).hypot(*y as f64 - cy) < 32.0;
+            !near && idle[at..at + 3] != running[at..at + 3]
+        });
+    assert_eq!(outside, None, "only the button redraws");
+    let failed = pixel(&shown(&mut f, &item, RunState::Failed), 0.0, 0.0);
+    let passed = pixel(&shown(&mut f, &item, RunState::Passed), 0.0, 0.0);
+    assert!(
+        failed[0] > failed[1] && passed[1] > passed[0],
+        "{failed:?} {passed:?}"
+    );
+    f.state().annotations.set(vec![item]).unwrap();
+    let (_, image) = composed(&mut f, &output, true);
+    assert_eq!(differs(&idle, &image.unwrap()), None);
+    end_gl_scene(f, &output);
+}
+
 const BTN_RIGHT: u32 = 0x111;
 
 fn swatch(id: u32, rgb: [u8; 3], current: bool) -> MenuChoice {
@@ -2187,6 +2565,7 @@ fn the_menu_grows_with_the_ui_scale() {
     let ui = Request::Ui {
         scale: 2.0,
         code_theme: CodeTheme::default(),
+        runners: Vec::new(),
     };
     assert_eq!(reply(&mut f, ui), Ok(Response::Done));
     opened(&mut f);

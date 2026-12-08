@@ -20,6 +20,7 @@ use std::os::unix::net::UnixStream;
 use std::time::Instant;
 
 use driftly_core::edit::{self, Handle};
+use driftly_core::fence;
 use driftly_core::model::{
     Anchor, Id, Item, Layer, MAX_ITEMS, Point, Rect, Shape, bounds_of, validate_items,
 };
@@ -176,6 +177,7 @@ pub struct Annotations {
     pub texts: RefCell<editor::Texts>,
     pub render: RenderCache,
     pub revision: u64,
+    runnable: HashSet<Id>,
     subscribers: Vec<(RawFd, UnixStream)>,
 }
 
@@ -201,6 +203,7 @@ impl Default for Annotations {
             texts: RefCell::new(editor::Texts::default()),
             render: RenderCache::default(),
             revision: 0,
+            runnable: HashSet::new(),
             subscribers: Vec::new(),
         }
     }
@@ -265,12 +268,44 @@ impl Annotations {
             self.editing = None;
         }
         self.texts.borrow_mut().retain(|id| exists.contains(&id));
+        self.runnable.retain(|id| exists.contains(id));
         self.render
             .labels
             .retain(|id| id >= RESERVED_IDS || exists.contains(&id));
         self.items = items;
+        self.arrived(|id| changed.contains(&id));
         self.drop_chrome();
         self.revise()
+    }
+
+    fn runners(&mut self, runners: Vec<String>) {
+        if self.texts.get_mut().set_runners(runners) {
+            self.arrived(|_| true);
+        }
+    }
+
+    fn arrived(&mut self, changed: impl Fn(Id) -> bool) {
+        let typing = self.editing.as_ref().map(|editing| editing.id);
+        let mut texts = self.texts.borrow_mut();
+        for item in self.items.iter().filter(|item| changed(item.id)) {
+            texts.arrived(item.id, item.tail && typing != Some(item.id));
+            let runs = match &item.shape {
+                Shape::Note { text, .. } => fence::run_blocks(text).iter().any(|run| {
+                    run.spec
+                        .as_ref()
+                        .is_ok_and(|spec| fence::runnable(spec, &run.body, texts.runners()))
+                }),
+                _ => false,
+            };
+            match runs {
+                true => self.runnable.insert(item.id),
+                false => self.runnable.remove(&item.id),
+            };
+        }
+    }
+
+    fn runs_shown(&self) -> bool {
+        !self.hidden && !self.runnable.is_empty()
     }
 
     pub fn select(&mut self, ids: Vec<Id>) -> Result<(), String> {

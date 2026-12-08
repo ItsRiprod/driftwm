@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use driftly_core::model::{Color, MAX_NOTE, MIN_NOTE, Route};
 use driftly_core::protocol::CodeTheme;
@@ -65,6 +66,14 @@ impl Default for Defaults {
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[cfg_attr(test, derive(serde::Serialize))]
+#[serde(default, deny_unknown_fields)]
+pub struct Terminal {
+    pub cmd: Vec<String>,
+    pub exec: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[cfg_attr(test, derive(serde::Serialize))]
 #[serde(default, deny_unknown_fields)]
@@ -75,7 +84,9 @@ struct File {
     widths: BTreeMap<String, f64>,
     sizes: BTreeMap<String, f64>,
     defaults: Defaults,
-    terminal: Vec<String>,
+    terminal: Terminal,
+    runners: BTreeMap<String, Vec<String>>,
+    output_dir: String,
 }
 
 impl Default for File {
@@ -87,7 +98,9 @@ impl Default for File {
             widths: BTreeMap::new(),
             sizes: BTreeMap::new(),
             defaults: Defaults::default(),
-            terminal: Vec::new(),
+            terminal: Terminal::default(),
+            runners: BTreeMap::new(),
+            output_dir: String::new(),
         }
     }
 }
@@ -100,11 +113,30 @@ pub struct Config {
     pub widths: BTreeMap<String, f64>,
     pub sizes: BTreeMap<String, f64>,
     pub defaults: Defaults,
-    pub terminal: Option<Vec<String>>,
+    pub terminal: Option<Terminal>,
+    pub runners: BTreeMap<String, Vec<String>>,
+    pub output_dir: PathBuf,
 }
 
 fn file_note_extent(value: f64) -> Option<f64> {
     (value != 0.0).then_some(value)
+}
+
+fn program(argv: &[String]) -> bool {
+    argv.first()
+        .is_none_or(|program| !program.trim().is_empty())
+}
+
+fn output_dir(dir: &str) -> Result<PathBuf, String> {
+    if dir.is_empty() {
+        return Ok(crate::paths::output_dir());
+    }
+    if !dir.starts_with('/') && !dir.starts_with('~') {
+        return Err("output_dir: use an absolute path or one starting with ~".into());
+    }
+    crate::paths::expand(dir)
+        .map(PathBuf::from)
+        .map_err(|e| format!("output_dir: {e}"))
 }
 
 impl Config {
@@ -144,12 +176,18 @@ impl Config {
         if !(0.25..=8.0).contains(&file.scale) {
             return Err("scale: must be 0.25 to 8".into());
         }
-        if file
-            .terminal
-            .first()
-            .is_some_and(|program| program.trim().is_empty())
-        {
-            return Err("terminal: the first entry is the program to run".into());
+        let terminal = file.terminal;
+        if !program(&terminal.cmd) || terminal.cmd.is_empty() && !terminal.exec.is_empty() {
+            return Err("terminal.cmd: the first entry is the program to run".into());
+        }
+        let mut runners = BTreeMap::new();
+        for (lang, argv) in file.runners {
+            if !program(&argv) {
+                return Err(format!(
+                    "runners.{lang}: the first entry is the program to run"
+                ));
+            }
+            runners.insert(lang.to_ascii_lowercase(), argv);
         }
         let config = Self {
             scale: file.scale,
@@ -158,7 +196,9 @@ impl Config {
             widths,
             sizes,
             defaults: file.defaults,
-            terminal: (!file.terminal.is_empty()).then_some(file.terminal),
+            terminal: (!terminal.cmd.is_empty()).then_some(terminal),
+            runners,
+            output_dir: output_dir(&file.output_dir)?,
         };
         config
             .color(&config.defaults.mark)
@@ -289,7 +329,7 @@ mod tests {
     const TYPES_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../types/whiteboard.lua");
     const REGENERATE: &str = "UPDATE_LUA_TYPES=1 cargo test lua_types_are_up_to_date";
     const BOGUS: &str = "zz_probe";
-    const DOCS: [(&str, &str); 23] = [
+    const DOCS: [(&str, &str); 27] = [
         ("code_theme", "Colors fenced code blocks, panel included"),
         (
             "defaults",
@@ -324,6 +364,10 @@ mod tests {
         ("defaults.title_size", "A frame title's text size: 6 to 100"),
         ("defaults.width", "A stroke's width"),
         (
+            "output_dir",
+            "Folder where a run block's relative file: target starts when its note has no file; empty for $XDG_DATA_HOME/driftly/output, ~ is expanded",
+        ),
+        (
             "palette",
             "Color names to \"#rrggbb\" or \"#rrggbbaa\"; renames, overrides or adds entries",
         ),
@@ -331,10 +375,22 @@ mod tests {
             "scale",
             "Multiplies every font, stroke and handle: 0.25 to 8",
         ),
+        (
+            "runners",
+            "Run block languages to the program and arguments that run the block's script, its path added last; adds to or overrides sh, bash, zsh, fish, python, lua, node, ruby and perl; an empty list turns a language off",
+        ),
         ("sizes", "Text size names to 6 to 100"),
         (
             "terminal",
-            "The terminal a linked note's Open terminal here runs: the program, then its arguments, {dir} is the note's folder; unset hides the entry",
+            "The terminal for a linked note's Open terminal here and for run blocks in a terminal; unset hides both",
+        ),
+        (
+            "terminal.cmd",
+            "The program, then its arguments; {dir} is the folder it opens in",
+        ),
+        (
+            "terminal.exec",
+            "Arguments after cmd that make the terminal run a command, like -e",
         ),
         ("widths", "Stroke width names to 0.5 to 64"),
     ];
@@ -482,11 +538,15 @@ mod tests {
     }
 
     fn map_type(path: &[&str]) -> String {
-        let value = [(json!(8.0), "number"), (json!("#000000"), "string")]
-            .into_iter()
-            .find(|(sample, _)| Config::parse(at(path, json!({ BOGUS: sample }))).is_ok())
-            .map(|(_, ty)| ty)
-            .unwrap_or_else(|| panic!("whiteboard.{} takes no known value", path.join(".")));
+        let value = [
+            (json!(8.0), "number"),
+            (json!("#000000"), "string"),
+            (json!(["x"]), "string[]"),
+        ]
+        .into_iter()
+        .find(|(sample, _)| Config::parse(at(path, json!({ BOGUS: sample }))).is_ok())
+        .map(|(_, ty)| ty)
+        .unwrap_or_else(|| panic!("whiteboard.{} takes no known value", path.join(".")));
         format!("table<string, {value}>")
     }
 
@@ -527,25 +587,68 @@ mod tests {
     fn file_notes_wrap_and_cap_by_default_and_zero_turns_either_off() {
         let config = Config::builtin();
         assert_eq!(config.file_note_fit(), (Some(560.0), Some(700.0)));
-        assert_eq!(config.terminal, None);
         let config = Config::parse(json!({
             "defaults": { "file_note_wrap": 0, "file_note_max_height": 480 },
-            "terminal": ["ghostty", "--working-directory={dir}"],
         }))
         .unwrap();
         assert_eq!(config.file_note_fit(), (None, Some(480.0)));
-        assert_eq!(
-            config.terminal.as_deref(),
-            Some(
-                &[
-                    "ghostty".to_string(),
-                    "--working-directory={dir}".to_string()
-                ][..]
-            )
-        );
         let error = Config::parse(json!({ "defaults": { "file_note_wrap": 20 } })).unwrap_err();
         assert!(error.contains("file_note_wrap"), "{error}");
-        assert!(Config::parse(json!({ "terminal": [""] })).is_err());
+    }
+
+    #[test]
+    fn the_terminal_setting_takes_cmd_and_exec() {
+        assert_eq!(Config::builtin().terminal, None);
+        let config = Config::parse(json!({
+            "terminal": { "cmd": ["ghostty", "--working-directory={dir}"], "exec": ["-e"] },
+        }))
+        .unwrap();
+        assert_eq!(
+            config.terminal,
+            Some(Terminal {
+                cmd: vec!["ghostty".into(), "--working-directory={dir}".into()],
+                exec: vec!["-e".into()],
+            })
+        );
+        let only_cmd = Config::parse(json!({ "terminal": { "cmd": ["foot"] } })).unwrap();
+        assert_eq!(
+            only_cmd.terminal.map(|terminal| terminal.exec),
+            Some(Vec::new())
+        );
+        for bad in [
+            json!({ "terminal": ["ghostty", "--working-directory={dir}"] }),
+            json!({ "terminal": { "cmd": [""] } }),
+            json!({ "terminal": { "exec": ["-e"] } }),
+            json!({ "terminal": { "cmd": ["foot"], "args": [] } }),
+        ] {
+            assert!(Config::parse(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn runners_are_keyed_by_lowercase_language_and_the_output_folder_expands() {
+        let config = Config::parse(json!({
+            "runners": { "Python": ["uv", "run"], "sh": [] },
+            "output_dir": "~/runs",
+        }))
+        .unwrap();
+        assert_eq!(
+            config.runners,
+            BTreeMap::from([
+                (
+                    "python".to_string(),
+                    vec!["uv".to_string(), "run".to_string()]
+                ),
+                ("sh".to_string(), Vec::new()),
+            ])
+        );
+        assert_eq!(
+            config.output_dir,
+            PathBuf::from(crate::paths::expand("~/runs").unwrap())
+        );
+        assert_eq!(Config::builtin().output_dir, crate::paths::output_dir());
+        assert!(Config::parse(json!({ "runners": { "py": [" "] } })).is_err());
+        assert!(Config::parse(json!({ "output_dir": "relative/runs" })).is_err());
     }
 
     #[test]

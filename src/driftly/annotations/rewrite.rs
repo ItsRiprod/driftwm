@@ -1,4 +1,4 @@
-use std::ops::Range;
+use driftly_core::markdown::Lines;
 
 pub type Position = (usize, usize);
 
@@ -7,35 +7,6 @@ pub struct Rewrite {
     pub text: String,
     pub cursor: Position,
     pub anchor: Option<Position>,
-}
-
-pub struct Lines {
-    pub starts: Vec<usize>,
-    len: usize,
-}
-
-impl Lines {
-    pub fn of(text: &str) -> Self {
-        let breaks = text.match_indices('\n').map(|(at, _)| at + 1);
-        Self {
-            starts: std::iter::once(0).chain(breaks).collect(),
-            len: text.len(),
-        }
-    }
-
-    pub fn range(&self, line: usize) -> Option<Range<usize>> {
-        let start = *self.starts.get(line)?;
-        let end = self.starts.get(line + 1).map_or(self.len, |next| next - 1);
-        Some(start..end)
-    }
-
-    pub fn line(&self, at: usize) -> usize {
-        self.starts.partition_point(|start| *start <= at) - 1
-    }
-
-    pub fn column(&self, at: usize) -> usize {
-        at - self.starts[self.line(at)]
-    }
 }
 
 pub struct Shift {

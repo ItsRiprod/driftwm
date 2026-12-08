@@ -1,9 +1,12 @@
+use driftly_core::fence;
 use driftly_core::model::{Color, Heads, NoteStyle, Route, Shape};
-use driftly_core::protocol::{MAX_MENU_CHOICES, MenuChoice, MenuRow};
+use driftly_core::protocol::{MAX_MENU_CHOICES, MAX_MENU_LABEL, MenuChoice, MenuRow};
 
 use super::Setting;
 use crate::board::{Object, Placement};
-use crate::command::{Command, FitTarget, FrameAction, LayerArg, OpenPlace, SetArgs, Target};
+use crate::command::{
+    BlockRef, Command, FitTarget, FrameAction, LayerArg, OpenPlace, SetArgs, Target,
+};
 use crate::config::Config;
 
 struct Choice<T> {
@@ -118,7 +121,55 @@ fn layer(placement: &Placement) -> LayerArg {
     }
 }
 
-pub(super) fn build(selected: &[&Object], config: &Config) -> (Vec<MenuRow>, Vec<Command>) {
+fn shortened(verb: &str, body: &str) -> String {
+    let label = format!("{verb}: {}", super::runs::first_line(body));
+    match label.chars().count() > MAX_MENU_LABEL {
+        true => format!(
+            "{}...",
+            label.chars().take(MAX_MENU_LABEL - 3).collect::<String>()
+        ),
+        false => label,
+    }
+}
+
+fn run_rows(rows: &mut Rows, note: &Object, config: &Config, running: &[usize]) {
+    let Some(text) = note.shape.text() else {
+        return;
+    };
+    let languages = crate::runs::languages(&config.runners);
+    for run in fence::run_blocks(text) {
+        let Ok(spec) = &run.spec else {
+            continue;
+        };
+        if !fence::runnable(spec, &run.body, &languages) {
+            continue;
+        }
+        let block = Some(BlockRef {
+            id: note.id,
+            block: Some(run.ordinal),
+        });
+        if running.contains(&run.ordinal) {
+            let stop = Command::Stop { block, all: false };
+            rows.action(&shortened("Stop", &run.body), stop);
+            continue;
+        }
+        let start = |term| Command::Run {
+            block,
+            term,
+            yes: true,
+        };
+        rows.action(&shortened("Run", &run.body), start(false));
+        if config.terminal.is_some() && !spec.term && spec.redirect.is_none() {
+            rows.action(&shortened("Run in terminal", &run.body), start(true));
+        }
+    }
+}
+
+pub(super) fn build(
+    selected: &[&Object],
+    config: &Config,
+    running: &[usize],
+) -> (Vec<MenuRow>, Vec<Command>) {
     let fitting = |setting: Setting| -> Vec<&Object> {
         selected
             .iter()
@@ -136,6 +187,11 @@ pub(super) fn build(selected: &[&Object], config: &Config) -> (Vec<MenuRow>, Vec
                 target: Target::Selected,
             },
         );
+    }
+    if let [only] = selected
+        && matches!(only.shape, Shape::Note { .. })
+    {
+        run_rows(&mut rows, only, config, running);
     }
     let members = fitting(Setting::Color);
     if !members.is_empty() {
@@ -384,8 +440,12 @@ mod tests {
     }
 
     fn built(selected: &[Object], config: &Config) -> Built {
+        running(selected, config, &[])
+    }
+
+    fn running(selected: &[Object], config: &Config, blocks: &[usize]) -> Built {
         let selected: Vec<&Object> = selected.iter().collect();
-        let (rows, commands) = build(&selected, config);
+        let (rows, commands) = build(&selected, config, blocks);
         Built { rows, commands }
     }
 
@@ -510,8 +570,10 @@ mod tests {
             labels(&Config::builtin()),
             ["Link to file...", "Reload", "Open file", "Show in folder"]
         );
-        let config =
-            Config::parse(json!({ "terminal": ["ghostty", "--working-directory={dir}"] })).unwrap();
+        let config = Config::parse(
+            json!({ "terminal": { "cmd": ["ghostty", "--working-directory={dir}"] } }),
+        )
+        .unwrap();
         assert_eq!(
             labels(&config).last().map(String::as_str),
             Some("Open terminal here")
@@ -680,7 +742,7 @@ mod tests {
             menu.choice("Note", "plain"),
             &parsed(&["driftly", "set", "--style", "plain"])
         );
-        let config = Config::parse(json!({ "terminal": ["ghostty"] })).unwrap();
+        let config = Config::parse(json!({ "terminal": { "cmd": ["ghostty"] } })).unwrap();
         let menu = built(&[linked(5)], &config);
         let file_cases = [
             ("Link to file...", &["driftly", "link", "--choose", "5"][..]),
@@ -693,6 +755,19 @@ mod tests {
         for (label, args) in file_cases {
             assert_eq!(menu.action(label), &parsed(args), "{label}");
         }
+        let script = coded(5, "```sh run\nls\n```\n```py run\nprint(1)\n```");
+        let menu = running(&[script], &config, &[1]);
+        let run_cases = [
+            ("Run: ls", &["driftly", "run", "5:1", "--yes"][..]),
+            (
+                "Run in terminal: ls",
+                &["driftly", "run", "5:1", "--term", "--yes"],
+            ),
+            ("Stop: print(1)", &["driftly", "stop", "5:2"]),
+        ];
+        for (label, args) in run_cases {
+            assert_eq!(menu.action(label), &parsed(args), "{label}");
+        }
         let menu = built(&[frame(7, None)], &config);
         assert_eq!(
             menu.choice("Number", "4"),
@@ -701,6 +776,56 @@ mod tests {
         assert_eq!(
             menu.action("Save frame"),
             &parsed(&["driftly", "frame", "save", "7"])
+        );
+    }
+
+    fn coded(id: u64, text: &str) -> Object {
+        let mut coded = note(id);
+        coded.shape.set_text(text.into());
+        coded
+    }
+
+    #[test]
+    fn a_run_block_offers_run_then_stop_while_it_runs() {
+        let text = "```sh run\n#!/bin/sh\n\n  echo hello\n```\n```sh run term\nmake\n```\n```cobol run\nX\n```\n```sh run >> file:log\nls\n```\n```sh run bogus\nls\n```";
+        let runs = |config: &Config, blocks: &[usize]| {
+            running(&[coded(1, text)], config, blocks)
+                .labels()
+                .into_iter()
+                .filter(|label| label.starts_with("Run") || label.starts_with("Stop"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            runs(&Config::builtin(), &[]),
+            ["Run: echo hello", "Run: make", "Run: ls"]
+        );
+        let config = Config::parse(json!({
+            "terminal": { "cmd": ["ghostty"], "exec": ["-e"] },
+            "runners": { "cobol": ["cobc", "-x"] },
+        }))
+        .unwrap();
+        assert_eq!(
+            runs(&config, &[1]),
+            [
+                "Run: echo hello",
+                "Run in terminal: echo hello",
+                "Stop: make",
+                "Run: X",
+                "Run in terminal: X",
+                "Run: ls"
+            ]
+        );
+        let long = coded(1, &format!("```sh run\necho {}\n```", "x".repeat(200)));
+        let label = built(&[long], &Config::builtin()).labels()[1].to_string();
+        assert_eq!(label.chars().count(), MAX_MENU_LABEL);
+        assert!(label.starts_with("Run: echo xxx") && label.ends_with("..."));
+        assert!(
+            !built(&[coded(1, text), note(2)], &Config::builtin())
+                .labels()
+                .iter()
+                .any(|label| label.starts_with("Run")),
+            "only a single note offers its blocks"
         );
     }
 }
