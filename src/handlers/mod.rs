@@ -221,7 +221,11 @@ impl dnd::DndGrabHandler for DriftWm {
     }
 }
 
-impl OutputHandler for DriftWm {}
+impl OutputHandler for DriftWm {
+    fn output_bound(&mut self, _output: smithay::output::Output, _wl_output: WlOutput) {
+        self.ext_workspace_state.output_bound();
+    }
+}
 
 impl TabletSeatHandler for DriftWm {
     type ToolFocus = FocusTarget;

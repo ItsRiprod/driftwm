@@ -540,6 +540,9 @@ Small hook calls in upstream files; everything else is in new files under `src/d
 | `src/state/session_store.rs` | `materialize_entry` and `valid_entry_geometry` made `pub(crate)` |
 | `src/state/mod.rs` | `valid_entry_geometry` added to the existing `pub(crate) use session_store::{..}` |
 | `src/tests/relaunch.rs` | `inject_cache`, `begin_window`, `finish_window`, `present_token` made `pub(super)` for the annotation tests |
+| `src/protocols/ext_workspace.rs` | `refresh` returns before touching any client unless the bookmark set, the active bookmark, the live outputs or a wl_output binding changed (`output_bound`, called from `OutputHandler::output_bound` in `src/handlers/mod.rs`); it used to walk every wl_output binding of every bar on every render pass |
+| `src/state/redraw.rs` | `mark_dirty_for_surface` marks nothing for a window, widget or layer while a lock frame is rendered |
+| `src/render/lifecycle.rs` | `post_render` gives windows and canvas widgets the 1 Hz heartbeat instead of full-rate frame callbacks while a lock frame is rendered (tests in `src/tests/layer_frame_gating.rs`) |
 
 ## Daemon
 

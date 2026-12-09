@@ -21,6 +21,9 @@ impl DriftWm {
     /// layer / lock output) as needing a redraw. Falls back to
     /// [`Self::mark_all_dirty`] when the surface can't be resolved — covers
     /// DnD icons, orphan popups, and pre-mapping toplevels.
+    ///
+    /// A lock frame draws no window, widget or layer, so their commits mark
+    /// nothing while one is rendered: leaving the lock repaints every output.
     pub fn mark_dirty_for_surface(&mut self, surface: &WlSurface) {
         use smithay::desktop::{WindowSurfaceType, layer_map_for_output};
         use smithay::wayland::compositor::get_parent;
@@ -30,9 +33,14 @@ impl DriftWm {
             root = parent;
         }
 
+        let hidden_by_lock = self.session_lock.renders_lock_frame();
+
         if let Some(window) = self.window_for_surface(&root)
             && let Some(win_bbox) = self.window_bbox_with_popups(&window)
         {
+            if hidden_by_lock {
+                return;
+            }
             // Use zoom-aware visible canvas rect rather than
             // `Space::outputs_for_element`: the latter is built on the cached
             // mode-sized output geometry, which undercounts at zoom < 1.
@@ -78,6 +86,9 @@ impl DriftWm {
                 Some(bbox)
             });
         if let Some(widget_bbox) = widget_bbox {
+            if hidden_by_lock {
+                return;
+            }
             for output in self.space.outputs() {
                 let (cam, zoom) = {
                     let os = output_state(output);
@@ -97,7 +108,9 @@ impl DriftWm {
                 .layer_for_surface(&root, WindowSurfaceType::ALL)
                 .is_some();
             if hit {
-                self.redraws_needed.insert(output.clone());
+                if !hidden_by_lock {
+                    self.redraws_needed.insert(output.clone());
+                }
                 return;
             }
         }

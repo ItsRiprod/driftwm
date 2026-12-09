@@ -456,8 +456,8 @@ fn idle_fallback_goes_silent_while_only_placeholders_remain() {
     );
 }
 
-/// Regression guard for the toplevel loop in `post_render`: windows still gate
-/// purely on canvas-visibility, not on the lock/fullscreen cull predicates.
+/// Regression guard for the toplevel loop in `post_render`: with no lock frame
+/// up, windows gate purely on canvas-visibility, not on the fullscreen cull.
 #[test]
 fn a_window_still_follows_the_on_screen_off_screen_geometry_rule() {
     let mut f = Fixture::new();
@@ -482,5 +482,91 @@ fn a_window_still_follows_the_on_screen_off_screen_geometry_rule() {
     assert!(
         !delivered(&off_screen_frame),
         "panning the window off-screen throttles it"
+    );
+}
+
+/// A client that redraws on every callback would otherwise keep every output
+/// composing at full rate behind the lock screen for as long as it is locked.
+#[test]
+fn locked_session_throttles_a_window_behind_the_lock_frame() {
+    let mut f = Fixture::new();
+    let output = f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let surface = map_window(&mut f, id, "win", (800, 600));
+
+    let lock_id = f.add_client();
+    lock_and_confirm(&mut f, lock_id, &output);
+    assert!(
+        f.state().session_lock.renders_lock_frame(),
+        "precondition: the output paints lock frames"
+    );
+    crate::render::post_render(f.state(), &output); // warm-up
+
+    let frame = request_frame(&mut f, id, &surface);
+    crate::render::post_render(f.state(), &output);
+    f.roundtrip(id);
+
+    assert!(
+        !delivered(&frame),
+        "no window draws under a lock frame, so it gets the heartbeat rate"
+    );
+}
+
+#[test]
+fn a_commit_behind_the_lock_frame_schedules_no_redraw() {
+    let mut f = Fixture::new();
+    let output = f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let surface = map_window(&mut f, id, "win", (800, 600));
+    let layer_id = f.add_client();
+    let bar = map_layer(
+        &mut f,
+        layer_id,
+        None,
+        zwlr_layer_shell_v1::Layer::Top,
+        "top-bar",
+    );
+
+    f.state().redraws_needed.clear();
+    f.client(id).window(&surface).attach_new_buffer();
+    f.client(id).window(&surface).commit();
+    f.roundtrip(id);
+    assert!(
+        f.state().redraws_needed.contains(&output),
+        "precondition: an on-screen window commit schedules its output"
+    );
+
+    let lock_id = f.add_client();
+    lock_and_confirm(&mut f, lock_id, &output);
+    f.state().redraws_needed.clear();
+
+    f.client(id).window(&surface).attach_new_buffer();
+    f.client(id).window(&surface).commit();
+    f.roundtrip(id);
+    f.client(layer_id).layer(&bar).attach_new_buffer();
+    f.client(layer_id).layer(&bar).commit();
+    f.roundtrip(layer_id);
+
+    assert!(
+        f.state().redraws_needed.is_empty(),
+        "a lock frame draws neither windows nor layers, so their commits \
+         must not compose a frame"
+    );
+}
+
+#[test]
+fn a_lock_surface_commit_still_schedules_its_output() {
+    let mut f = Fixture::new();
+    let output = f.add_output(1, (1920, 1080));
+    let lock_id = f.add_client();
+    lock_and_confirm(&mut f, lock_id, &output);
+    f.state().redraws_needed.clear();
+
+    let lock_wl_surface = f.state().lock_surfaces[&output].wl_surface().clone();
+    f.state().mark_dirty_for_surface(&lock_wl_surface);
+
+    assert!(
+        f.state().redraws_needed.contains(&output),
+        "the lock screen itself keeps redrawing (its clock, the password field)"
     );
 }

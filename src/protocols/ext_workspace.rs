@@ -56,6 +56,10 @@ pub struct ExtWorkspaceManagerState {
     /// Name of the workspace currently carrying the `active` bit (the focused
     /// output's incumbent), diffed each refresh to emit state flips.
     active: Option<String>,
+    /// Live outputs the group output_enter set was last reconciled against.
+    reconciled_outputs: Vec<Output>,
+    /// A client bound a wl_output since the last reconcile.
+    output_bindings_changed: bool,
 }
 
 pub struct ExtWorkspaceGlobalData {
@@ -90,7 +94,15 @@ impl ExtWorkspaceManagerState {
             instances: Vec::new(),
             workspaces: BTreeSet::new(),
             active: None,
+            reconciled_outputs: Vec::new(),
+            output_bindings_changed: false,
         }
+    }
+
+    /// Call from `OutputHandler::output_bound`: the next `refresh` delivers the
+    /// group output_enter for the new wl_output.
+    pub fn output_bound(&mut self) {
+        self.output_bindings_changed = true;
     }
 }
 
@@ -130,9 +142,10 @@ fn create_workspace_handle<D>(
 /// incumbent the protocol projects. `outputs` are the live outputs (those
 /// with a wl_output global).
 ///
-/// Runs every frame: the manager global predates every wl_output global and
-/// clients bind outputs on their own schedule, so output_enter can only be
-/// delivered by diffing per frame, as the protocol requires.
+/// Called every frame, so it returns before touching any client when nothing
+/// changed. The manager global predates every wl_output global and clients
+/// bind outputs on their own schedule, so group outputs are reconciled when
+/// the live output set changes or a client binds a wl_output (`output_bound`).
 pub fn refresh<D>(
     ws_state: &mut ExtWorkspaceManagerState,
     bookmarks: &BTreeMap<String, [f64; 2]>,
@@ -141,10 +154,17 @@ pub fn refresh<D>(
 ) where
     D: Dispatch<ExtWorkspaceHandleV1, ()> + 'static,
 {
+    let registry_changed = !bookmarks.keys().eq(ws_state.workspaces.iter());
+    let active_changed = ws_state.active.as_deref() != active;
+    let outputs_changed = std::mem::take(&mut ws_state.output_bindings_changed)
+        || ws_state.reconciled_outputs != outputs;
+    if !(registry_changed || active_changed || outputs_changed) {
+        return;
+    }
+
     let live: BTreeSet<String> = bookmarks.keys().cloned().collect();
     let created: Vec<String> = live.difference(&ws_state.workspaces).cloned().collect();
     let removed: Vec<String> = ws_state.workspaces.difference(&live).cloned().collect();
-    let active_changed = ws_state.active.as_deref() != active;
 
     let old_active = ws_state.active.clone();
     let display = ws_state.display.clone();
@@ -155,7 +175,7 @@ pub fn refresh<D>(
         let mut changed = false;
 
         // Reconcile group outputs only while the group handle is live.
-        if let Some(group) = inst.group.clone() {
+        if outputs_changed && let Some(group) = inst.group.clone() {
             // The distinct wl_output resources this client has bound across the
             // live outputs. Each distinct resource gets its own enter; the
             // dedup only guards against the same resource being listed twice.
@@ -228,6 +248,9 @@ pub fn refresh<D>(
 
     ws_state.workspaces = live;
     ws_state.active = active.map(str::to_owned);
+    if outputs_changed {
+        ws_state.reconciled_outputs = outputs.to_vec();
+    }
 }
 
 /// Retract a disconnecting output from every bound client's group via

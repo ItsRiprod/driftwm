@@ -236,8 +236,8 @@ impl DriftWm {
             &mut self.foreign_toplevel_state,
             output,
         );
-        // ext-workspace output_enter is reconciled per frame in `refresh` (the
-        // client hasn't bound the new wl_output global yet at this point).
+        // ext-workspace output_enter follows once the client binds the new
+        // wl_output global (`OutputHandler::output_bound`), which it hasn't yet.
     }
 
     /// Backend-independent disconnect policy for an output. Runs whether the

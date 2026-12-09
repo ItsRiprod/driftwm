@@ -309,6 +309,7 @@ pub fn post_render(state: &mut crate::state::DriftWm, output: &Output) {
     };
     let viewport_size = crate::state::output_logical_size(output);
     let visible_rect = canvas::visible_canvas_rect(camera.to_i32_round(), viewport_size, zoom);
+    let lock_frame = state.session_lock.renders_lock_frame();
 
     for window in state.stage.windows().filter_map(|w| w.client()) {
         let Some(loc) = state.stage.position_of(window) else {
@@ -317,7 +318,7 @@ pub fn post_render(state: &mut crate::state::DriftWm, output: &Output) {
         let geom_loc = window.geometry().loc;
         let mut bbox = window.bbox_with_popups();
         bbox.loc += loc - geom_loc;
-        let on_screen = visible_rect.overlaps(bbox);
+        let on_screen = !lock_frame && visible_rect.overlaps(bbox);
 
         window.send_frame(
             output,
@@ -344,7 +345,6 @@ pub fn post_render(state: &mut crate::state::DriftWm, output: &Output) {
     // Scoped to its own block: `layer_map_for_output` below re-locks the same
     // mutex, so holding this one open would deadlock.
     {
-        let lock_frame = state.session_lock.renders_lock_frame();
         let output_fullscreen = state.is_output_visually_fullscreen(output);
         let layer_map = layer_map_for_output(output);
         for layer_surface in layer_map.layers() {
@@ -362,14 +362,15 @@ pub fn post_render(state: &mut crate::state::DriftWm, output: &Output) {
     // Canvas-positioned widgets pan with the viewport, so throttle them
     // off-screen like toplevels (unlike the screen-fixed layer surfaces above).
     for cl in &state.canvas_layers {
-        let on_screen = cl.position.is_none_or(|pos| {
-            let sb = cl.surface.bbox_with_popups();
-            let bbox = smithay::utils::Rectangle::new(
-                (pos.x + sb.loc.x, pos.y + sb.loc.y).into(),
-                sb.size,
-            );
-            visible_rect.overlaps(bbox)
-        });
+        let on_screen = !lock_frame
+            && cl.position.is_none_or(|pos| {
+                let sb = cl.surface.bbox_with_popups();
+                let bbox = smithay::utils::Rectangle::new(
+                    (pos.x + sb.loc.x, pos.y + sb.loc.y).into(),
+                    sb.size,
+                );
+                visible_rect.overlaps(bbox)
+            });
         cl.surface.send_frame(
             output,
             time,
