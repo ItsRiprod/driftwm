@@ -1033,6 +1033,25 @@ impl TextView {
         })
     }
 
+    pub fn glyph_at(&mut self, x: f64, y: f64) -> Option<Position> {
+        let scale = f64::from(self.scale);
+        let pad = self.margin();
+        let y = ((y - pad) * scale) as f32;
+        self.lay_out()?;
+        let x = ((x - pad) * scale) as f32 - self.shift_at(y);
+        self.editor.with_buffer(|buffer| {
+            buffer
+                .layout_runs()
+                .filter(|run| (run.line_top..run.line_top + run.line_height).contains(&y))
+                .find_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .find(|glyph| glyph.w > 0.0 && (glyph.x..glyph.x + glyph.w).contains(&x))
+                        .map(|glyph| (run.line_i, glyph.start))
+                })
+        })
+    }
+
     pub fn run_at(&mut self, x: f64, y: f64) -> Option<usize> {
         let scale = f64::from(self.scale);
         let pad = self.margin();

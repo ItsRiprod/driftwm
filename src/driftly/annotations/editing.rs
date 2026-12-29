@@ -17,7 +17,8 @@ use smithay::wayland::selection::data_device::{
     SelectionRequestError, request_data_device_client_selection, set_data_device_selection,
 };
 
-use super::editor::{Key, TextKind, Typeset, key_for};
+use super::editor::{Key, TextKind, TextView, Typeset, key_for};
+use super::rewrite::Position;
 use super::{Editing, Laser};
 use crate::state::DriftWm;
 
@@ -169,7 +170,7 @@ impl DriftWm {
         self.emit_annotation(&Event::Edited { id, text, revision });
     }
 
-    fn with_edited<R>(&self, f: impl FnOnce(&mut super::editor::TextView) -> R) -> Option<R> {
+    fn with_edited<R>(&self, f: impl FnOnce(&mut TextView) -> R) -> Option<R> {
         let id = self.annotations.editing.as_ref()?.id;
         self.annotations.texts.borrow_mut().get_mut(id).map(f)
     }
@@ -506,37 +507,46 @@ impl DriftWm {
         toggled
     }
 
-    pub(crate) fn toggle_note_task(&mut self, id: Id, at: SmithayPoint<f64, Logical>) -> bool {
+    fn markdown_spot(
+        &self,
+        id: Id,
+        at: SmithayPoint<f64, Logical>,
+        find: impl FnOnce(&mut TextView, f64, f64) -> Option<Position>,
+        keep: impl FnOnce(&str, usize, usize) -> bool,
+    ) -> Option<Position> {
         if self.annotations.subscribers.is_empty() {
-            return false;
+            return None;
         }
-        let Some(item) = self.annotations.item(id) else {
-            return false;
-        };
-        let Some(shape) = self.annotation_shape(item) else {
-            return false;
-        };
+        let item = self.annotations.item(id)?;
+        let shape = self.annotation_shape(item)?;
         if TextKind::of(&shape) != TextKind::Markdown {
-            return false;
+            return None;
         }
-        let Some(rect) = self.annotation_rect(item) else {
-            return false;
-        };
-        let spot = self
-            .annotations
-            .texts
-            .borrow_mut()
-            .get_mut(id)
-            .and_then(|view| view.task_at(at.x - rect.x, at.y - rect.y));
-        let Some((line, index)) = spot.filter(|(line, index)| {
-            shape
-                .text()
-                .is_some_and(|text| driftly_core::edit::toggle_task(text, *line, *index).is_some())
-        }) else {
+        let rect = self.annotation_rect(item)?;
+        let (line, index) = find(
+            self.annotations.texts.borrow_mut().get_mut(id)?,
+            at.x - rect.x,
+            at.y - rect.y,
+        )?;
+        keep(shape.text()?, line, index).then_some((line, index))
+    }
+
+    pub(crate) fn toggle_note_task(&mut self, id: Id, at: SmithayPoint<f64, Logical>) -> bool {
+        let Some((line, index)) =
+            self.markdown_spot(id, at, TextView::task_at, |text, line, index| {
+                driftly_core::edit::toggle_task(text, line, index).is_some()
+            })
+        else {
             return false;
         };
         self.emit_annotation(&Event::ToggleWanted { id, line, index });
         true
+    }
+
+    pub(crate) fn note_link_at(&self, id: Id, at: SmithayPoint<f64, Logical>) -> Option<Position> {
+        self.markdown_spot(id, at, TextView::glyph_at, |text, line, index| {
+            driftly_core::markdown::note_link(text, line, index).is_some()
+        })
     }
 
     fn want_run(&mut self, id: Id, rect: Rect, at: SmithayPoint<f64, Logical>) -> bool {

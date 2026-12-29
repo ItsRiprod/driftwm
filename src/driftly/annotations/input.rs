@@ -30,6 +30,7 @@ enum GrabMode {
     Move {
         originals: Vec<Drag>,
         handle: Option<(Handle, Point)>,
+        link: Option<(Id, usize, usize)>,
     },
     Marquee {
         mode: SelectMode,
@@ -143,7 +144,9 @@ impl PointerGrab<DriftWm> for ItemGrab {
         }
         self.moved = true;
         match &self.mode {
-            GrabMode::Move { originals, handle } => {
+            GrabMode::Move {
+                originals, handle, ..
+            } => {
                 data.annotations.drag = originals
                     .iter()
                     .map(|original| Drag {
@@ -174,8 +177,17 @@ impl PointerGrab<DriftWm> for ItemGrab {
         }
         let at = handle.current_location();
         match &self.mode {
-            GrabMode::Move { originals, handle } => {
+            GrabMode::Move {
+                originals,
+                handle,
+                link,
+            } => {
                 self.drop_moved(data, originals, *handle, at);
+                if !self.moved
+                    && let Some((id, line, index)) = *link
+                {
+                    data.emit_annotation(&Event::LinkWanted { id, line, index });
+                }
             }
             GrabMode::Marquee { mode, under } => self.finish_marquee(data, *mode, *under, at),
         }
@@ -409,15 +421,22 @@ impl DriftWm {
         else {
             return false;
         };
+        let link = match (handle, plain) {
+            (None, true) => self
+                .note_link_at(id, canvas)
+                .map(|(line, index)| (id, line, index)),
+            _ => None,
+        };
         self.emit_annotation(&Event::Clicked { id });
         let now = std::time::Instant::now();
         let held = handle.map(|(handle, _)| handle);
         let note = matches!(clicked, Shape::Note { .. });
-        let again = self
-            .annotations
-            .last_click
-            .replace((id, held, now))
-            .is_some_and(|(last, on, at)| {
+        let last = match link {
+            Some(_) => self.annotations.last_click.take(),
+            None => self.annotations.last_click.replace((id, held, now)),
+        };
+        let again = link.is_none()
+            && last.is_some_and(|(last, on, at)| {
                 last == id && on == held && now.duration_since(at) < DOUBLE_CLICK
             });
         if again
@@ -458,7 +477,11 @@ impl DriftWm {
             Some(_) => CursorIcon::Crosshair,
             None => CursorIcon::Grabbing,
         };
-        let grab = GrabMode::Move { originals, handle };
+        let grab = GrabMode::Move {
+            originals,
+            handle,
+            link,
+        };
         self.start_item_grab(grab, icon, canvas, button, state, time);
         true
     }

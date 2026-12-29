@@ -3272,3 +3272,75 @@ fn a_note_with_frontmatter_is_as_tall_as_the_same_note_without_it() {
         without.h
     );
 }
+
+fn glyph_on(f: &mut Fixture, wanted: std::ops::Range<usize>) -> Option<(f64, f64)> {
+    let bounds = f.state().annotation_query()[0].bounds.unwrap();
+    let state = f.state();
+    let mut texts = state.annotations.texts.borrow_mut();
+    let view = texts.get_mut(1)?;
+    (0..bounds.h as i32)
+        .flat_map(|y| (0..bounds.w as i32).map(move |x| (x, y)))
+        .find(|(x, y)| {
+            view.glyph_at(f64::from(*x), f64::from(*y))
+                .is_some_and(|(line, index)| line == 0 && wanted.contains(&index))
+        })
+        .map(|(x, y)| (bounds.x + f64::from(x), bounds.y + f64::from(y)))
+}
+
+#[test]
+fn releasing_a_click_on_a_note_link_asks_the_daemon_to_open_it_and_a_drag_does_not() {
+    fonts();
+    let text = "see [[Other]] now";
+    let (mut f, _server, mut events) = board(vec![note(1, text)]);
+    let link = glyph_on(&mut f, 6..11).expect("the link label is drawn");
+    let plain = glyph_on(&mut f, 0..3).expect("the plain word is drawn");
+    assert!(click(&mut f, link));
+    let seen = received(&mut events);
+    assert!(
+        matches!(
+            seen[..],
+            [
+                Event::Clicked { id: 1 },
+                Event::LinkWanted {
+                    id: 1,
+                    line: 0,
+                    index: 6..11
+                }
+            ]
+        ),
+        "{seen:?}"
+    );
+    assert!(click(&mut f, plain));
+    assert_eq!(
+        received(&mut events),
+        [Event::Clicked { id: 1 }],
+        "a link click never starts a double click"
+    );
+    assert!(click(&mut f, plain));
+    assert_eq!(
+        received(&mut events),
+        [Event::Clicked { id: 1 }, Event::EditWanted { id: 1 }]
+    );
+    drag(&mut f, &[], link, Some((link.0 + 200.0, link.1 + 80.0)));
+    let seen = received(&mut events);
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, Event::LinkWanted { .. })),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|event| matches!(event, Event::Changed { .. })),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_link_to_something_other_than_a_markdown_file_is_an_ordinary_click() {
+    fonts();
+    let (mut f, _server, mut events) = board(vec![note(1, "see [web](https://example.com)")]);
+    let link = glyph_on(&mut f, 5..8).expect("the link label is drawn");
+    assert!(click(&mut f, link));
+    assert_eq!(received(&mut events), [Event::Clicked { id: 1 }]);
+}

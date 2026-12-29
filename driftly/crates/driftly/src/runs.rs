@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use driftly_core::code::blocks;
 use driftly_core::fence::Write;
@@ -121,7 +121,6 @@ pub enum Status {
     Code(i32),
     Signal(i32),
     Ended,
-    Stopped,
 }
 
 impl Status {
@@ -134,19 +133,13 @@ impl Status {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Exit {
-    pub status: Status,
-    pub took: Duration,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
     Started(u32),
     Failed(String),
     Output(String),
     WriteFailed(String),
-    Exited(Exit, String),
+    Exited(Status, String),
 }
 
 #[derive(Default)]
@@ -305,9 +298,9 @@ impl Context {
         self.post(Update::Started(pid));
     }
 
-    fn ended(&self, exit: Exit, output: String) {
+    fn ended(&self, status: Status, output: String) {
         lock(&self.group).ended = true;
-        self.post(Update::Exited(exit, output));
+        self.post(Update::Exited(status, output));
     }
 
     fn failed(&self, error: String) {
@@ -472,7 +465,6 @@ fn launch(
 }
 
 fn plain(context: &Context, job: Job, sink: &Sink) {
-    let started = Instant::now();
     let (mut child, mut reader, mut output, script) = match launch(context, job, sink) {
         Ok(launched) => launched,
         Err(error) => return context.failed(error),
@@ -480,7 +472,7 @@ fn plain(context: &Context, job: Job, sink: &Sink) {
     context.started(child.id());
     let mut buffer = vec![0; CHUNK];
     let mut shown = String::new();
-    let mut next = started;
+    let mut next = Instant::now();
     let mut dirty = false;
     loop {
         if dirty {
@@ -514,15 +506,11 @@ fn plain(context: &Context, job: Job, sink: &Sink) {
     let status = child.wait().map_or(Status::Ended, Status::of);
     lock(&context.group).ended = true;
     drop(script);
-    let exit = Exit {
-        status,
-        took: started.elapsed(),
-    };
     let (shown, failed) = output.finish();
     if let Some(error) = failed {
         context.post(Update::WriteFailed(error));
     }
-    context.ended(exit, shown);
+    context.ended(status, shown);
 }
 
 fn fifo(context: &Context) -> Result<(Scratch, File), String> {
@@ -597,15 +585,8 @@ fn watch(context: &Context, job: &Job, mut terminal: Command) -> Result<Status, 
 }
 
 fn in_terminal(context: &Context, job: &Job, terminal: Command) {
-    let started = Instant::now();
     match watch(context, job, terminal) {
-        Ok(status) => context.ended(
-            Exit {
-                status,
-                took: started.elapsed(),
-            },
-            String::new(),
-        ),
+        Ok(status) => context.ended(status, String::new()),
         Err(error) => context.failed(error),
     }
 }
@@ -736,41 +717,7 @@ fn cut(
     (at, dropped)
 }
 
-fn clock(at: SystemTime) -> String {
-    let seconds = at
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let seconds = libc::time_t::try_from(seconds).unwrap_or_default();
-    let mut local: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::localtime_r(&seconds, &mut local) };
-    format!(
-        "{:02}:{:02}:{:02}",
-        local.tm_hour, local.tm_min, local.tm_sec
-    )
-}
-
-fn took(took: Duration) -> String {
-    let seconds = took.as_secs();
-    match seconds {
-        0..60 => format!("{:.1} s", took.as_secs_f64()),
-        60..3600 => format!("{} min {} s", seconds / 60, seconds % 60),
-        _ => format!("{} h {} min", seconds / 3600, seconds / 60 % 60),
-    }
-}
-
-pub fn entry(at: SystemTime, exit: Option<&Exit>, output: &str, cap: usize) -> String {
-    let state = match exit {
-        None => "running".to_string(),
-        Some(exit) => {
-            let status = match exit.status {
-                Status::Code(code) => format!("exit {code}"),
-                Status::Signal(signal) => format!("signal {signal}"),
-                Status::Ended => "ended".to_string(),
-                Status::Stopped => "stopped".to_string(),
-            };
-            format!("{status} after {}", took(exit.took))
-        }
-    };
+pub fn entry(output: &str, cap: usize) -> String {
     let output = output.strip_suffix('\n').unwrap_or(output);
     let longest = output
         .split(|c| c != '`')
@@ -778,7 +725,7 @@ pub fn entry(at: SystemTime, exit: Option<&Exit>, output: &str, cap: usize) -> S
         .max()
         .unwrap_or_default();
     let fence = "`".repeat(longest.max(2) + 1);
-    let header = format!("**{}** {state}\n{fence}text\n", clock(at));
+    let header = format!("{fence}text\n");
     let room = cap.saturating_sub(header.chars().count() + fence.len() + 1);
     let (at, _) = cut(output, output.chars().count(), room, |_| true);
     match &output[at..] {
@@ -955,17 +902,17 @@ pub(crate) mod tests {
             }
         }
 
-        fn exit(&self, run: u64) -> (Exit, String) {
+        fn exit(&self, run: u64) -> (Status, String) {
             loop {
                 match self.next(run) {
-                    Update::Exited(exit, output) => return (exit, output),
+                    Update::Exited(status, output) => return (status, output),
                     Update::Started(_) | Update::Output(_) => {}
                     Update::Failed(error) | Update::WriteFailed(error) => panic!("{error}"),
                 }
             }
         }
 
-        fn note(&mut self, body: &str) -> (Exit, String) {
+        fn note(&mut self, body: &str) -> (Status, String) {
             let run = self.runs.start(self.job(body), Sink::Note { cap: 4000 });
             self.exit(run)
         }
@@ -994,8 +941,8 @@ pub(crate) mod tests {
     #[test]
     fn stderr_and_stdout_keep_their_order() {
         let mut bench = Bench::new("order");
-        let (exit, output) = bench.note("echo a; echo b >&2; echo c; echo d >&2; exit 3");
-        assert_eq!(exit.status, Status::Code(3));
+        let (status, output) = bench.note("echo a; echo b >&2; echo c; echo d >&2; exit 3");
+        assert_eq!(status, Status::Code(3));
         assert_eq!(output, "a\nb\nc\nd\n");
     }
 
@@ -1024,8 +971,8 @@ pub(crate) mod tests {
         let now = Instant::now();
         bench.runs.stop_all(now);
         assert_eq!(bench.runs.due(), Some(now + GRACE));
-        let (exit, _) = bench.exit(run);
-        assert_eq!(exit.status, Status::Signal(libc::SIGTERM));
+        let (status, _) = bench.exit(run);
+        assert_eq!(status, Status::Signal(libc::SIGTERM));
         assert!(gone(leader) && gone(child));
     }
 
@@ -1045,8 +992,8 @@ pub(crate) mod tests {
         assert!(bench.rx.recv_timeout(Duration::from_millis(200)).is_err());
         bench.runs.stop_due(now + GRACE);
         assert_eq!(bench.runs.due(), None);
-        let (exit, _) = bench.exit(run);
-        assert_eq!(exit.status, Status::Signal(libc::SIGKILL));
+        let (status, _) = bench.exit(run);
+        assert_eq!(status, Status::Signal(libc::SIGKILL));
     }
 
     #[test]
@@ -1096,8 +1043,8 @@ pub(crate) mod tests {
         let run = bench.runs.start_in_terminal(job, &cmd, &[]).unwrap();
         let pid = bench.started(run);
         assert!(pid > 1);
-        let (exit, output) = bench.exit(run);
-        assert_eq!((exit.status, output.as_str()), (Status::Code(4), ""));
+        let (status, output) = bench.exit(run);
+        assert_eq!((status, output.as_str()), (Status::Code(4), ""));
         let seen = std::fs::read_to_string(bench.root.join("work/seen")).unwrap();
         assert_eq!(seen, "7\n");
         assert_eq!(std::fs::read_dir(&bench.runs.dir).unwrap().count(), 0);
@@ -1158,24 +1105,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_backtick_run_lengthens_the_fence() {
-        let at = SystemTime::now();
-        let exit = Exit {
-            status: Status::Code(0),
-            took: Duration::from_millis(1500),
-        };
-        let shown = entry(at, Some(&exit), "a ```` b\n", 4000);
-        assert_eq!(
-            shown,
-            format!(
-                "**{}** exit 0 after 1.5 s\n`````text\na ```` b\n`````",
-                clock(at)
-            )
-        );
-        assert_eq!(
-            entry(at, None, "", 4000),
-            format!("**{}** running\n```text\n```", clock(at))
-        );
-        let long = entry(at, None, &"line\n".repeat(100), 100);
+        assert_eq!(entry("a ```` b\n", 4000), "`````text\na ```` b\n`````");
+        assert_eq!(entry("", 4000), "```text\n```");
+        let long = entry(&"line\n".repeat(100), 100);
         assert!(long.chars().count() <= 100 && long.ends_with("line\n```"));
     }
 
@@ -1213,11 +1145,10 @@ pub(crate) mod tests {
             written(Write::Append, Some(&title), old, "new", 20),
             "# log\n\nnew"
         );
-        let at = SystemTime::now();
-        let long = entry(at, None, &"line\n".repeat(100), room(Some(&title), 100));
+        let long = entry(&"line\n".repeat(100), room(Some(&title), 100));
         let page = written(Write::Replace, Some(&title), "", &long, 100);
         assert!(
-            page.starts_with("# log\n\n**") && page.chars().count() <= 100,
+            page.starts_with("# log\n\n```text\n") && page.chars().count() <= 100,
             "{page}"
         );
     }

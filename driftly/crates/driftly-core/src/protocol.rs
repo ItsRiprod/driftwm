@@ -299,6 +299,7 @@ pub enum Event {
     EditWanted { id: Id },
     ToggleWanted { id: Id, line: usize, index: usize },
     RunWanted { id: Id, block: usize },
+    LinkWanted { id: Id, line: usize, index: usize },
 }
 
 #[cfg(test)]
@@ -498,6 +499,14 @@ mod tests {
             "{\"toggle_wanted\":{\"id\":4,\"line\":2,\"index\":6}}"
         );
         assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), toggle);
+        let link = Event::LinkWanted {
+            id: 4,
+            line: 0,
+            index: 3,
+        };
+        let text = serde_json::to_string(&link).unwrap();
+        assert_eq!(text, "{\"link_wanted\":{\"id\":4,\"line\":0,\"index\":3}}");
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), link);
     }
 
     #[test]

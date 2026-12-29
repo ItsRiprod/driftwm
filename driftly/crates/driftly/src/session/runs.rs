@@ -15,7 +15,7 @@ use super::links::Placed;
 use super::{Session, respond};
 use crate::command::{ArrowArgs, BlockRef, NoteArgs, Target};
 use crate::daemon::Responder;
-use crate::runs::{Exit, Job, Runs, Sink, Status, Update};
+use crate::runs::{Job, Runs, Sink, Status, Update};
 
 const ARMED: Duration = Duration::from_secs(3);
 const GAP: f64 = 48.0;
@@ -38,15 +38,9 @@ pub(super) struct Page {
 }
 
 impl Page {
-    fn text(
-        &self,
-        previous: &str,
-        started: SystemTime,
-        exit: Option<&Exit>,
-        shown: &str,
-    ) -> String {
+    fn text(&self, previous: &str, shown: &str) -> String {
         let title = self.title.as_deref();
-        let entry = crate::runs::entry(started, exit, shown, crate::runs::room(title, self.cap));
+        let entry = crate::runs::entry(shown, crate::runs::room(title, self.cap));
         crate::runs::written(self.write, title, previous, &entry, self.cap)
     }
 }
@@ -60,8 +54,8 @@ struct Output {
 }
 
 impl Output {
-    fn text(&self, started: SystemTime, exit: Option<&Exit>, shown: &str) -> String {
-        self.page.text(&self.previous, started, exit, shown)
+    fn text(&self, shown: &str) -> String {
+        self.page.text(&self.previous, shown)
     }
 }
 
@@ -549,7 +543,7 @@ impl Session {
                 let (code, signal) = match last.and_then(|last| last.status) {
                     Some(Status::Code(code)) => (Some(code), None),
                     Some(Status::Signal(signal)) => (None, Some(signal)),
-                    Some(Status::Ended | Status::Stopped) | None => (None, None),
+                    Some(Status::Ended) | None => (None, None),
                 };
                 json!({
                     "id": key.0,
@@ -765,7 +759,7 @@ impl Session {
             Some(note) => (note, false),
             None => {
                 let at = self.column(wanted.id, bounds, &shown)?;
-                let text = page.text("", SystemTime::now(), None, "");
+                let text = page.text("", "");
                 let args = self.output_note(wanted.id, at, None, Some(text));
                 (self.place_output(wanted.id, args)?, true)
             }
@@ -791,7 +785,7 @@ impl Session {
             .min()
     }
 
-    fn column(
+    pub(super) fn column(
         &self,
         source: Id,
         bounds: Option<Rect>,
@@ -834,7 +828,7 @@ impl Session {
         self.began(launch.key, run, target, Some(output))
     }
 
-    fn output_note(
+    pub(super) fn output_note(
         &self,
         source: Id,
         at: Point,
@@ -874,7 +868,12 @@ impl Session {
         Ok(note)
     }
 
-    fn join_output(&mut self, source: Id, note: Id, selected: Vec<Id>) -> Result<(), String> {
+    pub(super) fn join_output(
+        &mut self,
+        source: Id,
+        note: Id,
+        selected: Vec<Id>,
+    ) -> Result<(), String> {
         let arrow = ArrowArgs {
             ends: Some((Anchor::Item(source), Anchor::Item(note))),
             route: None,
@@ -981,7 +980,7 @@ impl Session {
                 self.runs.active[index].error.get_or_insert(error.clone());
                 self.end_run(index, None, &format!("{error}\n"));
             }
-            Update::Exited(exit, shown) => self.end_run(index, Some(exit), &shown),
+            Update::Exited(status, shown) => self.end_run(index, Some(status), &shown),
         }
     }
 
@@ -1001,7 +1000,7 @@ impl Session {
             self.runs.forget_output(output.note);
             return;
         }
-        let text = output.text(active.started, None, shown);
+        let text = output.text(shown);
         let (note, file) = (output.note, output.page.file.clone());
         if let Some(output) = self.runs.active[index].output.as_mut() {
             output.seen.insert(stamp(&text));
@@ -1055,14 +1054,12 @@ impl Session {
         );
     }
 
-    fn end_run(&mut self, index: usize, exit: Option<Exit>, shown: &str) {
+    fn end_run(&mut self, index: usize, status: Option<Status>, shown: &str) {
         let active = self.runs.active.remove(index);
         if active.gone {
             return;
         }
-        let passed = !active.stopped
-            && active.error.is_none()
-            && exit.is_some_and(|exit| exit.status == Status::Code(0));
+        let passed = !active.stopped && active.error.is_none() && status == Some(Status::Code(0));
         if !active.orphan {
             self.runs.last.insert(
                 active.key,
@@ -1073,17 +1070,13 @@ impl Session {
                     },
                     started: active.started,
                     target: active.target,
-                    status: exit.map(|exit| exit.status),
+                    status,
                     error: active.error,
                 },
             );
         }
         if let Some(mut output) = active.output.filter(|output| self.holds(output)) {
-            let ended = exit.unwrap_or(Exit {
-                status: Status::Ended,
-                took: active.started.elapsed().unwrap_or_default(),
-            });
-            let text = output.text(active.started, Some(&ended), shown);
+            let text = output.text(shown);
             let typing = self.typing == Some(output.note);
             if output.page.temp && active.stopped {
                 self.runs.waiting.remove(&output.note);
@@ -1190,11 +1183,7 @@ impl Session {
             .filter(|active| !active.gone)
             .filter_map(|active| {
                 let output = active.output.as_ref().filter(|output| self.holds(output))?;
-                let stopped = Exit {
-                    status: Status::Stopped,
-                    took: active.started.elapsed().unwrap_or_default(),
-                };
-                let text = output.text(active.started, Some(&stopped), &output.shown);
+                let text = output.text(&output.shown);
                 Some((
                     output.note,
                     output.page.file.clone(),
@@ -1746,7 +1735,6 @@ mod tests {
         desk.undo();
         assert!(desk.session.board.object(note).is_some());
         assert_eq!(desk.arrows().len(), 1);
-        assert!(!desk.text(note).contains("running"), "{}", desk.text(note));
         let again = desk.run(id, 0).unwrap()["note"].as_u64().unwrap();
         assert_eq!(again, note);
         assert_eq!(desk.arrows().len(), 1);
@@ -1772,9 +1760,8 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        for written in [text(log), text(note)] {
-            assert!(written.contains(" stopped after "), "{written}");
-            assert!(!written.contains("running"), "{written}");
+        for (written, line) in [(text(log), "first"), (text(note), "second")] {
+            assert!(written.ends_with(&format!("{line}\n```")), "{written}");
         }
         assert_eq!(
             std::fs::read_to_string(desk.path("log.md")).unwrap(),
@@ -1985,7 +1972,7 @@ mod tests {
         assert_eq!(started["target"], "note:log");
         desk.ended();
         let text = desk.text(titled);
-        assert!(text.starts_with("# log\n\nold\n\n**"), "{text}");
+        assert!(text.starts_with("# log\n\nold\n\n```text\n"), "{text}");
         assert!(desk.arrows().is_empty());
     }
 
@@ -1997,7 +1984,7 @@ mod tests {
         desk.written(note, "hi");
         desk.stop();
         let text = desk.text(note);
-        assert!(text.starts_with("# build log\n\n**"), "{text}");
+        assert!(text.starts_with("# build log\n\n```text\n"), "{text}");
         assert_eq!(text.matches("```text").count(), 1, "{text}");
         assert_eq!(desk.arrows(), [(Anchor::Item(source), Anchor::Item(note))]);
         assert_eq!(desk.run(source, 0).unwrap()["note"], note);
@@ -2033,7 +2020,7 @@ mod tests {
         let note = desk.run(source, 0).unwrap()["note"].as_u64().unwrap();
         desk.ended();
         let text = desk.text(note);
-        assert!(text.starts_with("# day\n\nkept\n\n**"), "{text}");
+        assert!(text.starts_with("# day\n\nkept\n\n```text\n"), "{text}");
         desk.settle("written", |session| !session.writing());
         assert_eq!(
             std::fs::read_to_string(desk.path("day.md")).unwrap(),
@@ -2118,5 +2105,104 @@ mod tests {
             .find(|object| matches!(object.shape, Shape::Connector { .. }))
             .unwrap();
         assert_eq!(arrow.color.to_string(), "#ff8800");
+    }
+
+    fn linked_to(desk: &Desk, path: &str) -> Vec<Id> {
+        desk.session
+            .board
+            .objects
+            .iter()
+            .filter(|object| object.shape.file() == Some(path))
+            .map(|object| object.id)
+            .collect()
+    }
+
+    #[test]
+    fn a_link_click_opens_its_file_as_a_joined_sticky_note_once_and_undoes_in_one_step() {
+        let mut desk = Desk::new("link-open");
+        let other = desk.path("Other.md");
+        std::fs::write(&other, "# Other\nbody").unwrap();
+        let source = desk.linked("plan.md", "see [[Other]]", [10.0, 20.0]);
+        let (objects, depth) = (desk.session.board.objects.len(), desk.depth());
+        let click = Event::LinkWanted {
+            id: source,
+            line: 0,
+            index: 6,
+        };
+        desk.session.event(click.clone());
+        desk.settle("placed", |session| {
+            session.board.objects.len() == objects + 2
+        });
+        let [note] = linked_to(&desk, &other)[..] else {
+            panic!("no single note on {other}");
+        };
+        let made = desk.session.board.object(note).unwrap();
+        assert!(matches!(
+            made.shape,
+            Shape::Note {
+                style: NoteStyle::Sticky,
+                ..
+            }
+        ));
+        assert_eq!(desk.text(note), "# Other\nbody");
+        assert!(desk.at(note)[0] > 10.0 + 200.0, "{:?}", desk.at(note));
+        assert_eq!(desk.arrows(), [(Anchor::Item(source), Anchor::Item(note))]);
+        assert_eq!(desk.session.selection, [note]);
+        assert_eq!(desk.depth(), depth + 1);
+        let cameras = |desk: &Desk| {
+            let held = desk.held.lock().unwrap();
+            held.asked
+                .iter()
+                .filter(|asked| asked.get("Camera").is_some())
+                .count()
+        };
+        assert_eq!(cameras(&desk), 1);
+
+        desk.session.selection = vec![source];
+        desk.session.event(click);
+        assert_eq!(desk.session.board.objects.len(), objects + 2);
+        assert_eq!(linked_to(&desk, &other), [note]);
+        assert_eq!(desk.session.selection, [note]);
+        assert_eq!(desk.depth(), depth + 1);
+        assert_eq!(cameras(&desk), 2);
+
+        desk.undo();
+        assert_eq!(desk.session.board.objects.len(), objects);
+        assert!(desk.arrows().is_empty());
+    }
+
+    #[test]
+    fn a_markdown_link_is_found_from_the_folder_of_the_note_file() {
+        let mut desk = Desk::new("link-folder");
+        std::fs::create_dir_all(desk.root.join("notes/sub")).unwrap();
+        let other = desk.path("sub/other.md");
+        std::fs::write(&other, "inside").unwrap();
+        let source = desk.linked("plan.md", "[x](sub/other.md#top)", [0.0, 0.0]);
+        desk.session.event(Event::LinkWanted {
+            id: source,
+            line: 0,
+            index: 1,
+        });
+        desk.settle("placed", |session| {
+            session
+                .board
+                .objects
+                .iter()
+                .any(|object| object.shape.file() == Some(other.as_str()))
+        });
+        let [note] = linked_to(&desk, &other)[..] else {
+            panic!("no single note on {other}");
+        };
+        assert_eq!(desk.text(note), "inside");
+    }
+
+    #[test]
+    fn a_relative_link_in_a_note_without_a_file_has_no_folder() {
+        let mut desk = Desk::new("link-unlinked");
+        let source = desk.note("see [[Other]] or [[/abs/Elsewhere]]");
+        let error = desk.session.open_link(source, 0, 6).unwrap_err();
+        assert!(error.contains("has no folder"), "{error}");
+        assert!(desk.session.open_link(source, 0, 0).is_ok());
+        assert_eq!(desk.session.board.objects.len(), 1);
     }
 }

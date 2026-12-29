@@ -2644,6 +2644,10 @@ impl Session {
             Event::EditWanted { id } => self.begin_edit(id, Responder::Notify).map(drop),
             Event::ToggleWanted { id, line, index } => self.toggle(id, line, index),
             Event::RunWanted { id, block } => self.run_wanted(id, block),
+            Event::LinkWanted { id, line, index } => {
+                self.follow_link(id, line, index);
+                Ok(())
+            }
             Event::Context { id, at } => self
                 .clicked(id)
                 .and_then(|()| self.open_actions(Rect::new(at[0], at[1], 0.0, 0.0)))

@@ -99,6 +99,8 @@ pub(super) fn xkb_config(
     })
 }
 
+const MAX_UNREAD_BYTES_PER_CLIENT: usize = 1024 * 1024;
+
 impl DriftWm {
     pub fn new(
         dh: DisplayHandle,
@@ -131,6 +133,9 @@ impl DriftWm {
         system_keyboard: Option<driftwm::config::KeyboardLayout>,
         nested: bool,
     ) -> Self {
+        dh.backend_handle()
+            .set_default_max_buffer_size(MAX_UNREAD_BYTES_PER_CLIENT);
+
         // Scan system fonts off-thread so the first SSD title bar doesn't block
         // the event loop on a cold ~1s `FontSystem::new()`. The scan pings the
         // loop on completion to mark outputs dirty: udev renders are VBlank-gated,

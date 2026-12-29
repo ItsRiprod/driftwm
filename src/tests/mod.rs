@@ -154,6 +154,8 @@ mod snap_actions;
 mod soak;
 mod spawn;
 mod splash_handoff;
+#[path = "../driftly/tests/stalled_client.rs"]
+mod stalled_client;
 mod stand_in_parity;
 mod step_units;
 mod suspend_flows;

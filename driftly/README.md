@@ -189,6 +189,19 @@ the note's text and stops syncing, leaving the file as it is; a change still wai
 vanished file is dropped. Undo links the note again and reads it like a pasted note, so its board
 copy is never written over the file.
 
+Following links: a click on a link to a Markdown file in a note you are not typing in, such as
+`[[Other]]` or `[x](other.md)`, opens that file on the canvas as a sticky note linked to it,
+to the right of the note (below anything already there), joined to it by an arrow, selected and
+fitted into view. The new note and its arrow are one undo step. A wikilink without an extension
+names a `.md` file (`[[Other]]` is `Other.md`, `[[Plan|the plan]]` is `Plan.md`), and a
+`#heading` is ignored. A relative link is found from the folder of the note's own file, so a
+note that is not linked to a file follows only absolute and `~/` links and says so for the
+rest. When a note on the board is already linked to that file, the click selects it and fits
+it into view instead of adding another. A missing or unreadable file adds nothing and says why
+in a notification. A drag that starts on a link moves the note as usual, a double-click on a
+link does not start typing, and links to anything else (web pages, other files) do nothing on
+click.
+
 Lists continue as you type. Enter on a list item starts the next one (`- `, `2.`, or an unticked
 `- [ ] `) and carries the text after the cursor onto it; Enter on an empty item moves it out one
 level, or ends the list when it is already at the top. Numbered items after it are renumbered.
@@ -282,10 +295,8 @@ A linked note is read from its file before it runs. When the read changed the no
 does nothing and `driftly run` asks to run it again, so what runs is always what was shown. A
 broken linked note refuses to run, with the reason, as it refuses typing.
 
-Output in a note: each run is an entry, a bold start time and the run's state (`running`, then
-`exit 0 after 1.2 s`, `signal 15 after 3.0 s`, `ended after 0.1 s` or `stopped after 4.0 s`) above
-a `text` code block
-of the output. Standard output and errors come in the order they were written; colors and other
+Output in a note: each run is an entry, a `text` code block of the output with no status line;
+the block's run button shows how it ended. Standard output and errors come in the order they were written; colors and other
 terminal codes are dropped, and a line a program rewrites with `\r` (a progress bar) keeps its
 last version. The entry updates up to four times a second, and the note stays scrolled to its end
 while a run writes into it. A note with no file keeps the last 4000 characters and a `file:` note
@@ -322,8 +333,8 @@ daemon stops, and when its note or its block goes away (deleted, undone, cleared
 the note). Editing the code of a running block does not stop it, and adding or removing other
 blocks keeps a run, and its result, on its own block's button. Stopping sends SIGTERM to the
 program and everything it started, then SIGKILL 2 seconds later. A run stopped by a board switch
-or by the daemon stopping ends its output note's entry with `stopped after`, saved with the board
-and written to the note's file.
+or by the daemon stopping keeps the output so far in its note, saved with the board and written
+to the note's file.
 
 Results are never desktop notifications. A click or key that cannot start a block (a broken note,
 no `whiteboard.terminal`) says why in one, as every bound command does.
@@ -695,7 +706,8 @@ renamed to `NAME.json.unreadable-TIMESTAMP`, never overwritten.
 - Typing covers what the US layout produces; there is no compose key or input method.
 - A wrapped list item or quote line breaks its first row up to one indent earlier than its other
   rows.
-- A note's Markdown shows tables and images as source, and links do not react to clicks.
+- A note's Markdown shows tables and images as source. Only links to Markdown files react to
+  clicks; a wikilink is found by its path from the note's folder, not searched for by name.
 - A note shows at most 8192 pixels of its width.
 - A note holds up to 4000 characters, a linked note up to 65536; a longer file cannot be linked
   and makes a linked note broken.

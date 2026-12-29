@@ -1,15 +1,17 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use driftly_core::model::{Id, Shape};
+use driftly_core::markdown::note_link;
+use driftly_core::model::{Id, NoteStyle, Shape};
 use driftly_core::protocol::{Request, Response};
 use serde_json::{Value, json};
 
 use super::runs::{Launch, Wanted, answer_run};
 use super::{Session, respond};
 use crate::board::Object;
-use crate::command::{NoteArgs, OpenPlace, Target};
+use crate::command::{FitTarget, NoteArgs, OpenPlace, Target};
 use crate::daemon::{Msg, Responder};
 use crate::linked::{self, Links, Outcome};
 
@@ -19,6 +21,7 @@ const REPLY_WAIT: Duration = Duration::from_secs(5);
 pub(super) enum Placed {
     Reply(Responder),
     Output(Box<Launch>),
+    Link(Id),
 }
 
 enum Then {
@@ -327,6 +330,7 @@ impl Session {
                 Then::Place(_, Placed::Output(launch)) => {
                     answer_run(launch.reply(), Err(reason.into()))
                 }
+                Then::Place(_, Placed::Link(_)) => respond(&Responder::Notify, Err(reason.into())),
                 Then::Toggle(..) | Then::Nothing => {}
             }
         }
@@ -468,6 +472,73 @@ impl Session {
             }
             None => self.start_block(wanted, None, reply),
         }
+    }
+
+    pub(super) fn follow_link(&mut self, id: Id, line: usize, index: usize) {
+        if let Err(error) = self.open_link(id, line, index) {
+            respond(&Responder::Notify, Err(error));
+        }
+    }
+
+    pub(super) fn open_link(&mut self, id: Id, line: usize, index: usize) -> Result<(), String> {
+        let object = self.board.object(id).ok_or("the annotation is gone")?;
+        let Some(target) = object
+            .shape
+            .text()
+            .and_then(|text| note_link(text, line, index))
+        else {
+            return Ok(());
+        };
+        let sticky = matches!(
+            object.shape,
+            Shape::Note {
+                style: NoteStyle::Sticky,
+                ..
+            }
+        );
+        let folder = object
+            .shape
+            .file()
+            .and_then(|file| Path::new(file).parent())
+            .and_then(|folder| folder.to_str());
+        let path = match folder {
+            Some(folder) => crate::runs::output_path(&target, folder)?,
+            None if target.starts_with(['/', '~']) => crate::paths::expand(&target)?,
+            None => {
+                return Err(format!(
+                    "note {id} is not linked to a file, so {target} has no folder to be found in"
+                ));
+            }
+        };
+        driftly_core::model::valid_file(&path)?;
+        let known = self
+            .board
+            .objects
+            .iter()
+            .find(|object| object.shape.file() == Some(path.as_str()))
+            .map(|object| object.id);
+        if let Some(known) = known {
+            self.selection = vec![known];
+            self.sync()?;
+            return self.fit(FitTarget::Id(known)).map(drop);
+        }
+        let shown = self.query()?;
+        let bounds = self.bounds_in(&shown, id)?;
+        let at = self.column(id, Some(bounds), &shown)?;
+        let mut args = self.output_note(id, at, Some(path), None);
+        args.style = NoteStyle::Sticky;
+        if !sticky {
+            args.color = None;
+        }
+        self.note_file(args, Placed::Link(id)).map(drop)
+    }
+
+    fn link_placed(&mut self, source: Id, placed: &Value) -> Result<(), String> {
+        let note = placed["id"]
+            .as_u64()
+            .ok_or("the linked note was not placed")?;
+        self.join_output(source, note, vec![note])?;
+        self.fit(FitTarget::Id(note)).map(drop)
     }
 
     pub(super) fn refuse_broken(&self, id: Id, doing: &str) -> Result<(), String> {
@@ -838,6 +909,13 @@ impl Session {
                         let started =
                             placed.and_then(|value| self.output_placed(*launch, &value, selected));
                         answer_run(reply.as_ref(), started);
+                    }
+                    Placed::Link(source) => {
+                        if let Err(error) =
+                            placed.and_then(|value| self.link_placed(source, &value))
+                        {
+                            respond(&Responder::Notify, Err(error));
+                        }
                     }
                 }
                 Ok(())

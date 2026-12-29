@@ -184,7 +184,8 @@ title or label (the compositor never starts typing itself; the daemon answers wi
 `toggle_wanted { id, line, index }` on a click on a drawn checkbox outside typing (the daemon
 toggles the text with `driftly_core::edit::toggle_task` and patches), `run_wanted { id, block }`
 on a click on a run button, typing or not (the daemon starts the block, or stops it while it
-runs).
+runs), `link_wanted { id, line, index }` on the release of a plain click on a link to a
+Markdown file outside typing (the daemon opens or finds the linked note).
 The token lets the daemon ignore the cancellation of a pick it has already replaced.
 
 The revision counts every change to the item list: each `set` and `patch`, and the two changes
@@ -368,6 +369,16 @@ Text editing lives in the compositor (`src/driftly/annotations/editor.rs`, `edit
   touches only the lists on the edited lines
 - a click on a drawn box outside typing sends `toggle_wanted` and the daemon changes the text, as
   one undo step; the press is swallowed so the client under it never sees the release
+- links: `TextView::glyph_at` finds the source byte under a point (only drawn glyphs, so hidden
+  syntax never hits) and `driftly_core::markdown::note_link` decides whether a link to a
+  Markdown file covers it; the same function gives the daemon the target, so both halves agree.
+  A plain press on such a link still emits `clicked` and starts the move grab; the grab's
+  release without a drag emits `link_wanted`, and the press clears `last_click`, so neither a
+  drag nor a double-click is lost to links. The daemon (`follow_link`, `session/links.rs`)
+  resolves the target from the folder of the note's file (`runs::output_path`), selects and fits
+  a note already linked to that path, else places a sticky note with `note_file` and
+  `Placed::Link`, at the run-output spot (`column`) and joined by `join_output`, whose
+  `history.forget` makes note and arrow one undo step
 - run buttons (`marks::Button`): a panel carries `run`, its block's ordinal among the note's run
   fences, when the fence parses (`fence::spec`) and the block is runnable (`fence::runnable`:
   a `#!` first line, or a language in the `ui` runner list). The button is placed from the
@@ -512,16 +523,18 @@ Drawing notes from slice 2:
 Small hook calls in upstream files; everything else is in new files under `src/driftly/`
 (`activation.rs`, `annotations/`, `render.rs`, `tiling/`, three shaders in `shaders/`,
 `config.rs`, `virtual_pointer.rs`, and `tests/activation.rs`,
-`tests/annotations.rs`, `tests/tiling.rs`, `tests/focus_warp.rs` and `tests/virtual_pointer.rs`).
+`tests/annotations.rs`, `tests/tiling.rs`, `tests/focus_warp.rs`, `tests/stalled_client.rs` and
+`tests/virtual_pointer.rs`).
 
 | File | Hook |
 |---|---|
 | `Cargo.toml` | path dependencies on `driftly-core` and `driftly-config`; the `driftly` crates as workspace members; `pulldown-cmark` as a workspace dependency, shared with `driftly-core`; cosmic-text 0.19 instead of 0.17, for text decorations (drop this hook when upstream moves) |
+| `Cargo.toml`, `src/state/init.rs` | `MAX_UNREAD_BYTES_PER_CLIENT` (1 MiB) replaces wayland-backend's 4 KiB cap on what waits for a client that has stopped reading; the setter needs `wayland-server`'s `libwayland_1_23` feature. At 4 KiB a 1000 Hz mouse over a window stalled for a third of a second disconnected it, which looked like Hytale crashing while it loaded (test in `tests/stalled_client.rs`) |
 | `src/main.rs` | `mod driftly;` |
 | `src/canvas.rs` | `ZOOM_OUT_BEYOND_FIT` 0.1 instead of 0.5 and `ZOOM_MAX_LIMIT` 100 instead of 8; `src/driftly/config.rs` fills in a missing `zoom.max` with that limit |
 | `src/backend/udev.rs` | `is_intel_ccs` drops every Intel CCS modifier from scan-out, also those of Battlemage, which upstream's list lacks |
 | `src/render/mod.rs` | `mod annotations;` with `#[path = "../driftly/render.rs"]` |
-| `src/tests/mod.rs` | `mod activation;`, `mod annotations;`, `mod tiling;`, the focus warp, the virtual pointer and the `lua_types` generator tests, each with `#[path]` into `src/driftly/tests/` |
+| `src/tests/mod.rs` | `mod activation;`, `mod annotations;`, `mod tiling;`, the focus warp, the virtual pointer, the stalled client and the `lua_types` generator tests, each with `#[path]` into `src/driftly/tests/` |
 | `src/tests/client.rs` | binds `zwlr_virtual_pointer_manager_v1`; `create_virtual_pointer` |
 | `src/state/init.rs` | `virtual_pointer::create_global`, the `zwlr_virtual_pointer_v1` global wayvnc needs for input |
 | `src/input/motion.rs`, `src/input/mod.rs` | `on_pointer_motion_absolute` (`motion.rs`) maps a virtual pointer's motion through `virtual_pointer_target` (its own output, or the whole layout) instead of the active output; `native_screen_pos` split out of `event_screen_pos` (`mod.rs`) for it, since a virtual pointer sends the advertised transform's native orientation even where that transform is render-only |
@@ -657,7 +670,7 @@ compositor count blocks the same way.
   stderr, stdin from `/dev/null`, the environment and the working folder; a spawn that meets
   `ETXTBSY` (the script was just written while another fork held it) is retried. The worker
   reads the pipe and posts `Msg::Run(run, Update)`: `Started(pid)`, `Output(text)` at most every
-  250 ms and only when it changed, `WriteFailed`, `Failed` and `Exited(exit, text)`. For a note
+  250 ms and only when it changed, `WriteFailed`, `Failed` and `Exited(status, text)`. For a note
   the worker cleans the bytes (`Tail`: ANSI escape sequences, `\r` keeps the text after it,
   other control bytes) and keeps only the end, trimmed a quarter at a time at a line end; a file
   target is written raw by the worker itself, and a failed write stops the run
@@ -707,7 +720,7 @@ compositor count blocks the same way.
   nowhere, or a note that is gone, stops its run as an `orphan` (no result is recorded, its
   ordinal is free) and drops the rest
 - `switch()` (a board switch) and `shutdown()` call `leave_runs` before the board is saved: each
-  output note gets its final entry (`Status::Stopped`, `stopped after`) through `settle_output`,
+  output note gets its final entry (the output so far) through `settle_output`,
   so a linked one writes its file through reconcile, then `Ledger::leave` marks every run gone and
   stopped and drops results, arming, temp notes, remembered blocks and waiting output, so nothing
   is written into the new board. `shutdown()` also sets `closing`, which refuses new runs;

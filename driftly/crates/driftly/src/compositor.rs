@@ -257,6 +257,7 @@ pub mod fake {
         pub heard: Vec<&'static str>,
         pub put: Vec<Id>,
         pub typing: Option<Typed>,
+        pub asked: Vec<Value>,
     }
 
     impl Held {
@@ -281,6 +282,16 @@ pub mod fake {
                 Request::Typing => {
                     return Ok(Response::Typing {
                         typing: self.typing.clone(),
+                    });
+                }
+                Request::View => {
+                    let screen = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+                    return Ok(Response::View {
+                        output: "fake".into(),
+                        size: [screen.w, screen.h],
+                        zoom: 1.0,
+                        usable: screen,
+                        area: screen,
                     });
                 }
                 _ => return Ok(Response::Done),
@@ -327,11 +338,20 @@ pub mod fake {
                     return;
                 }
                 let value: Value = serde_json::from_str(&line).unwrap();
-                let request = serde_json::from_value(value["Annotate"].clone()).unwrap();
-                let reply = match shared.lock().unwrap().answer(request) {
-                    Ok(response) => json!({ "Ok": { "Annotations": response } }),
-                    Err(error) => json!({ "Err": error }),
+                let mut held = shared.lock().unwrap();
+                let reply = match value.get("Annotate") {
+                    Some(request) => {
+                        match held.answer(serde_json::from_value(request.clone()).unwrap()) {
+                            Ok(response) => json!({ "Ok": { "Annotations": response } }),
+                            Err(error) => json!({ "Err": error }),
+                        }
+                    }
+                    None => {
+                        held.asked.push(value.clone());
+                        json!({ "Ok": value })
+                    }
                 };
+                drop(held);
                 if writer.write_all(format!("{reply}\n").as_bytes()).is_err() {
                     return;
                 }
