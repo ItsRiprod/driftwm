@@ -12,9 +12,10 @@ use wayland_client::protocol::wl_surface::WlSurface as ClientSurface;
 use super::client::ClientId;
 use super::real::TempDir;
 use super::{
-    Fixture, ack_but_keep_size, adopt_last_configure, client_sees_maximized, config,
-    configure_count, end_grab, install_client_resize_grab, last_configured, map_window,
-    map_window_with_limits, seed_fit_and_fill, server_surface, window_by_app_id, window_position,
+    Fixture, PositionOfI32, ack_but_keep_size, adopt_last_configure, canvas_loc,
+    client_sees_maximized, config, configure_count, end_grab, install_client_resize_grab,
+    last_configured, map_window, map_window_with_limits, seed_fill, seed_fit, server_surface,
+    window_by_app_id, window_position,
 };
 use crate::ipc::dispatch;
 use crate::ipc::protocol::{Reply, Request, Response, WindowSelector};
@@ -29,7 +30,7 @@ fn resize(f: &mut Fixture, window: Option<WindowSelector>, to: Option<(i32, i32)
 /// from the last configure, which is the very thing a drift check must not
 /// assume the client honoured.
 fn committed_center(f: &mut Fixture, window: &Window) -> Point<f64, Logical> {
-    let loc = window_position(f, window);
+    let loc = canvas_loc(window_position(f, window));
     let bar = f.state().window_ssd_bar(window) as f64;
     crate::state::visual_frame_center(loc, window.geometry().size, bar)
 }
@@ -451,22 +452,24 @@ fn a_fullscreen_window_is_refused() {
 
 #[test]
 fn a_set_clears_fit_and_fill_membership() {
-    let mut f = Fixture::new();
-    f.add_output(1, (1920, 1080));
-    let id = f.add_client();
-    let surface = map_window(&mut f, id, "term", (400, 300));
-    let window = window_by_app_id(&mut f, "term").unwrap();
-    seed_fit_and_fill(&mut f, &window);
+    for seed in [seed_fit, seed_fill] {
+        let mut f = Fixture::new();
+        f.add_output(1, (1920, 1080));
+        let id = f.add_client();
+        let surface = map_window(&mut f, id, "term", (400, 300));
+        let window = window_by_app_id(&mut f, "term").unwrap();
+        seed(&mut f, &window);
 
-    resize(&mut f, None, Some((600, 500))).unwrap();
+        resize(&mut f, None, Some((600, 500))).unwrap();
 
-    assert_eq!(f.state().stage.fit_saved_size(&window), None);
-    assert!(!f.state().stage.is_fill(&window));
-    f.double_roundtrip(id);
-    assert!(
-        !client_sees_maximized(&mut f, id, &surface),
-        "the fit clear was mirrored to the client, or its restore button is dead"
-    );
+        assert_eq!(f.state().stage.fit_saved(&window), None);
+        assert!(!f.state().stage.is_fill(&window));
+        f.double_roundtrip(id);
+        assert!(
+            !client_sees_maximized(&mut f, id, &surface),
+            "the fit clear was mirrored to the client, or its restore button is dead"
+        );
+    }
 }
 
 /// A resize is the window's new placement, so it drops the recenter a fullscreen
@@ -583,13 +586,9 @@ fn a_stand_in_resize_clamps_marks_the_store_and_bumps_blur() {
     f.add_output(1, (1920, 1080));
     f.state().session_store.path = Some(tmp.path().join("session.json"));
 
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((400, 300)), "s", "S");
     let element = stand_in_element(&mut f, sid);
     let window_id = f.state().stage.id_of(&element).unwrap().0;
     let generation = f.state().render.blur_geometry_generation;
@@ -610,7 +609,7 @@ fn a_stand_in_resize_clamps_marks_the_store_and_bumps_blur() {
          shorter than the frame the reply echoes"
     );
     assert_eq!(
-        f.state().stage.position_of(&element),
+        f.state().stage.position_of_i32(&element),
         Some(Point::from((540, 300 + (300 - (120 - bar)) / 2))),
         "the stand-in keeps its center"
     );
@@ -643,13 +642,9 @@ fn a_stand_in_resize_clamps_marks_the_store_and_bumps_blur() {
 fn a_stand_in_resize_does_not_raise_it() {
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((400, 300)), "s", "S");
     let element = stand_in_element(&mut f, sid);
     let window_id = f.state().stage.id_of(&element).unwrap().0;
 
@@ -775,13 +770,9 @@ decoration = "server"
 fn a_stand_in_resize_floor_is_a_frame_with_a_border() {
     let mut f = Fixture::with_config(config("[decorations]\nborder_width = 4\n"));
     f.add_output(1, (1920, 1080));
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((400, 300)), "s", "S");
     let element = stand_in_element(&mut f, sid);
     let window_id = f.state().stage.id_of(&element).unwrap().0;
 
@@ -808,13 +799,9 @@ fn a_stand_in_resize_floor_is_a_frame_with_a_border() {
 fn a_stand_in_read_reports_its_own_size() {
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((400, 300)), "s", "S");
     let element = stand_in_element(&mut f, sid);
     let window_id = f.state().stage.id_of(&element).unwrap().0;
 
@@ -838,13 +825,9 @@ fn a_stand_in_read_reports_its_own_size() {
 fn a_stand_in_resize_is_capped() {
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((400, 300)), "s", "S");
     let element = stand_in_element(&mut f, sid);
     let window_id = f.state().stage.id_of(&element).unwrap().0;
 

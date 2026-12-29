@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
 
-use crate::state::{DriftWm, HomeReturn, NavZoom, RevealPan, StageWindow};
-use driftwm::canvas::{self};
+use crate::state::{DriftWm, HomeReturn, NavZoom, RevealPan, StageWindow, ZoomAnimationAnchor};
+use driftwm::canvas::{self, CanvasLoc};
 use driftwm::config::{Action, Direction, LayoutSwitch, Modifiers, SendEvents, TrackpadState};
 use driftwm::window_ext::WindowExt;
 
@@ -173,6 +173,13 @@ impl DriftWm {
     }
 
     pub fn execute_action(&mut self, action: &Action) {
+        self.execute_action_as(action, ZoomStepKind::Fresh);
+    }
+
+    /// [`Self::execute_action`] for the callers that can continue a zoom
+    /// gesture: key repeat and the wheel-notch bindings. `kind` says how a zoom
+    /// step relates to the one before it.
+    pub(crate) fn execute_action_as(&mut self, action: &Action, kind: ZoomStepKind) {
         self.focus_warp_crosses = true;
         // A non-cycle action from any input source ends an in-progress Alt-Tab
         // cycle here, committing the selection before it runs. CycleWindows
@@ -204,7 +211,7 @@ impl DriftWm {
             Action::Exec(cmd) => self.exec_command(cmd),
             Action::ExecTerminal => self.exec_command(&detect_terminal(&self.config.child_env)),
             Action::ExecLauncher => self.exec_command(&detect_launcher(&self.config.child_env)),
-            Action::Spawn(cmd) => {
+            Action::Spawn(cmd) | Action::SpawnLocked(cmd) => {
                 tracing::info!("Spawning (no cursor): {cmd}");
                 crate::state::spawn_command(cmd, &self.config.child_env);
             }
@@ -250,22 +257,49 @@ impl DriftWm {
             Action::ResizeToSnap(dir) => self.resize_to_snap_focused(dir),
             Action::PanViewport(dir) => {
                 self.user_moved_camera();
-                let Some(zoom) = self.with_output_state(|os| {
-                    os.zoom_target = None;
-                    os.zoom_animation_anchor = None;
-                    os.overview_return = None;
-                    os.zoom
-                }) else {
-                    return;
-                };
+                // Built on where the view is heading, so a flight in the air
+                // keeps its zoom and its destination, and repeated presses
+                // extend it instead of restarting from the frame in between.
+                let (from, zoom) = self.landing_view();
                 let step = self.config.pan_step / zoom;
                 let (ux, uy) = dir.to_unit_vec();
                 let delta: Point<f64, smithay::utils::Logical> =
                     Point::from((ux * step, uy * step));
-                // Repeated key actions extend the destination instead of
-                // restarting from the partially animated camera position.
-                let target = self.camera_target().unwrap_or_else(|| self.camera()) + delta;
-                self.set_camera_target(Some(target));
+                // Judged from the destination, so only the key's own step is
+                // ever cut, never where a navigation was going.
+                let shift = self.hand_camera((from, zoom), from + delta, zoom) - from;
+                let flight = self
+                    .with_output_state(|os| {
+                        os.overview_return = None;
+                        os.zoom_animation_anchor
+                    })
+                    .flatten();
+                match flight {
+                    // The zoom tick steers by the anchor alone and drops a
+                    // bare target, so the step rides on the anchor.
+                    Some(anchor) => {
+                        self.with_output_state(|os| {
+                            let moved = ZoomAnimationAnchor {
+                                canvas: anchor.canvas + shift,
+                                ..anchor
+                            };
+                            // Refused past f64, as `set_camera_target` refuses
+                            // a target: the flight would never land.
+                            if !canvas::is_finite_point(moved.canvas) {
+                                return;
+                            }
+                            // A wheel flight stays the wheel's own: the step
+                            // was judged from its landing.
+                            if let Some((wheel, wheel_zoom)) = os.wheel_zoom_flight
+                                && wheel == anchor
+                            {
+                                os.wheel_zoom_flight = Some((moved, wheel_zoom));
+                            }
+                            os.zoom_animation_anchor = Some(moved);
+                        });
+                    }
+                    None => self.set_camera_target(Some(from + shift)),
+                }
             }
             Action::CenterWindow => self.center_window(),
             Action::FocusCenter => {
@@ -347,10 +381,11 @@ impl DriftWm {
                 let viewport_size = self.get_viewport_size();
                 let zoom = self.zoom();
                 let camera = self.camera();
+                let home = self.config.home;
 
-                // At home means zoom ≈ 1.0 AND origin visible
+                // At home means zoom ≈ 1.0 AND home visible
                 let at_home = (zoom - 1.0).abs() < 0.01
-                    && canvas::is_origin_visible(camera, viewport_size, zoom);
+                    && canvas::is_point_visible(home, camera, viewport_size, zoom);
 
                 if at_home {
                     // We're at home — return to saved position
@@ -394,7 +429,7 @@ impl DriftWm {
                     });
                     self.set_overview_return(None);
                     let vc = self.usable_center_screen();
-                    let home = Point::from((-vc.x, -vc.y));
+                    let home_camera = Point::from((home.x - vc.x, home.y - vc.y));
                     if let Some(window) = &was_fullscreen {
                         // Snap instantly — matches the instant return path and
                         // avoids animation warps that misplace the cursor.
@@ -403,13 +438,13 @@ impl DriftWm {
                         // cancel it and let the window come along instead of
                         // shrinking into a stale viewport.
                         self.cancel_window_animation(window);
-                        self.set_camera(home);
+                        self.set_camera(home_camera);
                         self.set_zoom(1.0);
                         self.update_output_from_camera();
-                        self.warp_pointer(Point::from((0.0, 0.0)));
+                        self.warp_pointer(home);
                     } else {
-                        self.set_zoom_animation_anchor(Point::from((0.0, 0.0)), vc);
-                        self.set_camera_target(Some(home));
+                        self.set_zoom_animation_anchor(home, vc);
+                        self.set_camera_target(Some(home_camera));
                         self.set_zoom_target(Some(1.0));
                     }
                 }
@@ -437,7 +472,7 @@ impl DriftWm {
                     tracing::info!("no bookmark named '{name}' — set it with set-bookmark");
                     return;
                 };
-                let (rx, ry) = (x.round() as i32, y.round() as i32);
+                let (rx, ry) = (x.round() as i64, y.round() as i64);
                 match self.focused_element().filter(|e| !e.widget_is_immovable()) {
                     Some(StageWindow::Client(window)) => {
                         // Pinned/fullscreen windows live in screen space — no
@@ -459,33 +494,42 @@ impl DriftWm {
                         if window.is_widget() {
                             self.enforce_below_windows();
                         }
-                        // The new canvas position is durable — persist the move
-                        // on the session-store debounce, like the stand-in arm.
-                        self.session_store_mark_dirty();
                     }
                     Some(StageWindow::Suspended(s)) => {
                         // No live client — move the focused suspended stand-in in
                         // place, the durable path `msg move` uses for a stand-in.
                         let element = StageWindow::Suspended(s.clone());
-                        let loc =
-                            canvas::rule_to_content(rx, ry, s.size.get(), self.suspended_chrome());
+                        let cur = self.stage.position_of(&element);
+                        let chrome = self.suspended_chrome();
+                        let (loc, (x, y)) =
+                            self.fenced_rule_point(cur, (rx, ry), s.size.get(), chrome);
                         self.stage.set_position(&element, loc);
-                        self.session_store_mark_dirty();
+                        let centre = Point::from((x as f64, -(y as f64)));
+                        self.user_moved(&element, crate::state::Settle::Centre(centre));
                     }
                     None => {}
                 }
             }
-            Action::ZoomIn => {
-                let new_zoom =
-                    (self.zoom() * self.config.zoom_step).clamp(self.min_zoom(), canvas::MAX_ZOOM);
-                let new_zoom = canvas::snap_zoom(new_zoom);
-                self.zoom_to_anchored(new_zoom);
-            }
-            Action::ZoomOut => {
-                let new_zoom =
-                    (self.zoom() / self.config.zoom_step).clamp(self.min_zoom(), canvas::MAX_ZOOM);
-                let new_zoom = canvas::snap_zoom(new_zoom);
-                self.zoom_to_anchored(new_zoom);
+            Action::ZoomIn | Action::ZoomOut => {
+                // A press builds on the zoom the view is heading to, so quick
+                // presses compound. A repeat's step builds on the live zoom:
+                // the heading one would make a held key several times faster.
+                // The stop still judges the heading zoom, which the live one
+                // trails, possibly on the other side of 1.
+                let heading = self.landing_view().1;
+                let base = if kind == ZoomStepKind::Repeat {
+                    self.zoom()
+                } else {
+                    heading
+                };
+                let proposed = if matches!(action, Action::ZoomIn) {
+                    base * self.config.zoom_step
+                } else {
+                    base / self.config.zoom_step
+                };
+                let clamped = proposed.clamp(self.min_zoom(), self.config.zoom_max);
+                let stepped = self.stepped_zoom(kind, heading, clamped);
+                self.zoom_to_anchored(canvas::snap_zoom_toward_native(base, stepped));
             }
             Action::ZoomReset => {
                 self.zoom_to_anchored(1.0);
@@ -507,7 +551,7 @@ impl DriftWm {
                         .config
                         .nav_anchors
                         .iter()
-                        .map(|p| (Point::from((p.x as i32, p.y as i32)), Size::from((0, 0))));
+                        .map(|p| (CanvasLoc::truncated(*p), Size::from((0, 0))));
                     if let Some(bbox) = canvas::all_windows_bbox(windows.chain(anchors)) {
                         self.fit_to_bbox(bbox);
                     }
@@ -659,19 +703,21 @@ impl DriftWm {
                 let bar_f = chrome.bar as f64;
                 let center_x = target_cam.x + align.x / target_zoom;
                 let center_y = target_cam.y + bar_f / 2.0 + align.y / target_zoom;
-                let new_loc = Point::from((
-                    (center_x - geo.size.w as f64 / 2.0) as i32,
-                    (center_y - geo.size.h as f64 / 2.0) as i32,
-                ));
-                // Relocating to another output re-anchors the element,
-                // invalidating any fill restore point.
-                self.stage.clear_fill(&element);
+                let new_loc = CanvasLoc::truncated(Point::from((
+                    center_x - geo.size.w as f64 / 2.0,
+                    center_y - geo.size.h as f64 / 2.0,
+                )));
+                // A target view that lies outside the canvas gets the window on
+                // the nearest point inside, which that output may not show.
+                let new_loc = match self.stage.position_of(&element) {
+                    Some(cur) => self.fenced(cur, new_loc, self.element_frame(&element, geo.size)),
+                    None => new_loc,
+                };
                 self.map_window(element.clone(), new_loc, true);
+                let centre = crate::state::visual_frame_center(new_loc, geo.size, bar_f);
+                self.user_moved(&element, crate::state::Settle::Centre(centre));
                 let serial = smithay::utils::SERIAL_COUNTER.next_serial();
                 self.raise_and_focus_element(&element, serial);
-                // The element's canvas position is durable — persist the move on
-                // the session-store debounce.
-                self.session_store_mark_dirty();
             }
             Action::SendCursorToOutput(dir) => {
                 // The cursor's output (active_output), not keyboard focus or
@@ -746,11 +792,9 @@ impl DriftWm {
             Action::SetTrackpad(state) => self.set_trackpad(state),
             Action::Quit => {
                 tracing::info!("Quit action triggered — stopping compositor");
-                // Same reason the signal handler does it: this arrives over IPC
-                // too, so it can share a batch with the client disconnects of a
-                // session manager tearing everything down at once.
-                self.session_store_cancel_debounce();
-                self.loop_signal.stop();
+                // The pending write is guarded: this arrives over IPC too, so it
+                // can share a batch with a session manager's client teardown.
+                self.quit_saving_session();
             }
         }
     }
@@ -868,13 +912,18 @@ impl DriftWm {
     /// Animate zoom + camera to fit `bbox` inside the viewport. Saves the
     /// current camera/zoom into `overview_return` so the next zoom-to-fit
     /// press toggles back.
-    fn fit_to_bbox(&mut self, bbox: smithay::utils::Rectangle<i32, smithay::utils::Logical>) {
+    fn fit_to_bbox(&mut self, bbox: smithay::utils::Rectangle<f64, smithay::utils::Logical>) {
         self.user_moved_camera();
         let usable = self.get_usable_area();
         let vc = self.usable_center_screen();
-        let fit_zoom = canvas::zoom_to_fit(bbox, usable.size, self.config.zoom_fit_padding);
-        let bbox_cx = bbox.loc.x as f64 + bbox.size.w as f64 / 2.0;
-        let bbox_cy = bbox.loc.y as f64 + bbox.size.h as f64 / 2.0;
+        let mut fit_zoom = canvas::zoom_to_fit(bbox, usable.size, self.config.zoom_fit_padding);
+        // A fixed floor wins over showing everything: input could not go below
+        // it, so a view under it would jump back in at the next zoom-out.
+        if let Some(floor) = self.config.zoom_min.fixed_floor() {
+            fit_zoom = fit_zoom.max(floor);
+        }
+        let bbox_cx = bbox.loc.x + bbox.size.w / 2.0;
+        let bbox_cy = bbox.loc.y + bbox.size.h / 2.0;
         let new_camera: Point<f64, smithay::utils::Logical> =
             Point::from((bbox_cx - vc.x / fit_zoom, bbox_cy - vc.y / fit_zoom));
         self.set_overview_return(Some((self.camera(), self.zoom())));
@@ -883,19 +932,53 @@ impl DriftWm {
         self.set_zoom_target(Some(fit_zoom));
     }
 
-    /// Animate zoom to `target_zoom`, anchored on viewport center (for keyboard actions).
+    /// Animate zoom to `target_zoom`, holding the point at the usable center
+    /// where the view is heading (for keyboard actions and `msg zoom`): a
+    /// flight still under way keeps its destination.
     pub(crate) fn zoom_to_anchored(&mut self, target_zoom: f64) {
         self.user_moved_camera();
-        self.set_overview_return(None);
-        let vc = self.usable_center_screen();
-        let camera = self.camera();
-        let zoom = self.zoom();
+        let Some(output) = self.active_output() else {
+            return;
+        };
+        let vc = self.usable_center_screen_on(&output);
+        let (camera, zoom) = self.landing_view_on(&output);
         let vc_canvas = Point::from((camera.x + vc.x / zoom, camera.y + vc.y / zoom));
-        let new_camera = canvas::zoom_anchor_camera(vc_canvas, vc, target_zoom);
-        self.set_zoom_animation_anchor(vc_canvas, vc);
-        self.set_zoom_target(Some(target_zoom));
-        self.set_camera_target(Some(new_camera));
+        self.set_camera_anchor(&output, vc_canvas, vc, target_zoom);
     }
+
+    /// `proposed`, already clamped to the zoom range, after the active
+    /// output's stepped gesture has stopped it at native zoom on its way
+    /// through. `heading` is the zoom the view is heading to.
+    pub(crate) fn stepped_zoom(&mut self, kind: ZoomStepKind, heading: f64, proposed: f64) -> f64 {
+        self.with_output_state(|os| {
+            let detent = match kind {
+                ZoomStepKind::Fresh => os
+                    .zoom_step_detent
+                    .insert(canvas::ZoomDetent::starting_at(heading)),
+                // A detent left over from an older gesture restarts itself
+                // when it does not fit `heading`.
+                ZoomStepKind::Continued | ZoomStepKind::Repeat => os
+                    .zoom_step_detent
+                    .get_or_insert_with(|| canvas::ZoomDetent::starting_at(heading)),
+            };
+            detent.apply(heading, proposed)
+        })
+        .unwrap_or(proposed)
+    }
+}
+
+/// How a stepped zoom (a key press, a wheel event) relates to the one before
+/// it, which decides whether it is part of the same gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZoomStepKind {
+    /// A gesture of its own: a key press, a button or gesture binding, `msg
+    /// action`.
+    Fresh,
+    /// A wheel event, in the output's wheel run; the wheel paths start a new
+    /// run after a pause before they step.
+    Continued,
+    /// A held key's repeat.
+    Repeat,
 }
 
 /// A child-env variable as children see it: the config-built env first, then
@@ -918,6 +1001,29 @@ fn on_path(cmd: &str, path: &OsStr) -> bool {
         })
 }
 
+/// The terminals `exec-terminal` tries in order when `$TERMINAL` is unset.
+pub(crate) const TERMINAL_FALLBACKS: [&str; 7] = [
+    "foot",
+    "alacritty",
+    "ptyxis",
+    "kitty",
+    "wezterm",
+    "gnome-terminal",
+    "konsole",
+];
+
+/// The launchers `exec-launcher` tries in order when `$LAUNCHER` is unset, with
+/// the flags that make a bare menu open apps.
+pub(crate) const LAUNCHER_FALLBACKS: [&str; 7] = [
+    "fuzzel",
+    "wofi --show drun",
+    "rofi -show drun",
+    "bemenu-run",
+    "wmenu-run",
+    "tofi-drun",
+    "mew-run",
+];
+
 /// `$TERMINAL`, else the first installed of a preference list, else `foot`.
 pub(crate) fn detect_terminal(env: &HashMap<String, String>) -> String {
     if let Some(term) = child_var(env, "TERMINAL").and_then(|t| t.into_string().ok())
@@ -926,15 +1032,7 @@ pub(crate) fn detect_terminal(env: &HashMap<String, String>) -> String {
         return term;
     }
     let path = child_var(env, "PATH").unwrap_or_default();
-    for cmd in [
-        "foot",
-        "alacritty",
-        "ptyxis",
-        "kitty",
-        "wezterm",
-        "gnome-terminal",
-        "konsole",
-    ] {
+    for cmd in TERMINAL_FALLBACKS {
         if on_path(cmd, &path) {
             return cmd.to_string();
         }
@@ -952,15 +1050,7 @@ pub(crate) fn detect_launcher(env: &HashMap<String, String>) -> String {
         return launcher;
     }
     let path = child_var(env, "PATH").unwrap_or_default();
-    for cmd in [
-        "fuzzel",
-        "wofi --show drun",
-        "rofi -show drun",
-        "bemenu-run",
-        "wmenu-run",
-        "tofi-drun",
-        "mew-run",
-    ] {
+    for cmd in LAUNCHER_FALLBACKS {
         let bin = cmd.split_whitespace().next().unwrap();
         if on_path(bin, &path) {
             return cmd.to_string();

@@ -10,6 +10,7 @@ use wayland_client::protocol::wl_surface::WlSurface as ClientSurface;
 
 use crate::driftly::annotations::ipc::serve;
 use crate::state::StageWindow;
+use driftwm::canvas::CanvasLoc;
 
 use super::client::ClientId;
 use super::input_backend::{FakeDevice, pointer_to};
@@ -115,12 +116,7 @@ fn rect(f: &mut Fixture, client: &Client) -> Rect {
     let chrome = state.element_chrome(&client.window);
     let at = chrome.frame_loc(state.stage.position_of(&client.window).unwrap());
     let size = chrome.frame_size(client.window.geometry().size);
-    Rect::new(
-        f64::from(at.x),
-        f64::from(at.y),
-        f64::from(size.w),
-        f64::from(size.h),
-    )
+    Rect::new(at.x(), at.y(), f64::from(size.w), f64::from(size.h))
 }
 
 fn asked(f: &mut Fixture, client: &Client) -> (i32, i32) {
@@ -152,7 +148,7 @@ fn cursor_mode() -> Fixture {
 fn put(f: &mut Fixture, client: &Client, at: Point<f64, Logical>) {
     f.state().map_window(
         StageWindow::Client(client.window.clone()),
-        at.to_i32_round(),
+        CanvasLoc::rounded(at),
         false,
     );
 }
@@ -428,11 +424,8 @@ fn a_shove_swaps_the_halves_and_a_grid_makes_room_for_a_third() {
 
     f.state().tiling.configure(false, 12.0, 0.0).unwrap();
     let c = open(&mut f, "c");
-    f.state().map_window(
-        StageWindow::Client(c.window.clone()),
-        (300, 300).into(),
-        false,
-    );
+    f.state()
+        .map_window(StageWindow::Client(c.window.clone()), (300, 300), false);
     let gridded = f.state().tile_grid(1).unwrap();
     adopt(&mut f, &[&a, &b, &c]);
     let Response::Gridded { windows, columns } = gridded else {

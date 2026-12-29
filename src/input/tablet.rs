@@ -1,6 +1,6 @@
 use smithay::{
     backend::input::{
-        ButtonState, Device, DeviceCapability, Event, InputBackend, PointerButtonEvent,
+        ButtonState, Device, DeviceCapability, Event, InputBackend, InputTime, PointerButtonEvent,
         ProximityState, TabletToolButtonEvent, TabletToolEvent, TabletToolProximityEvent,
         TabletToolTipEvent, TabletToolTipState,
     },
@@ -27,11 +27,8 @@ impl<I: InputBackend> TabletTipButtonEvent<I> {
 }
 
 impl<I: InputBackend> Event<I> for TabletTipButtonEvent<I> {
-    fn time(&self) -> u64 {
+    fn time(&self) -> InputTime {
         <I::TabletToolTipEvent as Event<I>>::time(&self.event)
-    }
-    fn time_msec(&self) -> u32 {
-        <I::TabletToolTipEvent as Event<I>>::time_msec(&self.event)
     }
     fn device(&self) -> <I as InputBackend>::Device {
         <I::TabletToolTipEvent as Event<I>>::device(&self.event)
@@ -111,11 +108,11 @@ impl DriftWm {
         self.cursor.hidden_by_touch = false;
 
         let serial = SERIAL_COUNTER.next_serial();
-        let time = event.time_msec();
+        let time = event.time();
 
         // Drives the seat pointer too, so menus and hover keep working in
-        // clients that speak no tablet protocol; a client that does is
-        // withheld from `wl_pointer` while the pen owns the pointer.
+        // clients that speak no tablet protocol; a client that does keeps only
+        // enter and leave on `wl_pointer` while the pen owns the pointer.
         self.pointer_pen = Some(event.tool());
         // The position the pick was made at: a drag this motion promoted can
         // leave fullscreen and move the camera before the pick.
@@ -159,7 +156,7 @@ impl DriftWm {
         let canvas_pos = screen_to_canvas(ScreenPos(screen_pos), camera, zoom).0;
 
         let serial = SERIAL_COUNTER.next_serial();
-        let time = event.time_msec();
+        let time = event.time();
 
         // The cascade below resolves layers, pins and pick mode through
         // `active_output()`, so the pen's own output has to be active before it
@@ -210,6 +207,9 @@ impl DriftWm {
             }
         }
         tool.frame(self, time);
+        if event.state() == ProximityState::Out {
+            self.reseat_pointer_after_pen(&tool, time);
+        }
     }
 
     pub fn on_tablet_tool_tip<I: InputBackend>(&mut self, event: I::TabletToolTipEvent) {
@@ -220,7 +220,7 @@ impl DriftWm {
         self.pointer_pen = Some(event.tool());
 
         let serial = SERIAL_COUNTER.next_serial();
-        let time = event.time_msec();
+        let time = event.time();
 
         let button_state = match event.tip_state() {
             TabletToolTipState::Down => {
@@ -255,7 +255,7 @@ impl DriftWm {
         let tablet_seat = self.seat.tablet_seat();
 
         if let Some(tool) = tablet_seat.get_tool(&event.tool()) {
-            let time = event.time_msec();
+            let time = event.time();
             tool.button(
                 self,
                 &tool::ButtonEvent {

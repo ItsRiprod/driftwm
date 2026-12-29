@@ -14,6 +14,11 @@ pub(super) fn default_bindings(mod_key: ModKey) -> HashMap<KeyCombo, Action> {
         ctrl: true,
         ..m.clone()
     };
+    let m_ctrl_shift = Modifiers {
+        ctrl: true,
+        shift: true,
+        ..m.clone()
+    };
     // The hold modifier follows whatever the user binds `cycle-windows forward`
     // to (see `Config::cycle_hold`); this default matches that binding's default.
     let cyc = Modifiers {
@@ -87,25 +92,53 @@ pub(super) fn default_bindings(mod_key: ModKey) -> HashMap<KeyCombo, Action> {
                 modifiers: m_ctrl.clone(),
                 sym: Keysym::from(keysyms::KEY_Up),
             },
-            Action::PanViewport(Direction::Up),
+            Action::ResizeToSnap(Direction::Up),
         ),
         (
             KeyCombo {
                 modifiers: m_ctrl.clone(),
                 sym: Keysym::from(keysyms::KEY_Down),
             },
-            Action::PanViewport(Direction::Down),
+            Action::ResizeToSnap(Direction::Down),
         ),
         (
             KeyCombo {
                 modifiers: m_ctrl.clone(),
                 sym: Keysym::from(keysyms::KEY_Left),
             },
-            Action::PanViewport(Direction::Left),
+            Action::ResizeToSnap(Direction::Left),
         ),
         (
             KeyCombo {
                 modifiers: m_ctrl,
+                sym: Keysym::from(keysyms::KEY_Right),
+            },
+            Action::ResizeToSnap(Direction::Right),
+        ),
+        (
+            KeyCombo {
+                modifiers: m_ctrl_shift.clone(),
+                sym: Keysym::from(keysyms::KEY_Up),
+            },
+            Action::PanViewport(Direction::Up),
+        ),
+        (
+            KeyCombo {
+                modifiers: m_ctrl_shift.clone(),
+                sym: Keysym::from(keysyms::KEY_Down),
+            },
+            Action::PanViewport(Direction::Down),
+        ),
+        (
+            KeyCombo {
+                modifiers: m_ctrl_shift.clone(),
+                sym: Keysym::from(keysyms::KEY_Left),
+            },
+            Action::PanViewport(Direction::Left),
+        ),
+        (
+            KeyCombo {
+                modifiers: m_ctrl_shift,
                 sym: Keysym::from(keysyms::KEY_Right),
             },
             Action::PanViewport(Direction::Right),
@@ -309,70 +342,70 @@ pub(super) fn default_bindings(mod_key: ModKey) -> HashMap<KeyCombo, Action> {
                 modifiers: Modifiers::EMPTY,
                 sym: Keysym::from(keysyms::KEY_XF86AudioRaiseVolume),
             },
-            Action::Spawn("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+".into()),
+            Action::SpawnLocked("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+".into()),
         ),
         (
             KeyCombo {
                 modifiers: Modifiers::EMPTY,
                 sym: Keysym::from(keysyms::KEY_XF86AudioLowerVolume),
             },
-            Action::Spawn("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-".into()),
+            Action::SpawnLocked("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-".into()),
         ),
         (
             KeyCombo {
                 modifiers: Modifiers::EMPTY,
                 sym: Keysym::from(keysyms::KEY_XF86AudioMute),
             },
-            Action::Spawn("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle".into()),
+            Action::SpawnLocked("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle".into()),
         ),
         (
             KeyCombo {
                 modifiers: Modifiers::EMPTY,
                 sym: Keysym::from(keysyms::KEY_XF86MonBrightnessUp),
             },
-            Action::Spawn("brightnessctl set +5%".into()),
+            Action::SpawnLocked("brightnessctl set +5%".into()),
         ),
         (
             KeyCombo {
                 modifiers: Modifiers::EMPTY,
                 sym: Keysym::from(keysyms::KEY_XF86MonBrightnessDown),
             },
-            Action::Spawn("brightnessctl set 5%-".into()),
+            Action::SpawnLocked("brightnessctl set 5%-".into()),
         ),
         (
             KeyCombo {
                 modifiers: Modifiers::EMPTY,
                 sym: Keysym::from(keysyms::KEY_XF86AudioPlay),
             },
-            Action::Spawn("playerctl play-pause".into()),
+            Action::SpawnLocked("playerctl play-pause".into()),
         ),
         (
             KeyCombo {
                 modifiers: Modifiers::EMPTY,
                 sym: Keysym::from(keysyms::KEY_XF86AudioPause),
             },
-            Action::Spawn("playerctl play-pause".into()),
+            Action::SpawnLocked("playerctl play-pause".into()),
         ),
         (
             KeyCombo {
                 modifiers: Modifiers::EMPTY,
                 sym: Keysym::from(keysyms::KEY_XF86AudioNext),
             },
-            Action::Spawn("playerctl next".into()),
+            Action::SpawnLocked("playerctl next".into()),
         ),
         (
             KeyCombo {
                 modifiers: Modifiers::EMPTY,
                 sym: Keysym::from(keysyms::KEY_XF86AudioPrev),
             },
-            Action::Spawn("playerctl previous".into()),
+            Action::SpawnLocked("playerctl previous".into()),
         ),
         (
             KeyCombo {
                 modifiers: Modifiers::EMPTY,
                 sym: Keysym::from(keysyms::KEY_XF86AudioStop),
             },
-            Action::Spawn("playerctl stop".into()),
+            Action::SpawnLocked("playerctl stop".into()),
         ),
         // Screenshot
         (
@@ -391,6 +424,16 @@ pub(super) fn default_bindings(mod_key: ModKey) -> HashMap<KeyCombo, Action> {
                 sym: Keysym::from(keysyms::KEY_Print),
             },
             Action::Spawn("grim -g \"$(slurp -d)\" - | wl-copy".into()),
+        ),
+        (
+            KeyCombo {
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..Modifiers::EMPTY
+                },
+                sym: Keysym::from(keysyms::KEY_Print),
+            },
+            Action::Spawn("driftwm msg screenshot window -o - | wl-copy".into()),
         ),
         // Lock screen
         (
@@ -462,7 +505,7 @@ pub(super) fn default_mouse_bindings(
         ..m.clone()
     };
 
-    let on_window = HashMap::from([
+    let mut on_window = HashMap::from([
         (
             MouseBinding {
                 modifiers: alt_only.clone(),
@@ -505,14 +548,17 @@ pub(super) fn default_mouse_bindings(
             },
             MouseAction::Action(Action::FitWindow),
         ),
-        (
+    ]);
+    // With Alt as the mod key this is alt+middle, which maximizes.
+    if mod_key != ModKey::Alt {
+        on_window.insert(
             MouseBinding {
                 modifiers: m.clone(),
                 trigger: MouseTrigger::Button(BTN_MIDDLE),
             },
             MouseAction::Action(Action::FillWindow),
-        ),
-    ]);
+        );
+    }
 
     let on_canvas = HashMap::from([
         (

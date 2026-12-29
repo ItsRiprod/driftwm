@@ -19,7 +19,7 @@ use smithay::{
 use smithay::input::pointer::CursorImageStatus;
 
 use crate::state::{ClusterMember, ClusterResizeSnapshot, DriftWm, StageWindow, output_state};
-use driftwm::canvas::{self, CanvasPos, Chrome, canvas_to_screen};
+use driftwm::canvas::{self, CanvasLoc, CanvasPos, Chrome, canvas_to_screen};
 use driftwm::layout::snap::{SnapState, snap_resize_edges};
 
 /// Smallest a suspended window's *visible frame* may be resized to — keeps the
@@ -182,7 +182,7 @@ pub struct ResizeGrab {
     /// / adopted mid-resize) degrades the grab to a pass-through.
     target: ClusterMember,
     edges: xdg_toplevel::ResizeEdge,
-    initial_window_location: Point<i32, Logical>,
+    initial_window_location: CanvasLoc,
     initial_window_size: Size<i32, Logical>,
     last_window_size: Size<i32, Logical>,
     output: Output,
@@ -354,7 +354,7 @@ impl PointerGrab<DriftWm> for ResizeGrab {
             // and balance the grab-target entry its install armed (a client's
             // resize is witnessed by the surface's own `ResizeState`).
             ClusterMember::Client(_) => {
-                self.finalize();
+                self.finalize(data);
                 // A client resize is on no grab-target list, so nothing above
                 // hands back a view move this grab held off — the stand-in arm's
                 // disarm does that for itself.
@@ -389,16 +389,22 @@ impl PointerGrab<DriftWm> for ResizeGrab {
 }
 
 impl ResizeGrab {
-    /// Wind down a *client* resize: drop the Wayland `Resizing` state and arm
-    /// the commit-time reposition (`WaitingForLastCommit`) so a top/left-edge
-    /// resize keeps its opposite edge fixed (see `handle_resize_commit`). Runs
-    /// from `unset`, so the mouse button-release and the gesture-end paths
-    /// finalize identically — gestures deliver no button release. No-op for a
-    /// stand-in (no client surface to configure).
-    fn finalize(&self) {
+    /// Wind down a *client* resize: drop the Wayland `Resizing` state, keep the
+    /// size the user chose as the window's own, and arm the commit-time
+    /// reposition (`WaitingForLastCommit`) so a top/left-edge resize keeps its
+    /// opposite edge fixed (see `handle_resize_commit`). Runs from `unset`, so
+    /// the mouse button-release and the gesture-end paths finalize identically
+    /// — gestures deliver no button release. No-op for a stand-in (no client
+    /// surface to configure).
+    fn finalize(&self, data: &mut DriftWm) {
         let ClusterMember::Client(window) = &self.target else {
             return;
         };
+        // From the release, not the client's answer: a fit, fill or fullscreen
+        // in between would otherwise hand back the size from before the resize.
+        if self.last_window_size != self.initial_window_size && !data.placement_owns_size(window) {
+            data.stage.set_restore_size(window, self.last_window_size);
+        }
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
                 state.states.unset(xdg_toplevel::State::Resizing);
@@ -446,7 +452,7 @@ impl ResizeGrab {
         start_data: GrabStartData<DriftWm>,
         target: impl Into<ClusterMember>,
         edges: xdg_toplevel::ResizeEdge,
-        initial_window_location: Point<i32, Logical>,
+        initial_window_location: CanvasLoc,
         initial_window_size: Size<i32, Logical>,
         output: Output,
         constraints: SizeConstraints,
@@ -484,7 +490,7 @@ impl ResizeGrab {
         touch_start: TouchGrabStartData<DriftWm>,
         target: impl Into<ClusterMember>,
         edges: xdg_toplevel::ResizeEdge,
-        initial_window_location: Point<i32, Logical>,
+        initial_window_location: CanvasLoc,
         initial_window_size: Size<i32, Logical>,
         output: Output,
         constraints: SizeConstraints,
@@ -589,6 +595,128 @@ impl ResizeGrab {
         (s.w, s.h)
     }
 
+    /// `w` x `h` with each edge the drag moves stopped where the fence lets it
+    /// go from where the grab last asked for it. A top or left drag writes the
+    /// stage position only when the client commits, so the edges come from the
+    /// grab's start and its last request, never the stage. The derived axis of
+    /// a locked ratio moves an edge too, so a cut is bent back onto the ratio by
+    /// shrinking the other axis. A minimum size wins over the fence.
+    fn fence_edges(&self, data: &DriftWm, element: &StageWindow, w: i32, h: i32) -> (i32, i32) {
+        let Some(rect) = data.fence_bounds() else {
+            return (w, h);
+        };
+        let Chrome { bar, border } = data.element_chrome(element);
+        let (bar, border) = (f64::from(bar), f64::from(border));
+        let loc = self.initial_window_location;
+        let initial = self.initial_window_size.to_f64();
+        let last = self.last_window_size.to_f64();
+        let (w, h) = (f64::from(w), f64::from(h));
+        let fenced_w = if has_left(self.edges) {
+            let right_anchor = loc.x() + initial.w - border;
+            right_anchor
+                - canvas::inward(
+                    rect.left,
+                    rect.right,
+                    right_anchor - last.w,
+                    right_anchor - w,
+                )
+        } else {
+            let left_anchor = loc.x() + border;
+            canvas::inward(rect.left, rect.right, left_anchor + last.w, left_anchor + w)
+                - left_anchor
+        };
+        let fenced_h = if has_top(self.edges) {
+            let bottom_anchor = loc.y() + initial.h - bar - border;
+            bottom_anchor
+                - canvas::inward(
+                    rect.top,
+                    rect.bottom,
+                    bottom_anchor - last.h,
+                    bottom_anchor - h,
+                )
+        } else {
+            let top_anchor = loc.y() + border;
+            canvas::inward(rect.top, rect.bottom, top_anchor + last.h, top_anchor + h) - top_anchor
+        };
+        let (mut fw, mut fh) = (fenced_w as i32, fenced_h as i32);
+        if (fenced_w, fenced_h) == (w, h) {
+            return (fw, fh);
+        }
+        if let Some(ratio) = self.locked_ratio {
+            if f64::from(fw) > f64::from(fh) * ratio {
+                fw = (f64::from(fh) * ratio).round() as i32;
+            } else {
+                fh = (f64::from(fw) / ratio).round() as i32;
+            }
+        }
+        self.constraints.clamp(fw, fh)
+    }
+
+    /// The size the primary may take with every member its cascade moves
+    /// ending where the fence lets it go. The members are re-placed from their
+    /// start on every tick, so a fence on them would be undone by the next one:
+    /// the primary's size is what stops. Each try only resolves the shifts; the
+    /// bonds the size taken forms are recorded by the apply after it.
+    ///
+    /// An axis that still overshoots after the tries keeps the size last given
+    /// on that axis alone: the other one follows the pointer.
+    fn fence_cascade(&self, data: &DriftWm, w: i32, h: i32) -> (i32, i32) {
+        if data.fence_bounds().is_none() || self.cluster_resize.members.is_empty() {
+            return (w, h);
+        }
+        let (mut w, mut h) = (w, h);
+        for _ in 0..4 {
+            let over = self.cascade_overshoot(data, w, h);
+            if over == Point::default() {
+                return (w, h);
+            }
+            (w, h) = self
+                .constraints
+                .clamp(w - over.x.ceil() as i32, h - over.y.ceil() as i32);
+        }
+        let over = self.cascade_overshoot(data, w, h);
+        let last = self.last_window_size;
+        (
+            if over.x > 0.0 { last.w } else { w },
+            if over.y > 0.0 { last.h } else { h },
+        )
+    }
+
+    /// How far, on each axis, the members the cascade moves for a primary of
+    /// `w` x `h` would end past where the fence lets them go.
+    fn cascade_overshoot(&self, data: &DriftWm, w: i32, h: i32) -> Point<f64, Logical> {
+        let mut over = Point::<f64, Logical>::default();
+        let Some(rect) = data.fence_bounds() else {
+            return over;
+        };
+        let (shifts, _) = self.cluster_resize.resolve_shifts(
+            &data.stage,
+            w - self.initial_window_size.w,
+            h - self.initial_window_size.h,
+            data.config.snap_gap,
+        );
+        for (i, (dx, dy)) in shifts {
+            let m = &self.cluster_resize.members[i];
+            let Some(pos) = m
+                .window
+                .resolve(&data.stage)
+                .and_then(|e| data.stage.position_of(&e))
+            else {
+                continue;
+            };
+            let start = Point::from((m.initial_rect.x_low, m.initial_rect.y_low));
+            let size = Size::from((
+                m.initial_rect.x_high - m.initial_rect.x_low,
+                m.initial_rect.y_high - m.initial_rect.y_low,
+            ));
+            let want = start + Point::from((f64::from(dx), f64::from(dy)));
+            let past = want - rect.inward_frame(start + (pos - m.initial_pos), want, size);
+            over.x = over.x.max(past.x.abs());
+            over.y = over.y.max(past.y.abs());
+        }
+        over
+    }
+
     /// Apply a resize for canvas (non-pinned) windows from a canvas-space
     /// pointer/finger `location`, cascading to cluster members. Shared by the
     /// pointer and touch resize paths and by both target arms; the caller
@@ -651,8 +779,8 @@ impl ResizeGrab {
                 &mut self.snap,
                 self.edges as u32,
                 (
-                    self.initial_window_location.x,
-                    self.initial_window_location.y,
+                    self.initial_window_location.x(),
+                    self.initial_window_location.y(),
                 ),
                 (self.initial_window_size.w, self.initial_window_size.h),
                 self_bar,
@@ -666,6 +794,13 @@ impl ResizeGrab {
                 data.config.snap_break_force,
                 data.config.snap_corners,
             );
+        }
+
+        // After the snap, which stays engaged underneath and returns its stored
+        // target until the pointer breaks away.
+        (new_w, new_h) = self.fence_edges(data, element, new_w, new_h);
+        if self.locked_ratio.is_none() {
+            (new_w, new_h) = self.fence_cascade(data, new_w, new_h);
         }
 
         // A locked ratio drives the non-dragged axis geometrically; the cluster
@@ -694,6 +829,8 @@ impl ResizeGrab {
         for member in moved_members {
             data.end_element_animation(&member);
         }
+        // The shifts re-map a stand-in among the members, which raises it.
+        data.raise_covered_front_windows();
 
         let new_size = Size::from((new_w, new_h));
         // Computed before the per-arm tail, which updates `last_window_size`:
@@ -719,17 +856,15 @@ impl ResizeGrab {
                 // and reposition so a left/top drag keeps the opposite edge
                 // fixed; the render pass rebuilds its chrome from the new size.
                 StageWindow::Suspended(s) => {
-                    let mut loc = self.initial_window_location;
+                    let mut shift = Point::<i32, Logical>::default();
                     if has_left(self.edges) {
-                        loc.x =
-                            self.initial_window_location.x + (self.initial_window_size.w - new_w);
+                        shift.x = self.initial_window_size.w - new_w;
                     }
                     if has_top(self.edges) {
-                        loc.y =
-                            self.initial_window_location.y + (self.initial_window_size.h - new_h);
+                        shift.y = self.initial_window_size.h - new_h;
                     }
                     s.size.set(new_size);
-                    data.map_window(element.clone(), loc, false);
+                    data.map_window(element.clone(), self.initial_window_location + shift, false);
                 }
             }
         }
@@ -848,7 +983,7 @@ impl TouchGrab<DriftWm> for ResizeGrab {
         // would lose the app's shape when the pointer next reappears.
         match &self.target {
             ClusterMember::Client(_) => {
-                self.finalize();
+                self.finalize(data);
                 data.session_store_mark_dirty();
             }
             ClusterMember::Suspended(id) => {

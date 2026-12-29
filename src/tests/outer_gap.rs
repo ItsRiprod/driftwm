@@ -13,8 +13,8 @@ use crate::state::{NavZoom, StageWindow};
 use driftwm::config::{Action, Direction};
 
 use super::{
-    Fixture, TICK, adopt_last_configure, config, last_configured, map_top_panel, map_window,
-    settle, tick_until_settled, window_by_app_id,
+    Fixture, PositionOfI32, TICK, adopt_last_configure, config, last_configured, map_top_panel,
+    map_window, settle, tick_until_settled, window_by_app_id,
 };
 
 /// Fit `window`, deliver the configure, ack it at the size the compositor
@@ -39,7 +39,7 @@ fn fit_and_adopt(
 /// `window`'s content rect (no chrome) in screen space, at the active
 /// output's current camera and zoom.
 fn content_screen_rect(f: &mut Fixture, window: &Window) -> Rectangle<f64, Logical> {
-    let loc = f.state().stage.position_of(window).unwrap();
+    let loc = f.state().stage.position_of_i32(window).unwrap();
     let size = window.geometry().size;
     let camera = f.state().camera();
     let zoom = f.state().zoom();
@@ -170,13 +170,9 @@ fn a_cluster_fit_covers_the_usable_area_whatever_the_outer_gap() {
     let neighbour = window_by_app_id(&mut f, "b").unwrap();
     let gap = f.state().config.snap_gap as i32;
     let bw = 4;
+    f.state().map_window(window.clone(), (900, 300), false);
     f.state()
-        .map_window(window.clone(), Point::from((900, 300)), false);
-    f.state().map_window(
-        neighbour.clone(),
-        Point::from((900 + 400 + 2 * bw + gap, 300)),
-        false,
-    );
+        .map_window(neighbour.clone(), (900 + 400 + 2 * bw + gap, 300), false);
     settle(&mut f);
     tick_until_settled(&mut f);
 
@@ -190,10 +186,10 @@ fn a_cluster_fit_covers_the_usable_area_whatever_the_outer_gap() {
     let usable = f.state().get_usable_area();
     let content = content_screen_rect(&mut f, &window);
     assert_rect_eq(content, usable, "content must span the usable area exactly");
-    let fitted = f.state().stage.position_of(&window).unwrap();
+    let fitted = f.state().stage.position_of_i32(&window).unwrap();
     let fitted_w = window.geometry().size.w;
     assert_eq!(
-        f.state().stage.position_of(&neighbour).unwrap().x,
+        f.state().stage.position_of_i32(&neighbour).unwrap().x,
         fitted.x + fitted_w + 2 * bw + gap,
         "the neighbour stays docked a gap off the fitted frame"
     );
@@ -392,7 +388,7 @@ fn window_on_canvas(
     let surface = map_window(f, id, app_id, size);
     let window = window_by_app_id(f, app_id).unwrap();
     f.state()
-        .map_window(StageWindow::Client(window.clone()), Point::from(loc), true);
+        .map_window(StageWindow::Client(window.clone()), loc, true);
     (window, surface)
 }
 
@@ -458,7 +454,7 @@ fn fill_on_a_window_only_the_inactive_output_shows_stops_at_that_outputs_margin(
         let os = crate::state::output_state(&other);
         (os.camera, os.zoom)
     };
-    let loc = f.state().stage.position_of(&window).unwrap();
+    let loc = f.state().stage.position_of_i32(&window).unwrap();
     let size = window.geometry().size;
     let usable = f.state().usable_area_on(&other).to_f64();
     assert_eq!(

@@ -14,8 +14,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::Ancho
 use super::client::{ClientId, TouchEvent};
 use super::input_backend::{touch_down_screen_at, touch_motion_screen_at, touch_up};
 use super::{
-    Fixture, give_ssd, keyboard_focus, map_top_layer, map_window, park_view, server_surface,
-    window_by_app_id,
+    Fixture, PositionOfI32, canvas_loc, give_ssd, keyboard_focus, map_top_layer, map_window,
+    park_view, server_surface, window_by_app_id,
 };
 use crate::state::StageWindow;
 
@@ -47,13 +47,13 @@ fn scene() -> Scene {
     let under = window_by_app_id(&mut f, "under").unwrap();
     map_window(&mut f, apps, "top", (400, 300));
     let top = window_by_app_id(&mut f, "top").unwrap();
-    f.state()
-        .map_window(StageWindow::Client(under.clone()), UNDER_AT, false);
     f.state().map_window(
-        StageWindow::Client(top.clone()),
-        Point::from((100, 500)),
+        StageWindow::Client(under.clone()),
+        canvas_loc(UNDER_AT),
         false,
     );
+    f.state()
+        .map_window(StageWindow::Client(top.clone()), (100, 500), false);
     give_ssd(&mut f, &under);
     park_view(&mut f, Point::from((0.0, 0.0)), 1.0);
     assert_eq!(
@@ -79,7 +79,7 @@ fn map_bar(f: &mut Fixture, shell: ClientId) -> ClientSurface {
 
 impl Scene {
     fn under_position(&mut self) -> Point<i32, Logical> {
-        self.f.state().stage.position_of(&self.under).unwrap()
+        self.f.state().stage.position_of_i32(&self.under).unwrap()
     }
 
     fn close_requested(&mut self) -> bool {

@@ -6,7 +6,7 @@
 //! rather than a hand-installed grab, so the pickers are under test too.
 
 use driftwm::config::Action;
-use smithay::backend::input::TouchSlot;
+use smithay::backend::input::{InputTime, TouchSlot};
 use smithay::desktop::Window;
 use smithay::input::pointer::MotionEvent;
 use smithay::input::touch::{
@@ -19,7 +19,10 @@ use crate::decorations::DecorationHit;
 use crate::state::StageWindow;
 
 use super::real::TempDir;
-use super::{Fixture, config, give_ssd, is_activated, map_window, window_by_app_id};
+use super::{
+    Fixture, PositionOfI32, canvas_loc, config, give_ssd, is_activated, map_window,
+    window_by_app_id,
+};
 
 fn pt(x: f64, y: f64) -> Point<f64, Logical> {
     Point::from((x, y))
@@ -39,7 +42,7 @@ fn motion(f: &mut Fixture, loc: Point<f64, Logical>) {
     let event = MotionEvent {
         location: loc,
         serial: SERIAL_COUNTER.next_serial(),
-        time: 0,
+        time: InputTime::from_millis(0),
     };
     pointer.motion(f.state(), None, &event);
 }
@@ -49,7 +52,7 @@ fn motion(f: &mut Fixture, loc: Point<f64, Logical>) {
 fn end_swipe(f: &mut Fixture) {
     let pointer = f.state().seat.get_pointer().unwrap();
     let serial = SERIAL_COUNTER.next_serial();
-    pointer.unset_grab(f.state(), serial, 0);
+    pointer.unset_grab(f.state(), serial, InputTime::from_millis(0));
 }
 
 fn slot() -> TouchSlot {
@@ -81,7 +84,7 @@ fn touch_motion(f: &mut Fixture, loc: Point<f64, Logical>) {
         &TouchMotionEvent {
             slot: slot(),
             location: loc,
-            time: 0,
+            time: InputTime::from_millis(0),
         },
     );
 }
@@ -93,7 +96,7 @@ fn lift_finger(f: &mut Fixture) {
         &UpEvent {
             slot: slot(),
             serial: SERIAL_COUNTER.next_serial(),
-            time: 0,
+            time: InputTime::from_millis(0),
         },
     );
 }
@@ -120,8 +123,11 @@ fn swipe_move_lands_client_and_stand_in_alike() {
         let id = f.add_client();
         map_window(&mut f, id, "c", (400, 300));
         let window = window_by_app_id(&mut f, "c").unwrap();
-        f.state()
-            .map_window(StageWindow::Client(window.clone()), INITIAL, true);
+        f.state().map_window(
+            StageWindow::Client(window.clone()),
+            canvas_loc(INITIAL),
+            true,
+        );
 
         assert!(
             f.state().try_start_gesture_move(grab_point(), false),
@@ -132,7 +138,9 @@ fn swipe_move_lands_client_and_stand_in_alike() {
         }
 
         assert_eq!(
-            f.state().stage.position_of(&StageWindow::Client(window)),
+            f.state()
+                .stage
+                .position_of_i32(&StageWindow::Client(window)),
             Some(EXPECTED),
             "the client landed at the natural drag destination"
         );
@@ -143,9 +151,13 @@ fn swipe_move_lands_client_and_stand_in_alike() {
         let mut f = Fixture::new();
         f.add_output(1, (1920, 1080));
         origin_view(&mut f);
-        let sid = f
-            .state()
-            .insert_suspended_for_test(1, INITIAL, Size::from((400, 300)), "s", "S");
+        let sid = f.state().insert_suspended_for_test(
+            1,
+            canvas_loc(INITIAL),
+            Size::from((400, 300)),
+            "s",
+            "S",
+        );
 
         assert!(
             f.state().try_start_gesture_move(grab_point(), false),
@@ -157,7 +169,7 @@ fn swipe_move_lands_client_and_stand_in_alike() {
 
         let s = f.state().find_suspended(sid).unwrap();
         assert_eq!(
-            f.state().stage.position_of(&StageWindow::Suspended(s)),
+            f.state().stage.position_of_i32(&StageWindow::Suspended(s)),
             Some(EXPECTED),
             "the stand-in landed at the same destination as the client"
         );
@@ -182,8 +194,11 @@ widget = true
     let id = f.add_client();
     map_window(&mut f, id, "w", (400, 300));
     let widget = window_by_app_id(&mut f, "w").unwrap();
-    f.state()
-        .map_window(StageWindow::Client(widget.clone()), INITIAL, true);
+    f.state().map_window(
+        StageWindow::Client(widget.clone()),
+        canvas_loc(INITIAL),
+        true,
+    );
 
     assert!(
         !f.state().try_start_gesture_move(grab_point(), false),
@@ -194,7 +209,9 @@ widget = true
         "no move grab was installed over the widget"
     );
     assert_eq!(
-        f.state().stage.position_of(&StageWindow::Client(widget)),
+        f.state()
+            .stage
+            .position_of_i32(&StageWindow::Client(widget)),
         Some(INITIAL),
         "the widget stayed put"
     );
@@ -266,8 +283,11 @@ size = [320, 240]
     map_window(&mut f, id, "beneath", (320, 240));
     let beneath = window_by_app_id(&mut f, "beneath").unwrap();
     let origin = Point::from((grab_at.x as i32 - 50, grab_at.y as i32 - 50));
-    f.state()
-        .map_window(StageWindow::Client(beneath.clone()), origin, false);
+    f.state().map_window(
+        StageWindow::Client(beneath.clone()),
+        canvas_loc(origin),
+        false,
+    );
     assert!(
         f.state().draggable_element_under(grab_at).is_some(),
         "precondition: the canvas walk must have the window behind the pin to offer"
@@ -285,7 +305,7 @@ size = [320, 240]
         "the swipe started on the pin's own title bar, so the pin moves"
     );
     assert_eq!(
-        f.state().stage.position_of(&beneath),
+        f.state().stage.position_of_i32(&beneath),
         Some(origin),
         "the window drawn behind the pin stays put"
     );
@@ -293,7 +313,7 @@ size = [320, 240]
 }
 
 /// A touch move gesture lands a client and a stand-in on the same canvas point,
-/// through the touch picker and `MoveGrab::new_touch`.
+/// through the touch picker and `MoveGrab::on_touch`.
 #[test]
 fn touch_gesture_move_lands_client_and_stand_in_alike() {
     {
@@ -303,8 +323,11 @@ fn touch_gesture_move_lands_client_and_stand_in_alike() {
         let id = f.add_client();
         map_window(&mut f, id, "c", (400, 300));
         let window = window_by_app_id(&mut f, "c").unwrap();
-        f.state()
-            .map_window(StageWindow::Client(window.clone()), INITIAL, true);
+        f.state().map_window(
+            StageWindow::Client(window.clone()),
+            canvas_loc(INITIAL),
+            true,
+        );
 
         assert!(
             start_touch_gesture_move(&mut f, grab_point(), out),
@@ -315,7 +338,9 @@ fn touch_gesture_move_lands_client_and_stand_in_alike() {
         }
 
         assert_eq!(
-            f.state().stage.position_of(&StageWindow::Client(window)),
+            f.state()
+                .stage
+                .position_of_i32(&StageWindow::Client(window)),
             Some(EXPECTED),
             "the client followed the finger"
         );
@@ -326,9 +351,13 @@ fn touch_gesture_move_lands_client_and_stand_in_alike() {
         let mut f = Fixture::new();
         let out = f.add_output(1, (1920, 1080));
         origin_view(&mut f);
-        let sid = f
-            .state()
-            .insert_suspended_for_test(1, INITIAL, Size::from((400, 300)), "s", "S");
+        let sid = f.state().insert_suspended_for_test(
+            1,
+            canvas_loc(INITIAL),
+            Size::from((400, 300)),
+            "s",
+            "S",
+        );
 
         assert!(
             start_touch_gesture_move(&mut f, grab_point(), out),
@@ -340,7 +369,7 @@ fn touch_gesture_move_lands_client_and_stand_in_alike() {
 
         let s = f.state().find_suspended(sid).unwrap();
         assert_eq!(
-            f.state().stage.position_of(&StageWindow::Suspended(s)),
+            f.state().stage.position_of_i32(&StageWindow::Suspended(s)),
             Some(EXPECTED),
             "the stand-in followed the finger to the same destination"
         );
@@ -367,7 +396,7 @@ fn touch_move_marks_the_session_store_dirty_for_live_and_stand_in() {
         map_window(&mut f, id, "c", (400, 300));
         let window = window_by_app_id(&mut f, "c").unwrap();
         f.state()
-            .map_window(StageWindow::Client(window), INITIAL, true);
+            .map_window(StageWindow::Client(window), canvas_loc(INITIAL), true);
         assert!(
             start_touch_gesture_move(&mut f, grab_point(), out),
             "precondition: the touch gesture found the client under the finger"
@@ -397,9 +426,13 @@ fn touch_move_marks_the_session_store_dirty_for_live_and_stand_in() {
         origin_view(&mut f);
         f.state().session_store.path = Some(tmp.path().join("stand-in.json"));
 
-        let sid = f
-            .state()
-            .insert_suspended_for_test(1, INITIAL, Size::from((400, 300)), "s", "S");
+        let sid = f.state().insert_suspended_for_test(
+            1,
+            canvas_loc(INITIAL),
+            Size::from((400, 300)),
+            "s",
+            "S",
+        );
         assert!(
             start_touch_gesture_move(&mut f, grab_point(), out),
             "precondition: the touch gesture found the stand-in under the finger"
@@ -447,7 +480,7 @@ size = [320, 240]
     map_window(&mut f, idw, "w", (400, 300));
     let widget = window_by_app_id(&mut f, "w").unwrap();
     f.state()
-        .map_window(StageWindow::Client(widget), INITIAL, true);
+        .map_window(StageWindow::Client(widget), canvas_loc(INITIAL), true);
 
     assert!(
         !start_touch_gesture_move(&mut f, grab_point(), out.clone()),
@@ -488,14 +521,20 @@ widget = true
     let idc = f.add_client();
     map_window(&mut f, idc, "c", (400, 300));
     let client = window_by_app_id(&mut f, "c").unwrap();
-    f.state()
-        .map_window(StageWindow::Client(client.clone()), INITIAL, true);
+    f.state().map_window(
+        StageWindow::Client(client.clone()),
+        canvas_loc(INITIAL),
+        true,
+    );
 
     let idw = f.add_client();
     map_window(&mut f, idw, "w", (400, 300));
     let widget = window_by_app_id(&mut f, "w").unwrap();
-    f.state()
-        .map_window(StageWindow::Client(widget.clone()), INITIAL, true);
+    f.state().map_window(
+        StageWindow::Client(widget.clone()),
+        canvas_loc(INITIAL),
+        true,
+    );
     // The stage never stacks a widget above a window; raised by hand to give
     // the occlusion guard something to stop at.
     f.state().stage.raise(&widget);
@@ -514,7 +553,9 @@ widget = true
         "the touch gesture stops at the widget too"
     );
     assert_eq!(
-        f.state().stage.position_of(&StageWindow::Client(client)),
+        f.state()
+            .stage
+            .position_of_i32(&StageWindow::Client(client)),
         Some(INITIAL),
         "the client behind the widget never moved"
     );
@@ -547,8 +588,10 @@ widget = true
     let fixed = StageWindow::Client(window_by_app_id(&mut f, "fixed").unwrap());
     // Placed in map order too: a re-map lifts a widget past the widgets above.
     let fixed_at = Point::from((500, 400));
-    f.state().map_window(movable.clone(), INITIAL, false);
-    f.state().map_window(fixed.clone(), fixed_at, false);
+    f.state()
+        .map_window(movable.clone(), canvas_loc(INITIAL), false);
+    f.state()
+        .map_window(fixed.clone(), canvas_loc(fixed_at), false);
     let order: Vec<_> = f.state().stage.windows().cloned().collect();
     assert!(
         order.iter().position(|w| *w == fixed) > order.iter().position(|w| *w == movable),
@@ -567,12 +610,12 @@ widget = true
         "the touch gesture stops at the fixed widget too"
     );
     assert_eq!(
-        f.state().stage.position_of(&movable),
+        f.state().stage.position_of_i32(&movable),
         Some(INITIAL),
         "the movable widget beneath it never moved"
     );
     assert_eq!(
-        f.state().stage.position_of(&fixed),
+        f.state().stage.position_of_i32(&fixed),
         Some(fixed_at),
         "the fixed widget never moved"
     );
@@ -585,7 +628,7 @@ widget = true
     motion(&mut f, pt(350.0, 250.0));
     end_swipe(&mut f);
     assert_ne!(
-        f.state().stage.position_of(&movable),
+        f.state().stage.position_of_i32(&movable),
         Some(INITIAL),
         "the movable widget followed the pointer"
     );
@@ -610,17 +653,15 @@ widget = "movable"
     map_window(&mut f, idc, "c", (400, 300));
     let client = window_by_app_id(&mut f, "c").unwrap();
     // Clear of the widget's whole drag, so the gesture can only find the widget.
-    f.state().map_window(
-        StageWindow::Client(client.clone()),
-        Point::from((1200, 300)),
-        true,
-    );
+    f.state()
+        .map_window(StageWindow::Client(client.clone()), (1200, 300), true);
 
     let idw = f.add_client();
     map_window(&mut f, idw, "w", (400, 300));
     let widget = window_by_app_id(&mut f, "w").unwrap();
     let widget_element = StageWindow::Client(widget.clone());
-    f.state().map_window(widget_element.clone(), INITIAL, true);
+    f.state()
+        .map_window(widget_element.clone(), canvas_loc(INITIAL), true);
 
     assert!(
         f.state().try_start_gesture_move(grab_point(), false),
@@ -630,7 +671,7 @@ widget = "movable"
         motion(&mut f, m);
     }
     assert_eq!(
-        f.state().stage.position_of(&widget_element),
+        f.state().stage.position_of_i32(&widget_element),
         Some(EXPECTED),
         "the widget followed the pointer"
     );
@@ -657,7 +698,7 @@ widget = "movable"
 }
 
 /// The touch channel drags a movable widget to where the finger lifts, exactly
-/// as it does a window: the picker and `MoveGrab::new_touch` are both
+/// as it does a window: the picker and `MoveGrab::on_touch` are both
 /// widget-agnostic once the lock is lifted.
 #[test]
 fn touch_gesture_move_drops_a_movable_widget_where_the_finger_leaves_it() {
@@ -674,7 +715,8 @@ widget = "movable"
     map_window(&mut f, id, "w", (400, 300));
     let widget = window_by_app_id(&mut f, "w").unwrap();
     let widget_element = StageWindow::Client(widget);
-    f.state().map_window(widget_element.clone(), INITIAL, true);
+    f.state()
+        .map_window(widget_element.clone(), canvas_loc(INITIAL), true);
 
     assert!(
         start_touch_gesture_move(&mut f, grab_point(), out),
@@ -684,7 +726,7 @@ widget = "movable"
         touch_motion(&mut f, m);
     }
     assert_eq!(
-        f.state().stage.position_of(&widget_element),
+        f.state().stage.position_of_i32(&widget_element),
         Some(EXPECTED),
         "the widget followed the finger to the same destination a window would"
     );
@@ -702,11 +744,18 @@ fn swipe_move_over_a_stand_in_drags_it_not_the_client_beneath() {
     let id = f.add_client();
     map_window(&mut f, id, "c", (400, 300));
     let client = window_by_app_id(&mut f, "c").unwrap();
-    f.state()
-        .map_window(StageWindow::Client(client.clone()), INITIAL, true);
-    let sid = f
-        .state()
-        .insert_suspended_for_test(1, INITIAL, Size::from((400, 300)), "s", "S");
+    f.state().map_window(
+        StageWindow::Client(client.clone()),
+        canvas_loc(INITIAL),
+        true,
+    );
+    let sid = f.state().insert_suspended_for_test(
+        1,
+        canvas_loc(INITIAL),
+        Size::from((400, 300)),
+        "s",
+        "S",
+    );
 
     assert!(f.state().try_start_gesture_move(grab_point(), false));
     for m in drag_path() {
@@ -715,12 +764,14 @@ fn swipe_move_over_a_stand_in_drags_it_not_the_client_beneath() {
 
     let s = f.state().find_suspended(sid).unwrap();
     assert_eq!(
-        f.state().stage.position_of(&StageWindow::Suspended(s)),
+        f.state().stage.position_of_i32(&StageWindow::Suspended(s)),
         Some(EXPECTED),
         "the stand-in took the drag"
     );
     assert_eq!(
-        f.state().stage.position_of(&StageWindow::Client(client)),
+        f.state()
+            .stage
+            .position_of_i32(&StageWindow::Client(client)),
         Some(INITIAL),
         "the client beneath it stayed put"
     );
@@ -738,9 +789,13 @@ fn gesture_moves_arm_the_relaunch_adoption_guard() {
         let mut f = Fixture::new();
         f.add_output(1, (1920, 1080));
         origin_view(&mut f);
-        let sid = f
-            .state()
-            .insert_suspended_for_test(1, INITIAL, Size::from((400, 300)), "s", "S");
+        let sid = f.state().insert_suspended_for_test(
+            1,
+            canvas_loc(INITIAL),
+            Size::from((400, 300)),
+            "s",
+            "S",
+        );
         let element = StageWindow::Suspended(f.state().find_suspended(sid).unwrap());
         assert!(
             !f.state().element_under_interactive_grab(&element),
@@ -766,9 +821,13 @@ fn gesture_moves_arm_the_relaunch_adoption_guard() {
         let mut f = Fixture::new();
         let out = f.add_output(1, (1920, 1080));
         origin_view(&mut f);
-        let sid = f
-            .state()
-            .insert_suspended_for_test(1, INITIAL, Size::from((400, 300)), "s", "S");
+        let sid = f.state().insert_suspended_for_test(
+            1,
+            canvas_loc(INITIAL),
+            Size::from((400, 300)),
+            "s",
+            "S",
+        );
         let element = StageWindow::Suspended(f.state().find_suspended(sid).unwrap());
 
         assert!(start_touch_gesture_move(&mut f, grab_point(), out));
@@ -794,9 +853,13 @@ fn touch_bar_drag_moves_a_stand_in() {
     let mut f = Fixture::new();
     let out = f.add_output(1, (1920, 1080));
     origin_view(&mut f);
-    let sid = f
-        .state()
-        .insert_suspended_for_test(1, INITIAL, Size::from((400, 300)), "s", "S");
+    let sid = f.state().insert_suspended_for_test(
+        1,
+        canvas_loc(INITIAL),
+        Size::from((400, 300)),
+        "s",
+        "S",
+    );
 
     // A point on the bar band, which sits directly above the content rect.
     let bar = pt(INITIAL.x as f64 + 50.0, INITIAL.y as f64 - 4.0);
@@ -812,7 +875,7 @@ fn touch_bar_drag_moves_a_stand_in() {
     touch_motion(&mut f, bar + pt(120.0, 60.0));
 
     assert_eq!(
-        f.state().stage.position_of(&StageWindow::Suspended(s)),
+        f.state().stage.position_of_i32(&StageWindow::Suspended(s)),
         Some(INITIAL + Point::from((120, 60))),
         "the stand-in followed the finger from its bar"
     );
@@ -829,12 +892,12 @@ fn title_bar_over_lower_content(f: &mut Fixture) -> (Window, Window) {
     map_window(f, id, "b", (400, 300));
     let b = window_by_app_id(f, "b").unwrap();
     f.state()
-        .map_window(StageWindow::Client(b.clone()), Point::from((0, 0)), false);
+        .map_window(StageWindow::Client(b.clone()), (0, 0), false);
 
     map_window(f, id, "a", (400, 300));
     let a = window_by_app_id(f, "a").unwrap();
     f.state()
-        .map_window(StageWindow::Client(a.clone()), Point::from((0, 25)), false);
+        .map_window(StageWindow::Client(a.clone()), (0, 25), false);
     give_ssd(f, &a);
 
     (a, b)
@@ -873,8 +936,11 @@ fn topmost_client_under_resolves_an_ssd_title_bar_to_its_window() {
 
     map_window(&mut f, id, "w", (400, 300));
     let window = window_by_app_id(&mut f, "w").unwrap();
-    f.state()
-        .map_window(StageWindow::Client(window.clone()), INITIAL, false);
+    f.state().map_window(
+        StageWindow::Client(window.clone()),
+        canvas_loc(INITIAL),
+        false,
+    );
     give_ssd(&mut f, &window);
 
     // A point in the title-bar band, above the window's own content.

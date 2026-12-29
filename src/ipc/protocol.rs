@@ -25,8 +25,7 @@ pub enum Request {
     Annotate(driftly_core::protocol::Request),
     /// Coordinates are the viewport center, Y-up.
     Camera(Option<(f64, f64)>),
-    /// Set value is clamped to the supported range (out to fit-all, in to native
-    /// — no magnification).
+    /// Set value is clamped to the `[zoom]` range.
     Zoom(Option<f64>),
     /// `short` reports the configured `input.keyboard.layout` code for the active
     /// group (e.g. `ru`) instead of the full XKB display name (e.g. `Russian`).
@@ -59,7 +58,7 @@ pub enum Request {
         #[serde(default)]
         window: Option<WindowSelector>,
         #[serde(default)]
-        to: Option<(i32, i32)>,
+        to: Option<(i64, i64)>,
     },
     /// Resize or query a window. `window` `None` targets the focused window;
     /// `to` `None` reads the size instead of setting it. Dimensions are the
@@ -159,8 +158,8 @@ pub enum ScreenshotTarget {
     /// convention); with `from_screen`, `(x, y, w, h)` is an output-screen pixel
     /// rect (e.g. from `slurp`) mapped to the canvas via the active viewport.
     Region {
-        x: i32,
-        y: i32,
+        x: i64,
+        y: i64,
         w: i32,
         h: i32,
         from_screen: bool,
@@ -193,8 +192,8 @@ pub enum Response {
     Focused(Option<FocusedWindow>),
     /// Visible-frame center, Y-up coordinates.
     Position {
-        x: i32,
-        y: i32,
+        x: i64,
+        y: i64,
     },
     /// A window's visible frame size — content plus title bar and border. On a
     /// set this is what was *requested* of the client after clamping, not a size
@@ -291,12 +290,18 @@ pub struct FocusedWindow {
 pub struct StateInfo {
     pub camera: (f64, f64),
     pub zoom: f64,
+    #[serde(default)]
+    pub canvas: CanvasInfo,
     /// Active keyboard layout, full XKB name (e.g. `English (US)`).
     #[serde(default)]
     pub layout: String,
     /// The configured layout code for the active group (e.g. `us`).
     #[serde(default)]
     pub layout_short: String,
+    #[serde(default)]
+    pub caps_lock: bool,
+    #[serde(default)]
+    pub num_lock: bool,
     pub windows: Vec<WindowInfo>,
     /// Fullscreen + screen-pinned windows, which live in screen space and
     /// are therefore excluded from `windows` (canvas coords). Empty when none.
@@ -319,6 +324,31 @@ pub struct StateInfo {
     /// same value the ext-workspace-v1 protocol marks `active`.
     #[serde(default)]
     pub active_bookmark: Option<String>,
+}
+
+/// The canvas in the `state` reply: the `[canvas] size` mode and, when the
+/// canvas has edges, its rect as a window's frame is given: `position` the
+/// centre, Y-up, and `size`. Both are left out when it has none.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct CanvasInfo {
+    pub mode: CanvasMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<[i64; 2]>,
+    /// i64, unlike a window's: a canvas can be wider than any window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<[i64; 2]>,
+}
+
+/// Which of `[canvas] size`'s shapes is configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CanvasMode {
+    /// `"infinite"`.
+    #[default]
+    Infinite,
+    /// `[width, height]`.
+    Fixed,
+    /// `"windows"`.
+    Windows,
 }
 
 /// One output's viewport in the `state` reply. `camera` is the viewport
@@ -350,7 +380,7 @@ pub enum Event {
 pub enum WindowMode {
     #[default]
     Normal,
-    /// `fit-window` or `fit-window-snapped`.
+    /// `maximize-window` or `maximize-window-snapped`.
     Fit,
     /// `fill-window`.
     Fill,
@@ -369,7 +399,7 @@ pub struct WindowInfo {
     pub id: u64,
     pub app_id: String,
     pub title: String,
-    pub position: [i32; 2],
+    pub position: [i64; 2],
     pub size: [i32; 2],
     pub is_focused: bool,
     pub is_widget: bool,
@@ -430,7 +460,7 @@ pub struct OutputPinned {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CanvasLayerInfo {
     pub app_id: String,
-    pub position: [i32; 2],
+    pub position: [i64; 2],
     pub size: [i32; 2],
 }
 
@@ -697,8 +727,15 @@ mod tests {
         StateInfo {
             camera: (0.0, 0.0),
             zoom: 1.0,
+            canvas: CanvasInfo {
+                mode: CanvasMode::Fixed,
+                position: Some([0, 0]),
+                size: Some([8000, 6000]),
+            },
             layout: "English (US)".into(),
             layout_short: "us".into(),
+            caps_lock: false,
+            num_lock: true,
             windows: vec![WindowInfo {
                 id: 1,
                 app_id: "foo".into(),
@@ -845,6 +882,7 @@ mod tests {
         for key in [
             "camera",
             "zoom",
+            "canvas",
             "layout",
             "layout_short",
             "windows",
@@ -857,6 +895,31 @@ mod tests {
             assert!(obj.get(key).is_some(), "missing key {key}");
         }
         assert_eq!(obj["windows"][0]["mode"], "Normal");
+    }
+
+    /// The documented `canvas` shapes: the rect's keys are left out while the
+    /// canvas has none, and a reply from a compositor without the key reads
+    /// infinite.
+    #[test]
+    fn canvas_wire_contract() {
+        let mut state = sample_state();
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            json["canvas"].to_string(),
+            r#"{"mode":"Fixed","position":[0,0],"size":[8000,6000]}"#
+        );
+
+        state.canvas = CanvasInfo::default();
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(json["canvas"].to_string(), r#"{"mode":"Infinite"}"#);
+
+        state.canvas.mode = CanvasMode::Windows;
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(json["canvas"].to_string(), r#"{"mode":"Windows"}"#);
+
+        let older: StateInfo =
+            serde_json::from_str(r#"{"camera":[0.0,0.0],"zoom":1.0,"windows":[]}"#).unwrap();
+        assert_eq!(older.canvas, CanvasInfo::default());
     }
 
     /// `pid` is a plain number when the window has a client, left out for a
@@ -923,6 +986,66 @@ mod tests {
 
         let parsed: Reply = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, locked);
+    }
+
+    /// Canvas positions cross the wire as i64: a number past the i32 range,
+    /// and its negative, come back exactly from a request, a reply and a state
+    /// snapshot, in both window and canvas-layer positions.
+    #[test]
+    fn canvas_positions_round_trip_far_past_i32() {
+        let far = 9_000_000_000_000_001_i64;
+        let request = Request::Move {
+            window: None,
+            to: Some((far, -far)),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(
+            json.contains("[9000000000000001,-9000000000000001]"),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), request);
+        roundtrip(&Request::Screenshot {
+            target: ScreenshotTarget::Region {
+                x: -far,
+                y: far,
+                w: 640,
+                h: 480,
+                from_screen: false,
+            },
+            scale: 1.0,
+            path: "/abs/shot.png".into(),
+        });
+
+        let reply: Reply = Ok(Response::Position { x: far, y: -far });
+        assert_eq!(
+            serde_json::to_string(&reply).unwrap(),
+            r#"{"Ok":{"Position":{"x":9000000000000001,"y":-9000000000000001}}}"#
+        );
+        roundtrip(&reply);
+
+        let mut state = sample_state();
+        state.windows[0].position = [far, -far];
+        state.canvas_layers[0].position = [-far, far];
+        roundtrip(&state);
+    }
+
+    /// Small positions keep the exact text the docs show.
+    #[test]
+    fn small_positions_keep_their_wire_text() {
+        assert_eq!(
+            serde_json::to_string(&Ok::<_, String>(Response::Position { x: 100, y: 200 })).unwrap(),
+            r#"{"Ok":{"Position":{"x":100,"y":200}}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(r#"{"Move":{"window":5,"to":[100,200]}}"#).unwrap(),
+            Request::Move {
+                window: Some(WindowSelector::Id(5)),
+                to: Some((100, 200)),
+            }
+        );
+        let json = serde_json::to_string(&sample_state()).unwrap();
+        assert!(json.contains(r#""position":[10,-20]"#), "{json}");
+        assert!(json.contains(r#""position":[0,200]"#), "{json}");
     }
 
     /// The documented `relaunch-command` shapes: an unset label is written as

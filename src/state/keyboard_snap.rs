@@ -1,12 +1,14 @@
 //! `move-to-snap` / `resize-to-snap`: the keyboard walks between the stops
-//! drag snapping offers, every family at any distance, and a move also to the
-//! side docks a gap off an adjacent neighbour's sides.
+//! drag snapping offers, every family at any distance. A move also walks to the
+//! side docks a gap off an adjacent neighbour's sides, a resize to half a gap
+//! before its middle.
 
 use std::collections::HashSet;
 
-use smithay::utils::{Logical, Point};
+use smithay::utils::Point;
 
 use super::{DriftWm, MinimalPan, NavZoom, StageWindow};
+use driftwm::canvas::CanvasLoc;
 use driftwm::config::Direction;
 use driftwm::layout::snap::{self, SnapRect, StopQuery};
 
@@ -48,8 +50,12 @@ impl DriftWm {
         let new_loc = match stop {
             // The stop places the visual frame; the stage holds the content
             // top-left, one border in and the bar down from it.
-            Some(origin) if horizontal => Point::from((origin as i32 + bw, loc.y)),
-            Some(origin) => Point::from((loc.x, origin as i32 + bar + bw)),
+            Some(origin) if horizontal => {
+                CanvasLoc::truncated(Point::from((origin, loc.y()))) + Point::from((bw, 0))
+            }
+            Some(origin) => {
+                CanvasLoc::truncated(Point::from((loc.x(), origin))) + Point::from((0, bar + bw))
+            }
             // No clear stop means no window ahead in the perpendicular span:
             // the one reaching furthest that way would offer a clear far dock.
             // So the nudge can't land on a window either.
@@ -60,13 +66,13 @@ impl DriftWm {
                 }
                 let step = if forward { step } else { -step };
                 if horizontal {
-                    Point::from((loc.x.saturating_add(step), loc.y))
+                    loc + Point::from((step, 0))
                 } else {
-                    Point::from((loc.x, loc.y.saturating_add(step)))
+                    loc + Point::from((0, step))
                 }
             }
         };
-        self.keyboard_move_element(&element, loc, new_loc);
+        let new_loc = self.keyboard_move_element(&element, loc, new_loc);
 
         // Judged where a flight still under way lands, not at its current
         // frame: a pan heading for the previous stop would leave this one.
@@ -92,19 +98,21 @@ impl DriftWm {
         }
     }
 
-    /// Move `element` from `from` to `to`, re-anchoring it: its fill restore
-    /// point and any owed recenter go stale, and its position is session state.
+    /// Move `element` from `from` toward `to`, as far as the fence lets it, and
+    /// return where it went. The user moved it, so a recenter it owes keeps the
+    /// corner it went to.
     pub(crate) fn keyboard_move_element(
         &mut self,
         element: &StageWindow,
-        from: Point<i32, Logical>,
-        to: Point<i32, Logical>,
-    ) {
-        self.stage.clear_fill(element);
-        self.drop_owed_recenter(element);
+        from: CanvasLoc,
+        to: CanvasLoc,
+    ) -> CanvasLoc {
+        let frame = self.element_frame(element, self.placed_element_size(element));
+        let to = self.fenced(from, to, frame);
         self.map_window(element.clone(), to, false);
         self.animate_element_move_from(element, from, None);
-        self.session_store_mark_dirty();
+        self.user_moved(element, super::Settle::Corner);
+        to
     }
 
     /// The canvas px that `step` screen px cover for `element`, keeping the
@@ -117,19 +125,16 @@ impl DriftWm {
         }
         let center = self.stage.position_of(element).map(|loc| {
             let size = self.placed_element_size(element);
-            Point::from((
-                loc.x.saturating_add(size.w / 2),
-                loc.y.saturating_add(size.h / 2),
-            ))
+            loc + Point::from((size.w / 2, size.h / 2))
         });
         let active = self.active_output().filter(|output| {
             let (camera, zoom) = self.landing_view_on(output);
             let view = driftwm::canvas::visible_canvas_rect(
-                camera.to_i32_round(),
+                camera,
                 super::output_logical_size(output),
                 zoom,
             );
-            center.is_some_and(|c| view.contains(c))
+            center.is_some_and(|c| view.contains(c.to_f64()))
         });
         let zoom = active
             .or_else(|| self.output_for_window(element))

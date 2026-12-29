@@ -26,8 +26,8 @@ use super::input_backend::{
     pointer_relative_motion, pointer_to, press, release, tablet_added, trackpad_scroll,
 };
 use super::{
-    Fixture, MAX_TICKS, TICK, config, map_window, park_view, pointer_focus, server_surface, settle,
-    window_by_app_id,
+    Fixture, MAX_TICKS, PositionOfI32, TICK, canvas_loc, config, map_window, park_view,
+    pointer_focus, server_surface, settle, window_by_app_id,
 };
 
 const ZERO: PointerLogEvent = PointerLogEvent::RelativeMotion {
@@ -56,7 +56,7 @@ fn cursor_on_a_window(f: &mut Fixture) -> Scene {
     let surface = map_window(f, id, "w", (400, 300));
     settle(f);
     let window = window_by_app_id(f, "w").unwrap();
-    let origin = f.state().stage.position_of(&window).unwrap().to_f64();
+    let origin = f.state().stage.position_of_i32(&window).unwrap().to_f64();
     pointer_to(f, &FakeDevice::mouse(), origin + Point::from((100.0, 80.0)));
     let log = f.client(id).relative_pointer_log();
     f.roundtrip(id);
@@ -82,7 +82,7 @@ fn cursor_on_a_window_before_any_device_motion(f: &mut Fixture) -> Scene {
     let surface = map_window(f, id, "w", (400, 300));
     settle(f);
     let window = window_by_app_id(f, "w").unwrap();
-    let origin = f.state().stage.position_of(&window).unwrap().to_f64();
+    let origin = f.state().stage.position_of_i32(&window).unwrap().to_f64();
     let pointer = f.state().seat.get_pointer().unwrap();
     pointer.set_location(origin + Point::from((100.0, 80.0)));
     let log = f.client(id).relative_pointer_log();
@@ -307,16 +307,10 @@ fn the_zero_relative_motion_goes_to_the_window_that_slides_under_a_resting_curso
     park_view(&mut f, Point::from((0.0, 0.0)), 1.0);
     let a_window = window_by_app_id(&mut f, "a").unwrap();
     let b_window = window_by_app_id(&mut f, "b").unwrap();
-    f.state().map_window(
-        StageWindow::Client(a_window.clone()),
-        Point::from((100, 100)),
-        false,
-    );
-    f.state().map_window(
-        StageWindow::Client(b_window.clone()),
-        Point::from((900, 100)),
-        false,
-    );
+    f.state()
+        .map_window(StageWindow::Client(a_window.clone()), (100, 100), false);
+    f.state()
+        .map_window(StageWindow::Client(b_window.clone()), (900, 100), false);
     pointer_to(&mut f, &FakeDevice::mouse(), Point::from((200.0, 200.0)));
     let a_log = f.client(a).relative_pointer_log();
     let b_log = f.client(b).relative_pointer_log();
@@ -332,7 +326,7 @@ fn the_zero_relative_motion_goes_to_the_window_that_slides_under_a_resting_curso
     let b_origin = Point::<f64, Logical>::from((150.0, 150.0));
     f.state().map_window(
         StageWindow::Client(b_window.clone()),
-        b_origin.to_i32_round(),
+        canvas_loc(b_origin.to_i32_round()),
         false,
     );
     f.roundtrip(a);
@@ -357,12 +351,12 @@ fn the_zero_relative_motion_goes_to_the_window_that_slides_under_a_resting_curso
     );
 }
 
-/// A pen withholds `wl_pointer` from a client that took its tool. A camera
-/// warp under a grab hands smithay's relative motion a focus as well, which
-/// becomes the focus the grab's release restores, so that focus has to be
-/// the withheld one or the release enters the client the pen kept it from.
+/// A pen mutes `wl_pointer` motion for a client that took its tool, relative
+/// motion included. A camera warp under a grab hands smithay's relative motion
+/// a focus as well, which becomes the focus the grab's release restores, so
+/// the warps and the release must not reach the client as motion.
 #[test]
-fn a_grab_released_under_a_pen_does_not_enter_the_client_that_takes_its_tool() {
+fn a_pan_grab_under_a_pen_sends_the_client_that_takes_its_tool_no_motion() {
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));
     let id = f.add_client();
@@ -371,7 +365,8 @@ fn a_grab_released_under_a_pen_does_not_enter_the_client_that_takes_its_tool() {
     f.double_roundtrip(id);
     settle(&mut f);
     let window = window_by_app_id(&mut f, "canvas").unwrap();
-    let at = f.state().stage.position_of(&window).unwrap().to_f64() + Point::from((100.0, 100.0));
+    let at =
+        f.state().stage.position_of_i32(&window).unwrap().to_f64() + Point::from((100.0, 100.0));
     pointer_relative_motion(&mut f, &FakeDevice::mouse(), Point::from((1.0, 1.0)));
     let pen = FakeDevice::tablet();
     tablet_added(&mut f, &pen);
@@ -381,9 +376,10 @@ fn a_grab_released_under_a_pen_does_not_enter_the_client_that_takes_its_tool() {
     f.roundtrip(id);
     assert_eq!(
         pointer_focus(&mut f),
-        None,
-        "test setup bug: the pen must withhold wl_pointer from the client"
+        Some(server_surface(&window)),
+        "test setup bug: the client under the pen must hold wl_pointer focus"
     );
+    log.clear();
 
     // Super and the tip pan the canvas, as with a mouse; the pan grab's
     // release restores focus.
@@ -415,14 +411,16 @@ fn a_grab_released_under_a_pen_does_not_enter_the_client_that_takes_its_tool() {
     key_release(&mut f, KEY_LEFTMETA);
     f.roundtrip(id);
 
-    let entered = log
-        .frames()
-        .into_iter()
-        .flatten()
-        .any(|e| matches!(e, PointerLogEvent::Enter { .. }));
+    let moved = log.frames().into_iter().flatten().any(|e| {
+        matches!(
+            e,
+            PointerLogEvent::Motion { .. } | PointerLogEvent::RelativeMotion { .. }
+        )
+    });
     assert!(
-        !entered,
-        "the grab's release must not enter the client the pen withholds: {:?}",
+        !moved,
+        "no motion or relative motion may reach the client the pen mutes \
+         across the pan and the release: {:?}",
         log.frames()
     );
 }
@@ -443,16 +441,10 @@ fn a_click_that_dismisses_a_menu_reaches_the_window_a_camera_pan_slid_under_the_
     park_view(&mut f, Point::from((0.0, 0.0)), 1.0);
     let parent_window = window_by_app_id(&mut f, "parent").unwrap();
     let a_window = window_by_app_id(&mut f, "a").unwrap();
-    f.state().map_window(
-        StageWindow::Client(parent_window),
-        Point::from((100, 100)),
-        false,
-    );
-    f.state().map_window(
-        StageWindow::Client(a_window.clone()),
-        Point::from((900, 100)),
-        false,
-    );
+    f.state()
+        .map_window(StageWindow::Client(parent_window), (100, 100), false);
+    f.state()
+        .map_window(StageWindow::Client(a_window.clone()), (900, 100), false);
 
     // A click focuses the parent, which a menu's grab requires.
     let mouse = FakeDevice::mouse();

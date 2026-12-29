@@ -29,7 +29,13 @@ pub struct WindowDecoration {
 pub enum DecorationHit {
     TitleBar,
     CloseButton,
+    /// The invisible part of the resize band, only while `resize_on_border`
+    /// is on: outside the frame beyond a drawn border, or inside it below
+    /// `zoom_interact_min`.
     ResizeBorder(xdg_toplevel::ResizeEdge),
+    /// The border drawn round the frame, which is its window's in both modes:
+    /// the edge it resizes from with `resize_on_border` on, none with it off.
+    Border(Option<xdg_toplevel::ResizeEdge>),
     /// Suspended-window body outside the centered label — focus + raise.
     Body,
     /// Suspended-window centered label — relaunch the app.
@@ -87,7 +93,10 @@ impl WindowDecoration {
     }
 
     /// Re-render if width, focus, pinned, scale, title, or corner radius
-    /// changed. Returns true if rebuilt.
+    /// changed. Returns true if rebuilt. `scale` is lowered for a bar too wide
+    /// to fit `texture_limit` at it, never below `floor` (see
+    /// [`bounded_scale`]); the lowered one is what is compared, so a bounded
+    /// bar is not re-rendered on every frame.
     #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
@@ -95,10 +104,13 @@ impl WindowDecoration {
         focused: bool,
         pinned: bool,
         scale: i32,
+        floor: i32,
+        texture_limit: i32,
         title: &str,
         corner_radius: i32,
         config: &DecorationConfig,
     ) -> bool {
+        let scale = bounded_scale(width, scale, floor, texture_limit);
         let fonts_ready = driftwm::text::fonts_ready();
         if width == self.width
             && focused == self.focused
@@ -151,6 +163,14 @@ fn buffer_extent(logical: i32, s: i32) -> i32 {
     logical.max(1).saturating_mul(s).min(MAX_BUFFER_EXTENT)
 }
 
+/// The scale a buffer `extent` logical px wide is drawn at when asked for
+/// `scale`: the largest that fits `limit`, past which the texture would upload
+/// broken, but never below `floor`. At `floor` nothing holds it to `limit`: a
+/// title bar is only clamped to [`MAX_BUFFER_EXTENT`], which can be past it.
+pub fn bounded_scale(extent: i32, scale: i32, floor: i32, limit: i32) -> i32 {
+    scale.min(limit / extent.max(1)).max(floor)
+}
+
 fn rgba_len(w: i32, h: i32) -> usize {
     usize::try_from(w)
         .ok()
@@ -160,16 +180,18 @@ fn rgba_len(w: i32, h: i32) -> usize {
 }
 
 /// Close button hit area: a square on the right side of the title bar.
+/// `window_loc` is a whole canvas location, or a pinned window's screen
+/// position; the sums stay whole and exact in f64.
 pub fn close_button_rect(
-    window_loc: Point<i32, Logical>,
+    window_loc: Point<f64, Logical>,
     width: i32,
     bar_height: i32,
-) -> Rectangle<i32, Logical> {
-    let btn_size = bar_height;
+) -> Rectangle<f64, Logical> {
+    let btn_size = f64::from(bar_height);
     Rectangle::new(
         Point::from((
-            window_loc.x + width - btn_size - CLOSE_BTN_RIGHT_PAD,
-            window_loc.y - bar_height,
+            window_loc.x + f64::from(width) - btn_size - f64::from(CLOSE_BTN_RIGHT_PAD),
+            window_loc.y - f64::from(bar_height),
         )),
         Size::from((btn_size, btn_size)),
     )
@@ -181,15 +203,15 @@ pub fn close_button_rect(
 /// through to whatever is drawn beneath.
 pub fn title_bar_contains(
     pos: Point<f64, Logical>,
-    window_loc: Point<i32, Logical>,
+    window_loc: Point<f64, Logical>,
     width: i32,
     bar_height: i32,
 ) -> bool {
     let x = pos.x;
     let y = pos.y;
-    let bar_top = window_loc.y as f64 - bar_height as f64;
-    let bar_bottom = window_loc.y as f64;
-    let bar_left = window_loc.x as f64;
+    let bar_top = window_loc.y - bar_height as f64;
+    let bar_bottom = window_loc.y;
+    let bar_left = window_loc.x;
     let bar_right = bar_left + width as f64;
     x >= bar_left
         && x < bar_right
@@ -201,40 +223,39 @@ pub fn title_bar_contains(
 /// Check if a canvas position is within the close button.
 pub fn close_button_contains(
     pos: Point<f64, Logical>,
-    window_loc: Point<i32, Logical>,
+    window_loc: Point<f64, Logical>,
     width: i32,
     bar_height: i32,
 ) -> bool {
     let rect = close_button_rect(window_loc, width, bar_height);
-    pos.x >= rect.loc.x as f64
-        && pos.x < (rect.loc.x + rect.size.w) as f64
-        && pos.y >= rect.loc.y as f64
-        && pos.y < (rect.loc.y + rect.size.h) as f64
+    pos.x >= rect.loc.x
+        && pos.x < rect.loc.x + rect.size.w
+        && pos.y >= rect.loc.y
+        && pos.y < rect.loc.y + rect.size.h
 }
 
 /// Hit-test invisible resize borders around the window + title bar.
 /// Returns the resize edge if the position is within the border zone.
 pub fn resize_edge_at(
     pos: Point<f64, Logical>,
-    window_loc: Point<i32, Logical>,
+    window_loc: Point<f64, Logical>,
     window_size: Size<i32, Logical>,
     bar_height: i32,
-    border_width: i32,
+    border_width: f64,
 ) -> Option<xdg_toplevel::ResizeEdge> {
-    let bw = border_width as f64;
-    let left = window_loc.x as f64 - bw;
-    let right = (window_loc.x + window_size.w) as f64 + bw;
-    let top = (window_loc.y - bar_height) as f64 - bw;
-    let bottom = (window_loc.y + window_size.h) as f64 + bw;
+    let left = window_loc.x - border_width;
+    let right = window_loc.x + f64::from(window_size.w) + border_width;
+    let top = window_loc.y - f64::from(bar_height) - border_width;
+    let bottom = window_loc.y + f64::from(window_size.h) + border_width;
 
     if pos.x < left || pos.x >= right || pos.y < top || pos.y >= bottom {
         return None;
     }
 
-    let inner_left = window_loc.x as f64;
-    let inner_right = (window_loc.x + window_size.w) as f64;
-    let inner_top = (window_loc.y - bar_height) as f64;
-    let inner_bottom = (window_loc.y + window_size.h) as f64;
+    let inner_left = window_loc.x;
+    let inner_right = window_loc.x + f64::from(window_size.w);
+    let inner_top = window_loc.y - f64::from(bar_height);
+    let inner_bottom = window_loc.y + f64::from(window_size.h);
 
     // Already inside the window+titlebar area — not a resize border
     if pos.x >= inner_left && pos.x < inner_right && pos.y >= inner_top && pos.y < inner_bottom {
@@ -245,7 +266,62 @@ pub fn resize_edge_at(
     let in_right = pos.x >= inner_right;
     let in_top = pos.y < inner_top;
     let in_bottom = pos.y >= inner_bottom;
+    edge_from_sides(in_left, in_right, in_top, in_bottom)
+}
 
+/// [`resize_edge_at`] with the band inside the window + title bar instead,
+/// each side's band capped at a fifth of the frame along its axis so most of
+/// a small frame stays clear of it.
+pub fn inner_resize_edge_at(
+    pos: Point<f64, Logical>,
+    window_loc: Point<f64, Logical>,
+    window_size: Size<i32, Logical>,
+    bar_height: i32,
+    border_width: f64,
+) -> Option<xdg_toplevel::ResizeEdge> {
+    let frame = frame_rect(window_loc, window_size, bar_height);
+    if !frame.contains(pos) {
+        return None;
+    }
+    let bw_x = border_width.min(frame.size.w / 5.0);
+    let bw_y = border_width.min(frame.size.h / 5.0);
+    edge_from_sides(
+        pos.x < frame.loc.x + bw_x,
+        pos.x >= frame.loc.x + frame.size.w - bw_x,
+        pos.y < frame.loc.y + bw_y,
+        pos.y >= frame.loc.y + frame.size.h - bw_y,
+    )
+}
+
+/// The window + title bar a resize band is measured from.
+pub fn frame_rect(
+    window_loc: Point<f64, Logical>,
+    window_size: Size<i32, Logical>,
+    bar_height: i32,
+) -> Rectangle<f64, Logical> {
+    Rectangle::new(
+        Point::from((window_loc.x, window_loc.y - f64::from(bar_height))),
+        Size::from((
+            f64::from(window_size.w),
+            f64::from(window_size.h + bar_height),
+        )),
+    )
+}
+
+/// How far `pos` lies from `frame` by a resize band's measure: the larger of
+/// the horizontal and vertical distance, 0 inside.
+pub fn frame_distance(frame: Rectangle<f64, Logical>, pos: Point<f64, Logical>) -> f64 {
+    let dx = (frame.loc.x - pos.x).max(pos.x - (frame.loc.x + frame.size.w));
+    let dy = (frame.loc.y - pos.y).max(pos.y - (frame.loc.y + frame.size.h));
+    dx.max(dy).max(0.0)
+}
+
+fn edge_from_sides(
+    in_left: bool,
+    in_right: bool,
+    in_top: bool,
+    in_bottom: bool,
+) -> Option<xdg_toplevel::ResizeEdge> {
     Some(match (in_left, in_right, in_top, in_bottom) {
         (true, _, true, _) => xdg_toplevel::ResizeEdge::TopLeft,
         (_, true, true, _) => xdg_toplevel::ResizeEdge::TopRight,
@@ -484,8 +560,8 @@ mod tests {
     use super::*;
     use xdg_toplevel::ResizeEdge;
 
-    fn loc(x: i32, y: i32) -> Point<i32, Logical> {
-        Point::from((x, y))
+    fn loc(x: i32, y: i32) -> Point<f64, Logical> {
+        Point::from((f64::from(x), f64::from(y)))
     }
     fn pt(x: f64, y: f64) -> Point<f64, Logical> {
         Point::from((x, y))
@@ -550,38 +626,110 @@ mod tests {
         let mut deco = WindowDecoration::new(200, true, &config);
         // Settle first: `new` renders at a placeholder scale, and the font scan
         // may land between calls.
-        deco.update(200, true, false, 1, "", config.corner_radius, &config);
-        assert!(!deco.update(200, true, false, 1, "", config.corner_radius, &config));
-        assert!(deco.update(200, true, false, 1, "", 0, &config));
+        deco.update(
+            200,
+            true,
+            false,
+            1,
+            1,
+            MAX_BUFFER_EXTENT,
+            "",
+            config.corner_radius,
+            &config,
+        );
+        assert!(!deco.update(
+            200,
+            true,
+            false,
+            1,
+            1,
+            MAX_BUFFER_EXTENT,
+            "",
+            config.corner_radius,
+            &config
+        ));
+        assert!(deco.update(200, true, false, 1, 1, MAX_BUFFER_EXTENT, "", 0, &config));
         assert_eq!(deco.corner_radius, 0);
+    }
+
+    /// The bar is drawn whole at 3, where 4 would clamp it narrower and
+    /// stretch it, and asking for 4 again draws nothing.
+    #[test]
+    fn a_title_bar_too_wide_for_its_scale_is_drawn_at_the_largest_that_fits() {
+        // A scan landing between the two updates would redraw the bar.
+        let (loaded, scanned) = std::sync::mpsc::channel();
+        driftwm::text::warm_fonts(move || {
+            let _ = loaded.send(());
+        });
+        scanned
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the font scan finishes");
+        let config = DecorationConfig::default();
+        let mut deco = WindowDecoration::new(5000, true, &config);
+        deco.update(5000, true, false, 4, 1, MAX_BUFFER_EXTENT, "", 8, &config);
+        let redrawn = deco.update(5000, true, false, 4, 1, MAX_BUFFER_EXTENT, "", 8, &config);
+
+        let h = (config.title_bar_height * 3) as usize;
+        assert_eq!(
+            (deco.scale, byte_len(&mut deco.title_bar), redrawn),
+            (3, 5000 * 3 * h * 4, false)
+        );
+    }
+
+    #[test]
+    fn a_bar_is_bounded_to_the_largest_scale_that_fits_the_limit_and_never_below_the_floor() {
+        let at = |width, floor, limit| bounded_scale(width, 4, floor, limit);
+        assert_eq!(
+            [
+                at(2000, 1, 8192),
+                at(3000, 1, 8192),
+                at(5000, 1, 8192),
+                at(5000, 2, 8192),
+                at(2000, 1, 16384),
+            ],
+            [4, 2, 1, 2, 4]
+        );
+    }
+
+    #[test]
+    fn a_title_bar_too_wide_at_its_floor_is_drawn_clamped_at_the_floor() {
+        let config = DecorationConfig::default();
+        let mut deco = WindowDecoration::new(20_000, true, &config);
+        deco.update(20_000, true, false, 4, 2, MAX_BUFFER_EXTENT, "", 8, &config);
+
+        let h = (config.title_bar_height * 2) as usize;
+        assert_eq!(
+            (deco.scale, byte_len(&mut deco.title_bar)),
+            (2, MAX_BUFFER_EXTENT as usize * h * 4)
+        );
     }
 
     #[test]
     fn close_button_rect_dimensions_are_bar_height_by_bar_height() {
         let r = close_button_rect(loc(0, 100), 400, 25);
-        assert_eq!(r.size.w, 25);
-        assert_eq!(r.size.h, 25);
+        assert_eq!(r.size.w, 25.0);
+        assert_eq!(r.size.h, 25.0);
     }
 
     #[test]
     fn close_button_rect_top_is_bar_height_above_window_loc() {
         let r = close_button_rect(loc(0, 100), 400, 25);
-        assert_eq!(r.loc.y, 100 - 25);
+        assert_eq!(r.loc.y, f64::from(100 - 25));
     }
 
     #[test]
     fn close_button_rect_right_edge_is_width_minus_pad_from_window_left() {
         let r = close_button_rect(loc(50, 200), 400, 25);
-        assert_eq!(r.loc.x + r.size.w, 50 + 400 - PAD);
+        assert_eq!(r.loc.x + r.size.w, f64::from(50 + 400 - PAD));
     }
 
     #[test]
     fn close_button_rect_works_with_negative_canvas_coords() {
         let r = close_button_rect(loc(-300, -100), 200, 25);
-        assert_eq!(r.size.w, 25);
-        assert_eq!(r.size.h, 25);
-        assert_eq!(r.loc.y, -100 - 25);
-        assert_eq!(r.loc.x + r.size.w, -300 + 200 - PAD);
+        assert_eq!(r.size.w, 25.0);
+        assert_eq!(r.size.h, 25.0);
+        assert_eq!(r.loc.y, f64::from(-100 - 25));
+        assert_eq!(r.loc.x + r.size.w, f64::from(-300 + 200 - PAD));
     }
 
     #[test]
@@ -686,7 +834,7 @@ mod tests {
     // Layout: window_loc=(100,200), size=300x400, bar=25, border=8
     // Outer bbox: x=[92,408), y=[167,608); interior: x=[100,400), y=[175,600)
     fn edge_at(px: f64, py: f64) -> Option<ResizeEdge> {
-        resize_edge_at(pt(px, py), loc(100, 200), sz(300, 400), 25, 8)
+        resize_edge_at(pt(px, py), loc(100, 200), sz(300, 400), 25, 8.0)
     }
 
     #[test]

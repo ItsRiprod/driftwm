@@ -12,6 +12,7 @@ pub(super) struct ConfigFile {
     pub input: InputConfig,
     pub cursor: CursorConfig,
     pub navigation: NavigationConfig,
+    pub canvas: CanvasFileConfig,
     pub zoom: ZoomConfig,
     pub snap: SnapConfig,
     pub output: OutputConfig,
@@ -48,7 +49,6 @@ pub(super) struct BindingsFileConfig {
 pub(super) struct BackendFileConfig {
     pub render_gpu: Option<String>,
     pub gpus: Option<String>,
-    pub keep_secondary_gpu_awake: Option<bool>,
     pub wait_for_frame_completion: Option<bool>,
     pub disable_direct_scanout: Option<bool>,
     pub disable_hardware_cursor: Option<bool>,
@@ -170,6 +170,9 @@ pub(super) struct NavigationConfig {
     /// instead of failing the whole parse via `deny_unknown_fields`.
     pub friction: Option<f64>,
     pub anchors: Option<Vec<[f64; 2]>>,
+    /// The canvas point (Y-up) home-toggle goes to and a new output's view
+    /// starts centered on. Absent → the origin.
+    pub home: Option<[f64; 2]>,
     /// Named canvas points (Y-up, window-center convention) that seed the
     /// runtime bookmark registry. Absent → the compiled corner defaults;
     /// present-but-empty → no seeds (explicit-empty escape hatch).
@@ -216,6 +219,27 @@ pub(super) struct SessionFileConfig {
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
+pub(super) struct CanvasFileConfig {
+    pub size: Option<CanvasSizeFile>,
+    pub void: Option<bool>,
+    pub outline: OutputOutlineConfig,
+}
+
+/// `[canvas] size`: a width and a height, or the name of an extent.
+///
+/// ```toml
+/// size = [8000, 6000]   # fixed, around the origin
+/// size = "windows"      # the box around the windows and the anchors
+/// ```
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum CanvasSizeFile {
+    Fixed([f64; 2]),
+    Name(String),
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
 pub(super) struct ZoomConfig {
     pub step: Option<f64>,
     pub fit_padding: Option<f64>,
@@ -225,6 +249,21 @@ pub(super) struct ZoomConfig {
     pub trackpad_speed: Option<f64>,
     pub mouse_speed: Option<f64>,
     pub interact_min: Option<f64>,
+    pub max: Option<f64>,
+    pub min: Option<ZoomMinFile>,
+}
+
+/// `[zoom] min`: a fixed floor as a number, or the name of the dynamic one.
+///
+/// ```toml
+/// min = 0.25    # fixed floor
+/// min = "fit"   # half of zoom-to-fit
+/// ```
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum ZoomMinFile {
+    Number(f64),
+    Name(String),
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -344,7 +383,7 @@ pub(super) enum RestoreWindowsFile {
 pub(super) struct WindowRuleFile {
     pub app_id: Option<String>,
     pub title: Option<String>,
-    pub position: Option<[i32; 2]>,
+    pub position: Option<[i64; 2]>,
     pub size: Option<[i32; 2]>,
     pub fullscreen: Option<bool>,
     /// `false` — don't focus or navigate the camera to this window when it
@@ -405,6 +444,8 @@ pub(super) struct MouseFileConfig {
     /// Propagate decoration-initiated fit (maximize/unmaximize) to snapped neighbors.
     /// See [`super::Config::decoration_fit_snapped`].
     pub decoration_fit_snapped: Option<bool>,
+    /// Wins over the legacy `decoration_fit_snapped` key.
+    pub decoration_maximize_snapped: Option<bool>,
     #[serde(rename = "on-window")]
     pub on_window: Option<HashMap<String, String>>,
     #[serde(rename = "on-canvas")]
@@ -510,6 +551,17 @@ pub fn config_path() -> std::path::PathBuf {
         return expand_config_path(p);
     }
     super::driftly::default_path()
+}
+
+/// The path upstream driftwm and the pages in `docs/` use, from the values of
+/// `XDG_CONFIG_HOME` and `HOME`.
+/// An `XDG_CONFIG_HOME` that is not an absolute path (empty included) counts as unset.
+pub fn config_path_in(xdg_config_home: Option<&str>, home: Option<&str>) -> std::path::PathBuf {
+    let config_dir = match xdg_config_home.filter(|dir| std::path::Path::new(dir).is_absolute()) {
+        Some(dir) => dir.to_string(),
+        None => format!("{}/.config", home.unwrap_or(".")),
+    };
+    std::path::PathBuf::from(config_dir).join("driftwm/config.toml")
 }
 
 /// `~/` expanded; a non-UTF-8 path is taken as is rather than falling through

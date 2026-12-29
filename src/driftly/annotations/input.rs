@@ -4,7 +4,7 @@ use driftly_core::edit::{self, Handle};
 use driftly_core::model::{Anchor, Id, Point, Rect, Shape};
 use driftly_core::protocol::{Change, Event, Pick, PickMode, Picked, SelectMode, WindowRef};
 use driftly_core::tools;
-use smithay::backend::input::ButtonState;
+use smithay::backend::input::{ButtonState, InputTime};
 use smithay::input::SeatHandler;
 use smithay::input::keyboard::{Keysym, ModifiersState, keysyms};
 use smithay::input::pointer::{
@@ -300,7 +300,12 @@ impl DriftWm {
         self.annotation_window_ref(self.stage.id_of(&element)?.0)
     }
 
-    pub(crate) fn annotation_button(&mut self, button: u32, state: ButtonState, time: u32) -> bool {
+    pub(crate) fn annotation_button(
+        &mut self,
+        button: u32,
+        state: ButtonState,
+        time: InputTime,
+    ) -> bool {
         let pointer = self.seat.get_pointer().unwrap();
         if self.annotations.grab_active {
             let serial = SERIAL_COUNTER.next_serial();
@@ -531,7 +536,7 @@ impl DriftWm {
         canvas: SmithayPoint<f64, Logical>,
         button: u32,
         state: ButtonState,
-        time: u32,
+        time: InputTime,
     ) {
         let pointer = self.seat.get_pointer().unwrap();
         self.annotations.grab_active = true;
@@ -603,7 +608,7 @@ impl DriftWm {
         }
         let pointer = self.seat.get_pointer().unwrap();
         let serial = SERIAL_COUNTER.next_serial();
-        pointer.unset_grab(self, serial, crate::input::monotonic_msec());
+        pointer.unset_grab(self, serial, crate::input::monotonic_time());
     }
 
     fn finish_annotation_pick(&mut self, picked: Picked) {
@@ -615,7 +620,7 @@ impl DriftWm {
         }
         let pointer = self.seat.get_pointer().unwrap();
         let serial = SERIAL_COUNTER.next_serial();
-        pointer.unset_grab(self, serial, crate::input::monotonic_msec());
+        pointer.unset_grab(self, serial, crate::input::monotonic_time());
     }
 
     pub(crate) fn annotation_key(

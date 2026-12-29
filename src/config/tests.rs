@@ -10,9 +10,10 @@ use super::*;
 /// matched under its section, so a field documented under the wrong section
 /// is still caught.
 ///
-/// Not covered: the inner fields of `[[window_rules]]` / `[[outputs]]` —
-/// those are documented in prose (`field — description`), not `key =` lines,
-/// so there is nothing to match a dotted path against.
+/// Not covered: the inner fields of `[[window_rules]]`, `[[outputs]]` and
+/// `[[input.touch.devices]]`. They default to no entries, so the defaulted
+/// config has no leaf for them; `tests/config_reference_test.rs` checks the
+/// first two against their `Supported fields:` blocks.
 #[test]
 fn every_config_field_is_documented() {
     use std::collections::BTreeSet;
@@ -25,14 +26,34 @@ fn every_config_field_is_documented() {
         "snap.same_edge",
         "snap.edge_center",
         "effects.animate_blur",
+        "mouse.decoration_fit_snapped",
     ];
 
     // Each `[a.b]` header is itself a documented path and sets the section
-    // for the `key = …` lines under it (→ `a.b.key`).
+    // for the `key = …` lines under it (→ `a.b.key`) and for the entries of a
+    // `Supported fields:` block in it. A `# ## ` doc heading leaves `section`
+    // naming the table above it, so the entries under it would land there.
     fn documented_paths(reference: &str) -> BTreeSet<String> {
         let mut paths = BTreeSet::new();
         let mut section = String::new();
+        let mut under_doc_heading = false;
+        let mut in_fields = false;
         for raw in reference.lines() {
+            if raw.starts_with('[') || raw.starts_with("# [") {
+                under_doc_heading = false;
+            } else if raw.starts_with("# ## ") {
+                under_doc_heading = true;
+            }
+            // An entry is `# #   name — …`; deeper lines continue it.
+            if in_fields && let Some(entry) = raw.strip_prefix("# #   ") {
+                if !entry.starts_with(' ')
+                    && let Some((name, _)) = entry.split_once(" — ")
+                {
+                    paths.insert(format!("{section}.{}", name.trim()));
+                }
+                continue;
+            }
+            in_fields = !under_doc_heading && raw == "# # Supported fields:";
             let line = raw.trim_start();
             let line = line.strip_prefix("# ").unwrap_or(line);
             let line = line.strip_prefix("# ").unwrap_or(line).trim();
@@ -503,6 +524,96 @@ fn non_finite_anchor_is_dropped_with_warning() {
     );
 }
 
+/// Each config coordinate is held to its typed limit: the limit itself and a
+/// number just inside it load, one just past it warns and is ignored, and the
+/// rest of the config (the rule that held it, the keys after it) still loads.
+#[test]
+fn config_coordinates_past_their_typed_limits_warn_and_are_ignored() {
+    use crate::canvas::{CAMERA_LIMIT, POSITION_LIMIT};
+    let cam = CAMERA_LIMIT;
+    let pos = POSITION_LIMIT;
+    let toml_str = format!(
+        r#"
+        [navigation]
+        anchors = [[{cam:?}, {neg_cam:?}], [{cam_inside:?}, 0.0], [{cam_past:?}, 0.0], [0.0, {neg_cam_past:?}]]
+
+        [navigation.bookmarks]
+        "edge" = [{neg_cam:?}, {cam:?}]
+        "inside" = [{cam_inside:?}, 0.0]
+        "past" = [{cam_past:?}, 0.0]
+        "past-y" = [0.0, {neg_cam_past:?}]
+
+        [[window_rules]]
+        app_id = "edge"
+        position = [{pos}, {neg_pos}]
+
+        [[window_rules]]
+        app_id = "inside"
+        position = [{pos_inside}, 0]
+
+        [[window_rules]]
+        app_id = "past"
+        position = [{pos_past}, 0]
+        size = [400, 300]
+
+        [[window_rules]]
+        app_id = "past-y"
+        position = [0, {neg_pos_past}]
+
+        [zoom]
+        step = 2.0
+        "#,
+        neg_cam = -cam,
+        cam_inside = cam - 1.0,
+        cam_past = cam + 1.0,
+        neg_cam_past = -(cam + 1.0),
+        neg_pos = -pos,
+        pos_inside = pos - 1,
+        pos_past = pos + 1,
+        neg_pos_past = -(pos + 1),
+    );
+    let (config, warnings) = Config::from_toml_collect(&toml_str).unwrap();
+
+    assert_eq!(
+        config.nav_anchors,
+        vec![Point::from((cam, cam)), Point::from((cam - 1.0, 0.0))]
+    );
+    assert_eq!(
+        config.navigation_bookmarks.keys().collect::<Vec<_>>(),
+        ["edge", "inside"]
+    );
+    assert_eq!(config.navigation_bookmarks["edge"], [-cam, cam]);
+    assert_eq!(config.navigation_bookmarks["inside"], [cam - 1.0, 0.0]);
+
+    let positions: Vec<_> = config.window_rules.iter().map(|r| r.position).collect();
+    assert_eq!(
+        positions,
+        [Some((pos, -pos)), Some((pos - 1, 0)), None, None]
+    );
+    assert_eq!(
+        config.window_rules[2].size,
+        Some((400, 300)),
+        "the rule keeps what else it sets"
+    );
+    assert_eq!(config.zoom_step, 2.0, "keys after the rules still load");
+
+    for (needle, count) in [
+        ("anchors entry", 2),
+        ("[navigation.bookmarks]", 2),
+        ("window rule position", 2),
+    ] {
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|w| w.contains(needle) && w.contains("must be within"))
+                .count(),
+            count,
+            "{needle}: got {warnings:?}"
+        );
+    }
+    assert_eq!(warnings.len(), 6, "nothing else warns: {warnings:?}");
+}
+
 #[test]
 fn a_non_ascii_colour_warns_and_keeps_the_default() {
     let toml_str = "[decorations]\nborder_color = \"#a\u{441}\u{441}0\"\n";
@@ -556,7 +667,7 @@ fn a_nul_in_any_keyboard_layout_field_is_reported() {
     let clean = KeyboardLayout {
         layout: "de".into(),
         variant: "nodeadkeys".into(),
-        options: "caps:escape".into(),
+        options: Some("caps:escape".into()),
         model: "pc105".into(),
     };
     assert!(!clean.contains_nul());
@@ -570,7 +681,7 @@ fn a_nul_in_any_keyboard_layout_field_is_reported() {
             ..clean.clone()
         },
         KeyboardLayout {
-            options: "caps:escape\0".into(),
+            options: Some("caps:escape\0".into()),
             ..clean.clone()
         },
         KeyboardLayout {
@@ -1196,6 +1307,45 @@ fn tap_binding_with_nonconflicting_xkb_option_does_not_warn() {
     );
 }
 
+/// The tap binding warnings `toml_str` gives.
+fn tap_option_warnings(toml_str: &str) -> Vec<String> {
+    let (_config, warnings) = Config::from_toml_collect(toml_str).unwrap();
+    warnings
+        .into_iter()
+        .filter(|w| w.contains("tap binding"))
+        .collect()
+}
+
+#[test]
+fn tap_binding_conflict_warns_for_a_ctrl_alt_toggle() {
+    let warnings = tap_option_warnings(
+        "[keybindings]\n\"ctrl+alt\" = \"switch-layout next\"\n\
+         [input.keyboard]\noptions = \"grp:ctrl_alt_toggle\"\n",
+    );
+    assert!(
+        matches!(warnings.as_slice(), [w] if w.contains("'ctrl+alt'") && w.contains("grp:ctrl_alt_toggle")),
+        "got: {warnings:?}"
+    );
+}
+
+#[test]
+fn a_tap_that_holds_the_switch_pair_and_more_still_conflicts() {
+    let warnings = tap_option_warnings(
+        "[keybindings]\n\"ctrl+alt+shift\" = \"switch-layout next\"\n\
+         [input.keyboard]\noptions = \"grp:alt_shift_toggle\"\n",
+    );
+    assert_eq!(warnings.len(), 1, "got: {warnings:?}");
+}
+
+#[test]
+fn a_ctrl_shift_tap_does_not_conflict_with_an_option_that_only_names_ctrl_and_shift() {
+    let warnings = tap_option_warnings(
+        "[keybindings]\n\"ctrl+shift\" = \"switch-layout next\"\n\
+         [input.keyboard]\noptions = \"caps:ctrl_shifted_capslock\"\n",
+    );
+    assert_eq!(warnings, Vec::<String>::new());
+}
+
 #[test]
 fn touch_trigger_allows_one_finger() {
     assert_eq!(
@@ -1276,7 +1426,7 @@ fn touch_tap_accepts_center_window() {
 fn touch_doubletap_accepts_fit_window() {
     let trigger = GestureTrigger::Doubletap { fingers: 3 };
     assert_eq!(
-        parse_touch_config_entry(&trigger, "fit-window"),
+        parse_touch_config_entry(&trigger, "maximize-window"),
         Ok(GestureConfigEntry::Threshold(ThresholdAction::Fixed(
             Action::FitWindow
         )))
@@ -1674,6 +1824,116 @@ fn mouse_none_leaves_the_same_key_in_other_contexts() {
         config.mouse.anywhere.get(&mouse_key("mod+left")),
         Some(&MouseAction::PanViewport)
     );
+}
+
+/// `trigger` = `action` in [mouse.anywhere]: the binding as loaded and the
+/// load's warnings.
+fn mouse_binding(trigger: &str, action: &str) -> (Option<MouseAction>, Vec<String>) {
+    let toml = format!("[mouse.anywhere]\n\"{trigger}\" = \"{action}\"\n");
+    let (config, warnings) = Config::from_toml_collect(&toml).unwrap();
+    let bound = config.mouse.anywhere.get(&mouse_key(trigger)).cloned();
+    (bound, warnings)
+}
+
+#[test]
+fn a_mouse_binding_that_does_not_fit_its_trigger_is_refused_with_what_it_needs() {
+    for (trigger, action, needs) in [
+        ("ctrl+wheel-up", "move-window", "move-window needs a button"),
+        (
+            "ctrl+wheel-down",
+            "resize-window-snapped",
+            "resize-window-snapped needs a button",
+        ),
+        (
+            "ctrl+wheel-up",
+            "pan-viewport",
+            "pan-viewport needs a button, trackpad-scroll or wheel-scroll",
+        ),
+        (
+            "ctrl+wheel-down",
+            "zoom",
+            "zoom needs trackpad-scroll or wheel-scroll",
+        ),
+        (
+            "ctrl+wheel-up",
+            "center-nearest",
+            "center-nearest needs a button, or a direction after it",
+        ),
+        (
+            "ctrl+wheel-scroll",
+            "move-snapped-windows",
+            "move-snapped-windows needs a button",
+        ),
+        (
+            "ctrl+wheel-down",
+            "focus-nearest",
+            "focus-nearest needs a button, or a direction after it",
+        ),
+        (
+            "ctrl+trackpad-scroll",
+            "focus-nearest",
+            "focus-nearest needs a button",
+        ),
+        (
+            "ctrl+wheel-scroll",
+            "center-nearest",
+            "center-nearest needs a button",
+        ),
+        (
+            "ctrl+wheel-scroll",
+            "adaptive-pan focus 300",
+            "adaptive-pan needs a button",
+        ),
+        (
+            "ctrl+trackpad-scroll",
+            "zoom-in",
+            "zoom-in needs a button, wheel-up or wheel-down",
+        ),
+        (
+            "ctrl+wheel-scroll",
+            "exec foo --bar",
+            "exec needs a button, wheel-up or wheel-down",
+        ),
+        (
+            "ctrl+middle",
+            "zoom",
+            "zoom needs trackpad-scroll or wheel-scroll",
+        ),
+    ] {
+        let (bound, warnings) = mouse_binding(trigger, action);
+        assert_eq!(bound, None, "{trigger} = {action}");
+        assert_eq!(
+            warnings,
+            [format!(
+                "config: invalid mouse binding '{trigger}' = '{action}': {needs}"
+            )],
+            "{trigger} = {action}"
+        );
+    }
+}
+
+#[test]
+fn a_mouse_binding_that_fits_its_trigger_loads_with_no_warning() {
+    for (trigger, action) in [
+        ("ctrl+left", "move-window"),
+        ("ctrl+right", "resize-window"),
+        ("ctrl+back", "pan-viewport"),
+        ("ctrl+forward", "center-nearest"),
+        ("ctrl+middle", "adaptive-pan center 400"),
+        ("ctrl+middle", "close-window"),
+        ("ctrl+wheel-up", "zoom-in"),
+        ("ctrl+wheel-down", "center-nearest up"),
+        ("ctrl+wheel-scroll", "pan-viewport"),
+        ("ctrl+trackpad-scroll", "zoom"),
+    ] {
+        let (bound, warnings) = mouse_binding(trigger, action);
+        assert!(warnings.is_empty(), "{trigger} = {action}: {warnings:?}");
+        assert_eq!(
+            bound,
+            Some(parse_mouse_action(action).unwrap()),
+            "{trigger} = {action}"
+        );
+    }
 }
 
 #[test]
@@ -2121,4 +2381,55 @@ fn check_from_bad_value_is_ok_with_warnings() {
     std::fs::write(&path, "dl.config({ mod_key = \"bogus\" })\n").unwrap();
     let warnings = Config::check_from(&path).unwrap();
     assert!(!warnings.is_empty());
+}
+
+#[test]
+fn spawn_locked_without_a_command_is_a_config_error_like_spawn() {
+    assert!(parse_action("spawn").is_err());
+    assert!(parse_action("spawn-locked").is_err());
+    assert_eq!(
+        parse_action("spawn-locked playerctl next"),
+        Ok(Action::SpawnLocked("playerctl next".into()))
+    );
+
+    let (_, warnings) =
+        Config::from_toml_collect("[keybindings]\n\"XF86AudioMute\" = \"spawn-locked\"\n").unwrap();
+    assert!(!warnings.is_empty(), "a bare spawn-locked binding warns");
+}
+
+#[test]
+fn the_default_volume_brightness_and_media_keys_run_while_locked() {
+    let config = Config::from_toml("").unwrap();
+    for name in [
+        "XF86AudioRaiseVolume",
+        "XF86AudioLowerVolume",
+        "XF86AudioMute",
+        "XF86MonBrightnessUp",
+        "XF86MonBrightnessDown",
+        "XF86AudioPlay",
+        "XF86AudioPause",
+        "XF86AudioNext",
+        "XF86AudioPrev",
+        "XF86AudioStop",
+    ] {
+        let sym = parse::parse_key_combo(name, ModKey::Super).unwrap().sym;
+        assert!(
+            matches!(
+                config.lookup(&ModifiersState::default(), sym),
+                Some(Action::SpawnLocked(_))
+            ),
+            "{name} should be bound to spawn-locked"
+        );
+    }
+}
+
+#[test]
+fn config_path_uses_xdg_config_home_only_when_it_is_absolute() {
+    let from_home = std::path::PathBuf::from("/home/u/.config/driftwm/config.toml");
+    assert_eq!(config_path_in(Some(""), Some("/home/u")), from_home);
+    assert_eq!(config_path_in(Some("rel/dir"), Some("/home/u")), from_home);
+    assert_eq!(
+        config_path_in(Some("/x"), Some("/home/u")),
+        std::path::PathBuf::from("/x/driftwm/config.toml")
+    );
 }

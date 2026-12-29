@@ -4,16 +4,15 @@
 //! the walks in `hit_test.rs` this writes state: what the pointer is over, and
 //! the record of what its client was last told.
 
+use driftwm::canvas::CanvasRect;
+use smithay::backend::input::InputTime;
 use smithay::desktop::{PopupPointerGrab, Window};
-use smithay::input::dnd::DnDGrab;
 use smithay::input::pointer::{ClickGrab, MotionEvent, PointerHandle, RelativeMotionEvent};
 use smithay::input::tablet::TabletSeatTrait;
 use smithay::input::tablet::tool::TabletToolHandle;
 use smithay::reexports::wayland_server::Resource;
-use smithay::reexports::wayland_server::protocol::{
-    wl_data_source::WlDataSource, wl_surface::WlSurface,
-};
-use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Point, SERIAL_COUNTER, Serial};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 
@@ -37,17 +36,6 @@ pub(crate) enum PointerGrabKind {
     Click,
     /// A grab that supplies its own focus and location.
     Other,
-}
-
-/// Whether a drag-and-drop holds the pointer. Its source is a client's data
-/// source, or the origin surface for a drag that carries none.
-fn pointer_drags(pointer: &PointerHandle<DriftWm>) -> bool {
-    pointer
-        .with_grab(|_, grab| {
-            grab.is::<DnDGrab<DriftWm, WlDataSource, FocusTarget>>()
-                || grab.is::<DnDGrab<DriftWm, WlSurface, FocusTarget>>()
-        })
-        .unwrap_or(false)
 }
 
 impl DriftWm {
@@ -95,9 +83,7 @@ impl DriftWm {
             self.pointer_over = PointerOver::Pinned;
             return Some(hit);
         }
-        if !matches!(self.pinned_decoration_under(screen_pos), PinnedChrome::Miss)
-            || self.pinned_resize_margin_under(screen_pos).is_some()
-        {
+        if !matches!(self.pinned_decoration_under(screen_pos), PinnedChrome::Miss) {
             self.pointer_over = PointerOver::Pinned;
             return None;
         }
@@ -125,9 +111,9 @@ impl DriftWm {
             }
             return Some(hit);
         }
-        // Compositor chrome on canvas windows (SSD title bar, close button, resize borders)
-        // occludes lower layers (canvas layers, widgets, bottom layers) while yielding no
-        // client pointer focus.
+        // Compositor chrome on canvas windows (SSD title bar, close button, drawn border,
+        // resize band) occludes lower layers (canvas layers, widgets, bottom layers) while
+        // yielding no client pointer focus.
         if self.decoration_under(canvas_pos).is_some() || self.resize_margin_under(canvas_pos) {
             self.pointer_over = PointerOver::Canvas;
             return None;
@@ -214,8 +200,9 @@ impl DriftWm {
             self.zoom(),
         )
         .0;
-        // Resize bands are rejected for the same reason as the canvas walk's
-        // below, so a pin drawn under another pin's band takes focus there.
+        // Invisible resize bands are rejected for the same reason as the canvas
+        // walk's below, so a pin drawn under another pin's band takes focus
+        // there, while a drawn border focuses its pin.
         if let Some(window) = self.pinned_topmost_under(screen_pos, |hit| {
             !matches!(hit, HitKind::Decoration(DecorationHit::ResizeBorder(_)))
         }) {
@@ -227,10 +214,11 @@ impl DriftWm {
             // A client's resize band is the invisible margin around *every* CSD
             // window, so accepting it would arm hover slightly outside every
             // window on screen. Reject so the walk continues underneath, where
-            // an overhanging margin lets the window below take focus. Written
-            // as a rejection because Body and Label must still be accepted;
-            // and client-only, because a stand-in's margin belongs to an
-            // opaque frame with nothing behind it to fall through to.
+            // an overhanging margin lets the window below take focus. A drawn
+            // border is visible, so it is accepted. Written as a rejection
+            // because Body and Label must still be accepted; and client-only,
+            // because a stand-in's margin belongs to an opaque frame with
+            // nothing behind it to fall through to.
             !(matches!(elem, StageWindow::Client(_))
                 && matches!(hit, HitKind::Decoration(DecorationHit::ResizeBorder(_))))
         });
@@ -307,9 +295,9 @@ impl DriftWm {
 
         if !same_constraint {
             if let Some((old_s, _)) = old_c {
-                deactivate_constraint(self, &old_s, &pointer);
+                deactivate_constraint(&old_s, &pointer);
             } else if let Some(old) = &old_focus {
-                deactivate_constraint(self, &old.0, &pointer);
+                deactivate_constraint(&old.0, &pointer);
             }
         }
 
@@ -329,6 +317,11 @@ impl DriftWm {
         let Some(focus) = pointer.current_focus() else {
             return;
         };
+        // The pen's absolute path ignores constraints, so arming one under a
+        // hovering pen would only strand the pull behind a lock.
+        if self.pen_mutes(&focus) {
+            return;
+        }
 
         // Reading the constraint and `window_origin_for_surface` both lock the
         // surface's mutex, so the region check runs against a snapshot taken
@@ -337,6 +330,10 @@ impl DriftWm {
             return;
         };
         if snapshot.active {
+            return;
+        }
+        // A lock would keep the pointer from the dialog that has the keyboard.
+        if self.keyboard_on_dialog_of(&constraining_surface) {
             return;
         }
 
@@ -361,16 +358,16 @@ impl DriftWm {
         if let Some(previous) = self.armed_constraint.replace(constraining_surface.clone())
             && previous != constraining_surface
         {
-            deactivate_constraint(self, &previous, &pointer);
+            deactivate_constraint(&previous, &pointer);
         }
     }
 
     /// Whether pointer focus still lies in the surface tree of the constraint on
-    /// `surface`. A held button pins focus to its press target, and a dead focus
-    /// waits for the re-pick that replaces it; both count as inside until the
-    /// pull after them decides.
+    /// `surface`, with the keyboard on no dialog of its window. A held button
+    /// pins focus to its press target, and a dead focus waits for the re-pick
+    /// that replaces it; both count as inside until the pull after them decides.
     pub(crate) fn focus_within_constraint(&self, surface: &WlSurface) -> bool {
-        if self.session_lock.is_locked() {
+        if self.session_lock.is_locked() || self.keyboard_on_dialog_of(surface) {
             return false;
         }
         let pointer = self.seat.get_pointer().unwrap();
@@ -384,6 +381,30 @@ impl DriftWm {
         })
     }
 
+    /// Whether the keyboard is on a dialog, at any depth, of the window holding
+    /// the constraint on `surface`. A popup of that window is the window's own.
+    fn keyboard_on_dialog_of(&self, surface: &WlSurface) -> bool {
+        let Some(focus) = self.seat.get_keyboard().unwrap().current_focus() else {
+            return false;
+        };
+        let mut root = surface.clone();
+        while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+            root = parent;
+        }
+        // The usual case; skips the stage walk.
+        if focus.0 == root {
+            return false;
+        }
+        // Through popups too: a popup's grab moves the keyboard onto it.
+        let (Some(window), Some(constrained)) = (
+            self.window_for_surface_root(&focus.0),
+            self.window_for_surface(&root),
+        ) else {
+            return false;
+        };
+        self.ancestors(&window).contains(&constrained)
+    }
+
     /// smithay's leave releases only a constraint on the exact surface the
     /// pointer left, but one set on a window holds over its subsurfaces too.
     /// Checked once focus has settled rather than on leave, which can't tell
@@ -395,7 +416,7 @@ impl DriftWm {
         if !self.focus_within_constraint(&armed) {
             self.armed_constraint = None;
             let pointer = self.seat.get_pointer().unwrap();
-            deactivate_constraint(self, &armed, &pointer);
+            deactivate_constraint(&armed, &pointer);
         }
     }
 
@@ -426,17 +447,13 @@ impl DriftWm {
     /// Frame handling deliberately stays with the caller. Several callers group
     /// this motion with a later `axis` or `relative_motion` under one frame, and
     /// a frame emitted here would split those groups.
-    ///
-    /// Callers pass the unfiltered pick: the pen's withholding applies here
-    /// ([`Self::wl_pointer_under`]), so the record holds what it left.
     pub(crate) fn dispatch_pointer_motion(
         &mut self,
         under: Option<(FocusTarget, Point<f64, Logical>)>,
         location: Point<f64, Logical>,
         serial: Serial,
-        time: u32,
+        time: InputTime,
     ) {
-        let under = self.wl_pointer_under(under);
         let pointer = self.seat.get_pointer().unwrap();
         let grab = self.pointer_grab_kind(&pointer);
         let delivered = self.delivered_focus(&pointer, grab, under.clone());
@@ -464,9 +481,9 @@ impl DriftWm {
     ///
     /// Gated on [`zero_relative_motion_armed`]: with only absolute devices a
     /// relative event first would teach the client the wrong mode. The focus
-    /// passed is the record `dispatch_pointer_motion` just wrote (pen filtering
-    /// included), because smithay's `relative_motion` overwrites
-    /// `pending_focus`, which a grab release restores focus from.
+    /// passed is the record `dispatch_pointer_motion` just wrote, because
+    /// smithay's `relative_motion` overwrites `pending_focus`, which a grab
+    /// release restores focus from.
     ///
     /// Not folded into `dispatch_pointer_motion`: the relative device path
     /// calls that and sends its own relative motion, so two would share a
@@ -476,9 +493,9 @@ impl DriftWm {
         under: Option<(FocusTarget, Point<f64, Logical>)>,
         location: Point<f64, Logical>,
         serial: Serial,
-        utime: u64,
+        time: InputTime,
     ) {
-        self.dispatch_pointer_motion(under, location, serial, (utime / 1000) as u32);
+        self.dispatch_pointer_motion(under, location, serial, time);
         if !zero_relative_motion_armed(self.last_device_motion, self.pointer_devices) {
             return;
         }
@@ -490,7 +507,7 @@ impl DriftWm {
             &RelativeMotionEvent {
                 delta: (0.0, 0.0).into(),
                 delta_unaccel: (0.0, 0.0).into(),
-                utime,
+                time,
             },
         );
     }
@@ -520,31 +537,78 @@ impl DriftWm {
         self.seat.tablet_seat().get_tool(self.pointer_pen.as_ref()?)
     }
 
+    /// Whether the pen owns the pointer and `target`'s client has its tool
+    /// bound, so `wl_pointer` gets enter and leave only: fed the emulated
+    /// pointer as well, a drawing app reads the tip as a second press and
+    /// restarts the stroke.
+    pub(crate) fn pen_mutes(&self, target: &FocusTarget) -> bool {
+        self.pointer_pen_tool()
+            .is_some_and(|tool| target.takes_tool(&tool))
+    }
+
+    /// Leave, then enter again, a client the pen muted on `wl_pointer`, once
+    /// `tool` has left proximity. Its idea of the pointer position is stale
+    /// from the muted motion, and some clients drop their pointer focus on
+    /// proximity-out and only an enter restores it. The enter comes from the
+    /// pull, so it never shares a frame with the leave.
+    pub(crate) fn reseat_pointer_after_pen(
+        &mut self,
+        tool: &TabletToolHandle<DriftWm>,
+        time: InputTime,
+    ) {
+        let pointer = self.seat.get_pointer().unwrap();
+        // A leave would drop a lock a mouse-driven client holds.
+        if self.pointer_constraint_active() {
+            return;
+        }
+        if !pointer
+            .current_focus()
+            .is_some_and(|focus| focus.takes_tool(tool))
+        {
+            return;
+        }
+        let grab_forwards = match self.pointer_grab_kind(&pointer) {
+            PointerGrabKind::Free => true,
+            // An ended menu is the pull's to tear down.
+            PointerGrabKind::Popup => self
+                .popup_grab
+                .as_ref()
+                .is_some_and(|g| !g.grab.has_ended()),
+            PointerGrabKind::Click | PointerGrabKind::Other => false,
+        };
+        if !grab_forwards {
+            // The pull waits the grab out, and the record the muted motions
+            // left would read the client's stale spot as current. Forgetting
+            // it makes the first pull after the release send the motion.
+            self.last_pointer_delivery = None;
+            return;
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        self.dispatch_pointer_motion(None, pointer.current_location(), serial, time);
+        pointer.frame(self);
+        self.refresh_pointer_focus();
+        // A lock the pull just armed (one held off while the pen hovered)
+        // forbids the motion.
+        if pointer.current_focus().is_none() || self.pointer_constraint_locked() {
+            return;
+        }
+        // Some toolkits merge a queued leave and enter for one window into a
+        // leave of the widget under the pointer; a motion after the enter
+        // makes them enter that widget again.
+        self.dispatch_compositor_pointer_motion(
+            self.last_pointer_under.clone(),
+            pointer.current_location(),
+            SERIAL_COUNTER.next_serial(),
+            crate::input::monotonic_time(),
+        );
+        pointer.frame(self);
+    }
+
     /// Whether the pointer sits where the pen's tool is.
     pub(crate) fn pointer_at_pen(&self) -> bool {
         self.pointer_pen_tool()
             .and_then(|tool| tool.current_location())
             == Some(self.seat.get_pointer().unwrap().current_location())
-    }
-
-    /// `under` as `wl_pointer` may see it: a client with the pen's tool bound
-    /// takes the pen on tablet-v2 alone, since fed the emulated pointer as well
-    /// a drawing app reads the tip as a second press and restarts the stroke.
-    /// Cursor, hover, hot corners, click-to-focus and the grabs keep running
-    /// off the unfiltered pick; only the delivery is withheld.
-    pub(crate) fn wl_pointer_under(
-        &self,
-        under: Option<(FocusTarget, Point<f64, Logical>)>,
-    ) -> Option<(FocusTarget, Point<f64, Logical>)> {
-        let Some(tool) = self.pointer_pen_tool() else {
-            return under;
-        };
-        // A drag hands `under` to `wl_data_device` as the drop target, a
-        // stream the pen has no tablet-v2 counterpart for.
-        if pointer_drags(&self.seat.get_pointer().unwrap()) {
-            return under;
-        }
-        under.filter(|(focus, _)| !focus.takes_tool(&tool))
     }
 
     /// `under` as the live grab, if any, will hand it to the client; see
@@ -597,16 +661,13 @@ impl DriftWm {
             if awaiting != Some(window.geometry().size) {
                 return false;
             }
-            Rectangle::new(position, crate::state::output_logical_size(&output))
-        } else if let Some(owed) = self.pending_recenter.get(&root.id()) {
-            let size = crate::state::configured_window_size(&window);
-            let bar = self.window_ssd_bar(&window);
-            Rectangle::new(
-                crate::state::frame_loc_for_center(owed.target_center, size, bar),
-                size,
-            )
+            CanvasRect::new(position, crate::state::output_logical_size(&output))
         } else {
-            return false;
+            let size = crate::state::configured_window_size(&window);
+            let Some(loc) = self.owed_loc(&window, size) else {
+                return false;
+            };
+            CanvasRect::new(loc, size)
         };
         destination.to_f64().contains(canvas_pos)
     }
@@ -690,9 +751,6 @@ impl DriftWm {
             self.update_pointer_constraint(old_focus);
             return;
         }
-        // Withheld before the compare, which has to weigh what the dispatch
-        // below would deliver, or every pull over the pen's client re-sends.
-        let under = self.wl_pointer_under(under);
         let delivered = self.delivered_focus(&pointer, grab, under.clone());
         let focus_unchanged = delivered.as_ref().map(|(focus, _)| focus) == old_focus.as_ref();
         let lock_held = self.pointer_constraint_locked()
@@ -754,8 +812,8 @@ impl DriftWm {
             && under == self.last_pointer_under;
         if !redundant {
             let serial = SERIAL_COUNTER.next_serial();
-            let utime = crate::input::monotonic_usec();
-            self.dispatch_compositor_pointer_motion(under, canvas_pos, serial, utime);
+            let time = crate::input::monotonic_time();
+            self.dispatch_compositor_pointer_motion(under, canvas_pos, serial, time);
             pointer.frame(self);
         }
         // Cheap, and load-bearing on the skip path: a persistent confine whose
@@ -790,6 +848,11 @@ impl DriftWm {
         // button press does not), and motion hovers at the cursor on the same
         // event.
         let view = Some((self.camera(), self.zoom()));
+        // Read before the stamp below: the band is sized in screen px, so a
+        // zoom moves it under a cursor that never moved. The view is stamped
+        // only beside a cursor update (here and on motion), so its zoom is the
+        // one the cursor was last chosen at.
+        let zoomed = self.hover_viewport.map(|(_, zoom)| zoom) != Some(self.zoom());
         if self.hover_viewport != view {
             if self.hover_follows_camera && !self.cursor.hidden_by_touch {
                 self.maybe_hover_focus(canvas_pos);
@@ -802,7 +865,7 @@ impl DriftWm {
         // the zoom and no pointer motion, and a latched affordance has to clear
         // on the frame that steps back above the threshold, which already reads
         // `pick_mode() == false` — hence the bare bool as the second disjunct.
-        if !redundant || self.pick_mode() || self.cursor.decoration_cursor {
+        if !redundant || zoomed || self.pick_mode() || self.cursor.decoration_cursor {
             self.update_decoration_cursor(canvas_pos);
         }
     }
@@ -821,20 +884,21 @@ impl DriftWm {
         if self.cursor.grab_cursor {
             return;
         }
-        // Pick mode: the whole body of a canvas window / stand-in is a click
-        // target, so advertise it with a Pointer cursor and suppress the
-        // chrome hit-test below, which would otherwise show a resize/close
-        // cursor over a target that only picks or moves — a visible lie. Placed
-        // before the `pointer_over.is_layer()` return so the clear arm still runs over
-        // empty canvas backed by a Background layer, killing the affordance latch
-        // (the early return would skip the only code that clears it). Falls
-        // through — not returns — with no pick target, so layer-surface and
-        // pinned-window cursors served past the returns below keep working.
+        // Pick mode: the body of a canvas window / stand-in is a click target,
+        // so advertise it with a Pointer cursor, and its band with the resize
+        // cursor, and suppress the chrome hit-test below, which would
+        // otherwise show a close cursor over a target that only picks or
+        // moves. Placed before the `pointer_over.is_layer()` return
+        // so the clear arm still runs over empty canvas backed by a Background
+        // layer, killing the affordance latch (the early return would skip the
+        // only code that clears it). Falls through — not returns — with no pick
+        // target, so layer-surface and pinned-window cursors served past the
+        // returns below keep working.
         if self.pick_mode() {
-            let over_pick_target = self.pick_target_under(canvas_pos).is_some();
-            if over_pick_target {
+            if let Some((_, edge)) = self.pick_target_under(canvas_pos) {
+                let icon = edge.map_or(CursorIcon::Pointer, crate::input::pointer::resize_cursor);
                 self.cursor.decoration_cursor = true;
-                self.cursor.cursor_status = CursorImageStatus::Named(CursorIcon::Pointer);
+                self.cursor.cursor_status = CursorImageStatus::Named(icon);
                 self.clear_all_close_hovered();
                 return;
             }
@@ -882,7 +946,7 @@ impl DriftWm {
                 self.cursor.cursor_status = CursorImageStatus::Named(CursorIcon::Pointer);
                 self.set_close_hovered_key(&key, true);
             }
-            Some((key, DecorationHit::ResizeBorder(edge))) => {
+            Some((key, DecorationHit::ResizeBorder(edge) | DecorationHit::Border(Some(edge)))) => {
                 self.cursor.decoration_cursor = true;
                 self.cursor.cursor_status =
                     CursorImageStatus::Named(crate::input::pointer::resize_cursor(edge));
@@ -894,7 +958,10 @@ impl DriftWm {
                 self.cursor.cursor_status = CursorImageStatus::Named(CursorIcon::Pointer);
                 self.set_close_hovered_key(&key, false);
             }
-            Some((key, DecorationHit::TitleBar | DecorationHit::Body)) => {
+            Some((
+                key,
+                DecorationHit::TitleBar | DecorationHit::Body | DecorationHit::Border(None),
+            )) => {
                 self.cursor.decoration_cursor = true;
                 self.cursor.cursor_status = CursorImageStatus::default_named();
                 self.set_close_hovered_key(&key, false);

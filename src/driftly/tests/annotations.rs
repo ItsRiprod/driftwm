@@ -11,14 +11,14 @@ use driftly_core::protocol::{
     Change, CodeTheme, Event, Menu, MenuChoice, MenuRow, Pick, PickMode, Request, Response,
     SelectMode,
 };
-use smithay::backend::input::ButtonState;
+use smithay::backend::input::{ButtonState, InputTime};
 use smithay::desktop::Window;
 use smithay::input::keyboard::{Keysym, ModifiersState};
 use smithay::utils::{Logical, Point};
 
 use crate::driftly::annotations::ipc::serve;
 use crate::state::StageWindow;
-use driftwm::canvas::{CanvasPos, canvas_to_screen};
+use driftwm::canvas::{CanvasLoc, CanvasPos, canvas_to_screen};
 use driftwm::config::Action;
 
 use super::input_backend::{key_press, key_release};
@@ -48,7 +48,7 @@ fn window(f: &mut Fixture, app_id: &str, at: (i32, i32)) -> (Window, u64) {
     map_window(f, client, app_id, (400, 300));
     let window = window_by_app_id(f, app_id).unwrap();
     f.state()
-        .map_window(StageWindow::Client(window.clone()), Point::from(at), false);
+        .map_window(StageWindow::Client(window.clone()), at, false);
     let id = f.state().stage.id_of(&window).unwrap().0;
     (window, id)
 }
@@ -175,7 +175,7 @@ fn an_item_follows_its_window_and_vanishes_with_it() {
     assert_eq!(origin(&mut f), Some([500.0, 300.0]));
     let moved = window_by_app_id(&mut f, "lower").unwrap();
     f.state()
-        .map_window(StageWindow::Client(moved), Point::from((100, 40)), false);
+        .map_window(StageWindow::Client(moved), (100, 40), false);
     assert_eq!(origin(&mut f), Some([100.0, 40.0]));
     f.state()
         .annotations
@@ -591,10 +591,19 @@ fn locked_annotations_leave_the_click_to_what_is_under_them() {
         .unwrap();
     motion(&mut f, Point::from((150.0, 850.0)));
     f.state().annotations.locked = true;
-    assert!(!f.state().annotation_button(0x110, ButtonState::Pressed, 0));
+    assert!(
+        !f.state()
+            .annotation_button(0x110, ButtonState::Pressed, InputTime::from_millis(0))
+    );
     f.state().annotations.locked = false;
-    assert!(f.state().annotation_button(0x110, ButtonState::Pressed, 0));
-    assert!(f.state().annotation_button(0x110, ButtonState::Released, 0));
+    assert!(
+        f.state()
+            .annotation_button(0x110, ButtonState::Pressed, InputTime::from_millis(0))
+    );
+    assert!(
+        f.state()
+            .annotation_button(0x110, ButtonState::Released, InputTime::from_millis(0))
+    );
     assert!(!f.state().annotations.grab_active);
 }
 
@@ -667,7 +676,7 @@ fn drag(f: &mut Fixture, keys: &[u32], from: (f64, f64), to: Option<(f64, f64)>)
     motion(f, Point::from(from));
     assert!(
         f.state()
-            .annotation_button(BTN_LEFT, ButtonState::Pressed, 0)
+            .annotation_button(BTN_LEFT, ButtonState::Pressed, InputTime::from_millis(0))
     );
     if let Some(to) = to {
         motion(
@@ -676,10 +685,11 @@ fn drag(f: &mut Fixture, keys: &[u32], from: (f64, f64), to: Option<(f64, f64)>)
         );
         motion(f, Point::from(to));
     }
-    assert!(
-        f.state()
-            .annotation_button(BTN_LEFT, ButtonState::Released, 0)
-    );
+    assert!(f.state().annotation_button(
+        BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(0)
+    ));
     for key in keys.iter().rev() {
         key_release(f, *key);
     }
@@ -710,7 +720,7 @@ fn a_marquee_selects_only_what_lies_fully_inside_even_when_it_starts_on_an_item(
     motion(&mut f, Point::from((150.0, 150.0)));
     assert!(
         f.state()
-            .annotation_button(BTN_LEFT, ButtonState::Pressed, 0)
+            .annotation_button(BTN_LEFT, ButtonState::Pressed, InputTime::from_millis(0))
     );
     motion(&mut f, Point::from((620.0, 320.0)));
     assert_eq!(
@@ -719,10 +729,11 @@ fn a_marquee_selects_only_what_lies_fully_inside_even_when_it_starts_on_an_item(
         "the live rectangle follows the pointer"
     );
     assert!(f.state().annotations.drag.is_empty(), "nothing is moved");
-    assert!(
-        f.state()
-            .annotation_button(BTN_LEFT, ButtonState::Released, 0)
-    );
+    assert!(f.state().annotation_button(
+        BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(0)
+    ));
     for key in marquee {
         key_release(&mut f, key);
     }
@@ -781,18 +792,20 @@ fn other_modifiers_and_a_lock_leave_the_press_alone() {
     let (mut f, _server, mut events) = board(three_in_a_row());
     motion(&mut f, Point::from((50.0, 900.0)));
     key_press(&mut f, KEY_LEFTALT);
-    assert!(
-        !f.state()
-            .annotation_button(BTN_LEFT, ButtonState::Pressed, 0)
-    );
+    assert!(!f.state().annotation_button(
+        BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(0)
+    ));
     key_release(&mut f, KEY_LEFTALT);
     f.state().annotations.locked = true;
     key_press(&mut f, KEY_LEFTMETA);
     key_press(&mut f, KEY_LEFTALT);
-    assert!(
-        !f.state()
-            .annotation_button(BTN_LEFT, ButtonState::Pressed, 0)
-    );
+    assert!(!f.state().annotation_button(
+        BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(0)
+    ));
     assert_eq!(received(&mut events), vec![]);
 }
 
@@ -802,16 +815,18 @@ fn a_plain_click_off_the_board_clears_the_selection_and_still_reaches_what_is_un
     f.state().annotations.select(vec![2]).unwrap();
     motion(&mut f, Point::from((50.0, 900.0)));
     key_press(&mut f, KEY_LEFTSHIFT);
-    assert!(
-        !f.state()
-            .annotation_button(BTN_LEFT, ButtonState::Pressed, 0)
-    );
+    assert!(!f.state().annotation_button(
+        BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(0)
+    ));
     key_release(&mut f, KEY_LEFTSHIFT);
     assert_eq!(received(&mut events), vec![], "shift keeps the selection");
-    assert!(
-        !f.state()
-            .annotation_button(BTN_LEFT, ButtonState::Pressed, 0)
-    );
+    assert!(!f.state().annotation_button(
+        BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(0)
+    ));
     assert_eq!(
         received(&mut events),
         vec![Event::Selected {
@@ -820,10 +835,11 @@ fn a_plain_click_off_the_board_clears_the_selection_and_still_reaches_what_is_un
         }]
     );
     f.state().annotations.select(vec![]).unwrap();
-    assert!(
-        !f.state()
-            .annotation_button(BTN_LEFT, ButtonState::Pressed, 0)
-    );
+    assert!(!f.state().annotation_button(
+        BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(0)
+    ));
     assert_eq!(received(&mut events), vec![], "nothing to clear");
 }
 
@@ -882,7 +898,7 @@ fn dragging_a_member_moves_the_whole_selection_in_one_change_and_arrows_follow()
     motion(&mut f, Point::from((150.0, 150.0)));
     assert!(
         f.state()
-            .annotation_button(BTN_LEFT, ButtonState::Pressed, 0)
+            .annotation_button(BTN_LEFT, ButtonState::Pressed, InputTime::from_millis(0))
     );
     motion(&mut f, Point::from((200.0, 175.0)));
     motion(&mut f, Point::from((250.0, 200.0)));
@@ -897,10 +913,11 @@ fn dragging_a_member_moves_the_whole_selection_in_one_change_and_arrows_follow()
         [200.0, 650.0],
         "a free end moves along"
     );
-    assert!(
-        f.state()
-            .annotation_button(BTN_LEFT, ButtonState::Released, 0)
-    );
+    assert!(f.state().annotation_button(
+        BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(0)
+    ));
 
     assert_eq!(
         received(&mut events),
@@ -1386,10 +1403,7 @@ fn placeholder_scene(apps: &[&str]) -> (Fixture, super::real::TempDir) {
     (f, tmp)
 }
 
-fn standin_body(
-    f: &mut Fixture,
-    id: u64,
-) -> (Point<i32, Logical>, smithay::utils::Size<i32, Logical>) {
+fn standin_body(f: &mut Fixture, id: u64) -> (CanvasLoc, smithay::utils::Size<i32, Logical>) {
     let state = f.state();
     let element = state
         .stage
@@ -1413,8 +1427,11 @@ fn a_placeholder_made_over_the_annotation_channel_sits_on_its_frame_and_is_saved
     let chrome = f.state().suspended_chrome();
     let (loc, size) = standin_body(&mut f, id);
     assert_eq!(
-        (loc.x, loc.y),
-        (500 + chrome.border, 300 + chrome.bar + chrome.border),
+        (loc.x(), loc.y()),
+        (
+            f64::from(500 + chrome.border),
+            f64::from(300 + chrome.bar + chrome.border)
+        ),
         "the visual frame's top-left is the requested corner"
     );
     assert_eq!(
@@ -1429,12 +1446,7 @@ fn a_placeholder_made_over_the_annotation_channel_sits_on_its_frame_and_is_saved
     assert!(!window.csd);
     assert_eq!(
         window.rect,
-        Rect::new(
-            f64::from(loc.x),
-            f64::from(loc.y),
-            f64::from(size.w),
-            f64::from(size.h)
-        ),
+        Rect::new(loc.x(), loc.y(), f64::from(size.w), f64::from(size.h)),
         "an SSD app will draw its content where the body is"
     );
 
@@ -1444,8 +1456,8 @@ fn a_placeholder_made_over_the_annotation_channel_sits_on_its_frame_and_is_saved
     assert_eq!(
         csd.rect,
         Rect::new(
-            f64::from(loc.x),
-            f64::from(loc.y - chrome.bar),
+            loc.x(),
+            loc.y() - f64::from(chrome.bar),
             f64::from(size.w),
             f64::from(size.h + chrome.bar)
         ),
@@ -1522,7 +1534,7 @@ fn a_mark_on_a_placeholder_is_shown_in_place_and_keeps_its_window_across_the_lau
         .set(vec![rect(1, Layer::Attached(id), 50.0, 50.0)])
         .unwrap();
     let resolved = f.state().annotation_query().remove(0);
-    let origin = [f64::from(loc.x), f64::from(loc.y)];
+    let origin = [loc.x(), loc.y()];
     assert_eq!(resolved.origin, Some(origin));
     assert!(resolved.bounds.is_some());
     let (x, y) = (origin[0] + 52.0, origin[1] + 80.0);
@@ -1598,8 +1610,8 @@ fn a_mark_on_a_placeholder_is_drawn_over_it() {
         .expect("render the frame")
     };
     f.state().backend = Some(backend);
-    let top = (loc.y + 100) as usize;
-    let yellow = (loc.x as usize + 120..loc.x as usize + 280)
+    let top = loc.y() as usize + 100;
+    let yellow = (loc.x() as usize + 120..loc.x() as usize + 280)
         .map(|x| (top * 1920 + x) * 4)
         .filter(|&at| image[at] > 200 && image[at + 1] > 170 && image[at + 2] < 90)
         .count();
@@ -1632,7 +1644,7 @@ fn the_place_pick_returns_the_corner_under_the_pointer_and_escape_cancels() {
     assert!(f.state().annotations.pick.is_some());
     assert!(
         f.state()
-            .annotation_button(BTN_LEFT, ButtonState::Pressed, 0)
+            .annotation_button(BTN_LEFT, ButtonState::Pressed, InputTime::from_millis(0))
     );
     assert_eq!(
         received(&mut events),
@@ -1724,11 +1736,11 @@ fn box_on(f: &mut Fixture, line: usize) -> Option<(f64, f64)> {
 
 fn click(f: &mut Fixture, at: (f64, f64)) -> bool {
     motion(f, Point::from(at));
-    let taken = f
-        .state()
-        .annotation_button(BTN_LEFT, ButtonState::Pressed, 0);
+    let taken =
+        f.state()
+            .annotation_button(BTN_LEFT, ButtonState::Pressed, InputTime::from_millis(0));
     f.state()
-        .annotation_button(BTN_LEFT, ButtonState::Released, 0);
+        .annotation_button(BTN_LEFT, ButtonState::Released, InputTime::from_millis(0));
     taken
 }
 
@@ -2288,9 +2300,11 @@ fn panel(f: &mut Fixture) -> Rect {
 
 fn press_at(f: &mut Fixture, button: u32, at: Point<f64, Logical>) -> bool {
     motion(f, at);
-    let taken = f.state().annotation_button(button, ButtonState::Pressed, 0);
+    let taken =
+        f.state()
+            .annotation_button(button, ButtonState::Pressed, InputTime::from_millis(0));
     f.state()
-        .annotation_button(button, ButtonState::Released, 0);
+        .annotation_button(button, ButtonState::Released, InputTime::from_millis(0));
     taken
 }
 

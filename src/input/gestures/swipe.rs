@@ -6,7 +6,7 @@
 
 use smithay::{
     backend::input::{
-        Event, GestureBeginEvent, GestureEndEvent, GestureSwipeUpdateEvent, InputBackend,
+        Event, GestureBeginEvent, GestureEndEvent, GestureSwipeUpdateEvent, InputBackend, InputTime,
     },
     desktop::Window,
     input::pointer::{
@@ -24,11 +24,11 @@ use driftwm::config::{
 };
 use driftwm::window_ext::WindowExt;
 
-use crate::grabs::{MoveGrab, ResizeGrab};
+use crate::grabs::ResizeGrab;
 use crate::input::pointer::{edges_from_position, resize_cursor};
 use crate::state::{ClusterMember, DriftWm, StageWindow};
 
-use super::{GestureState, direction_from_vector};
+use super::{GestureState, adaptive_step, direction_from_vector};
 
 /// What a move or resize gesture landed on. Pinned is always a live client —
 /// see `MoveGrab::apply_pinned_move` / `ResizeGrab::apply_pinned_resize`.
@@ -40,7 +40,7 @@ enum GestureTarget {
 impl DriftWm {
     pub fn on_gesture_swipe_begin<I: InputBackend>(&mut self, event: I::GestureSwipeBeginEvent) {
         let fingers = event.fingers();
-        let time = Event::time_msec(&event);
+        let time = Event::time(&event);
 
         let keyboard = self.seat.get_keyboard().unwrap();
         let mods = keyboard.modifier_state();
@@ -53,6 +53,18 @@ impl DriftWm {
         } else {
             self.pointer_context(pos)
         };
+        // A doubletap swipe needs no trigger here: its tap's press counted.
+        self.touch_young_window_by_gesture(
+            context,
+            &mods,
+            &[
+                GestureTrigger::Swipe { fingers },
+                GestureTrigger::SwipeUp { fingers },
+                GestureTrigger::SwipeDown { fingers },
+                GestureTrigger::SwipeLeft { fingers },
+                GestureTrigger::SwipeRight { fingers },
+            ],
+        );
 
         // Priority 1: Pending middle-click (3-finger tap) → check DoubletapSwipe
         if let Some(pending) = self.pending_middle_click.take() {
@@ -79,7 +91,7 @@ impl DriftWm {
                             return;
                         }
                         // Not over a moveable window — flush and fall through
-                        self.flush_middle_click(pending.press_time, pending.release_time);
+                        self.flush_middle_click(pending, true);
                     }
                     GestureConfigEntry::Continuous(
                         action @ (ContinuousAction::ResizeWindow
@@ -94,16 +106,16 @@ impl DriftWm {
                             return;
                         }
                         // Not over a resizable element — flush and fall through
-                        self.flush_middle_click(pending.press_time, pending.release_time);
+                        self.flush_middle_click(pending, true);
                     }
                     _ => {
                         // Non-window continuous/threshold: flush middle click, fall through to Swipe lookup
-                        self.flush_middle_click(pending.press_time, pending.release_time);
+                        self.flush_middle_click(pending, true);
                     }
                 }
             } else {
                 // No DoubletapSwipe binding — flush middle click
-                self.flush_middle_click(pending.press_time, pending.release_time);
+                self.flush_middle_click(pending, true);
             }
         }
 
@@ -143,6 +155,13 @@ impl DriftWm {
                     ContinuousAction::Zoom => {
                         // Swipe doesn't produce scale — treat as pan
                         self.gesture_state = Some(GestureState::SwipePan);
+                    }
+                    ContinuousAction::AdaptivePan(adaptive_action) => {
+                        self.gesture_state = Some(GestureState::SwipeAdaptivePan {
+                            start_time: std::time::Instant::now(),
+                            cumulative: Point::from((0.0, 0.0)),
+                            action: adaptive_action.clone(),
+                        });
                     }
                 }
             }
@@ -215,8 +234,37 @@ impl DriftWm {
 
     pub fn on_gesture_swipe_update<I: InputBackend>(&mut self, event: I::GestureSwipeUpdateEvent) {
         let delta = event.delta();
-        let time = Event::time_msec(&event);
+        let time = Event::time(&event);
         let (zoom, _) = self.gesture_camera_zoom();
+
+        // Handle SwipeAdaptivePan separately to avoid borrow conflicts
+        if let Some(GestureState::SwipeAdaptivePan { .. }) = self.gesture_state.as_ref() {
+            let s = self.config.trackpad_speed;
+            let requested: Point<f64, Logical> = (-delta.x * s / zoom, -delta.y * s / zoom).into();
+
+            let canvas_delta = self
+                .gesture_output_or_active()
+                .map(|o| self.drift_pan_on(requested, time.millis(), &o))
+                .unwrap_or_else(|| Point::from((0.0, 0.0)));
+
+            // Update cumulative after the mutable borrow is done
+            // Negate delta to match AdaptivePanGrab's behavior (pan sense)
+            if let Some(GestureState::SwipeAdaptivePan { cumulative, .. }) =
+                self.gesture_state.as_mut()
+            {
+                *cumulative -= Point::from((delta.x, delta.y));
+            }
+
+            // Skip the warp at zero: it still flags a pointer resync, which
+            // flushes a same-position motion to the focused client every
+            // gesture frame.
+            if canvas_delta.x != 0.0 || canvas_delta.y != 0.0 {
+                let pointer = self.seat.get_pointer().unwrap();
+                let pos = pointer.current_location();
+                self.warp_pointer(pos + canvas_delta);
+            }
+            return;
+        }
 
         let Some(ref mut state) = self.gesture_state else {
             self.forward_swipe_update(delta, time);
@@ -229,7 +277,7 @@ impl DriftWm {
                 let requested: Point<f64, Logical> =
                     (-delta.x * s / zoom, -delta.y * s / zoom).into();
                 let canvas_delta = match self.gesture_output_or_active() {
-                    Some(output) => self.drift_pan_on(requested, time, &output),
+                    Some(output) => self.drift_pan_on(requested, time.millis(), &output),
                     None => Point::from((0.0, 0.0)),
                 };
 
@@ -379,7 +427,7 @@ impl DriftWm {
 
     pub fn on_gesture_swipe_end<I: InputBackend>(&mut self, event: I::GestureSwipeEndEvent) {
         let cancelled = event.cancelled();
-        let time = Event::time_msec(&event);
+        let time = Event::time(&event);
 
         let Some(state) = self.gesture_state.take() else {
             self.gesture_output = None;
@@ -395,9 +443,37 @@ impl DriftWm {
                     self.launch_momentum();
                 }
             }
+            GestureState::SwipeAdaptivePan {
+                start_time,
+                cumulative,
+                action,
+            } => {
+                let duration = start_time.elapsed();
+                // A cancelled swipe steps nowhere: it ends as a pan swipe does.
+                if !cancelled
+                    && duration < std::time::Duration::from_millis(action.threshold_ms as u64)
+                {
+                    // Short gesture: navigate to nearest window
+                    if let Some(output) = self.gesture_output.clone() {
+                        // Step or not, the pan stops where it is: the last
+                        // update re-armed the auto-launch, which would fling it.
+                        crate::state::output_state(&output).momentum.stop();
+                        if let Some(step) = adaptive_step(&action, cumulative) {
+                            self.step_adaptive_pan_on(&output, &step);
+                        }
+                    }
+                } else {
+                    // Long gesture: normal pan with momentum
+                    if let Some(output) = self.gesture_output.clone() {
+                        self.launch_momentum_on(&output);
+                    } else {
+                        self.launch_momentum();
+                    }
+                }
+            }
             GestureState::SwipeMove => {
                 let serial = SERIAL_COUNTER.next_serial();
-                let time = Event::time_msec(&event);
+                let time = Event::time(&event);
                 let pointer = self.seat.get_pointer().unwrap();
                 pointer.unset_grab(self, serial, time);
             }
@@ -431,58 +507,23 @@ impl DriftWm {
             return false;
         };
         let serial = SERIAL_COUNTER.next_serial();
+        // Screen-pinned windows move in screen space via the same grab as
+        // Alt+drag; the SwipeMove warp drives it.
         let element = match target {
-            // Screen-pinned windows move in screen space via the same grab as
-            // Alt+drag; the SwipeMove warp drives it. The picker above already
-            // resolved a pin site on the active output, so `start_pinned_move`'s
-            // bails can't fire here — checking anyway is defensive, matching the
-            // canvas arm's raise-after-grab-is-certain ordering below in case the
-            // picker's guarantee ever loosens.
-            GestureTarget::Pinned(window) => {
-                let pointer = self.seat.get_pointer().unwrap();
-                if !self.start_pinned_move(&pointer, &window, pos, 0, serial) {
-                    return false;
-                }
-                self.raise_and_focus(&window, serial);
-                self.gesture_state = Some(GestureState::SwipeMove);
-                return true;
-            }
+            GestureTarget::Pinned(window) => StageWindow::Client(window),
             GestureTarget::Canvas(element) => element,
+        };
+        let start = GrabStartData {
+            focus: None,
+            button: 0, // no physical button — gesture-initiated
+            location: pos,
         };
         // Every bail comes before the raise + focus: a gesture that falls back
         // to pan must not leave a z-order and focus change behind.
-        let Some(initial_window_location) = self.stage.position_of(&element) else {
-            return false;
-        };
-        let Some(output) = self.active_output() else {
+        let Some(grab) = self.begin_move(&element, start, self.active_output(), cluster) else {
             return false;
         };
         self.raise_and_focus_element(&element, serial);
-
-        let members = if cluster {
-            self.cluster_snapshot_for_drag(&element, initial_window_location)
-        } else {
-            Vec::new()
-        };
-        // Moving re-anchors the element, invalidating any fill restore point —
-        // for the primary and every member dragged along.
-        self.stage.clear_fill(&element);
-        for (member, _) in &members {
-            self.stage.clear_fill(member);
-        }
-        let grab_target = ClusterMember::from_element(&element);
-        self.arm_interactive_move(&grab_target);
-        let grab = MoveGrab::new(
-            GrabStartData {
-                focus: None,
-                button: 0, // no physical button — gesture-initiated
-                location: pos,
-            },
-            grab_target,
-            initial_window_location,
-            output,
-            members,
-        );
         let pointer = self.seat.get_pointer().unwrap();
         pointer.set_grab(self, grab, serial, Focus::Clear);
 
@@ -542,7 +583,7 @@ impl DriftWm {
             return false;
         };
         let initial_size = element.geometry().size;
-        let edges = edges_from_position(pos, initial_location, initial_size);
+        let edges = edges_from_position(pos, initial_location.to_f64(), initial_size);
 
         // Opt-in cluster propagation: only the `resize-snapped` gesture
         // variant snapshots the cluster. Plain gesture resize builds an
@@ -643,7 +684,7 @@ impl DriftWm {
         self.draggable_element_under(pos).map(GestureTarget::Canvas)
     }
 
-    fn forward_swipe_begin(&mut self, fingers: u32, time: u32) {
+    fn forward_swipe_begin(&mut self, fingers: u32, time: InputTime) {
         let pointer = self.seat.get_pointer().unwrap();
         let serial = SERIAL_COUNTER.next_serial();
         pointer.gesture_swipe_begin(
@@ -656,12 +697,12 @@ impl DriftWm {
         );
     }
 
-    fn forward_swipe_update(&mut self, delta: Point<f64, Logical>, time: u32) {
+    fn forward_swipe_update(&mut self, delta: Point<f64, Logical>, time: InputTime) {
         let pointer = self.seat.get_pointer().unwrap();
         pointer.gesture_swipe_update(self, &WlSwipeUpdate { time, delta });
     }
 
-    fn forward_swipe_end(&mut self, cancelled: bool, time: u32) {
+    fn forward_swipe_end(&mut self, cancelled: bool, time: InputTime) {
         let pointer = self.seat.get_pointer().unwrap();
         let serial = SERIAL_COUNTER.next_serial();
         pointer.gesture_swipe_end(

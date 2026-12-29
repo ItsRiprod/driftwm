@@ -1,5 +1,5 @@
 use driftly_core::model::{MAX_EXTENT, MAX_ITEMS, MAX_TITLE, Rect};
-use driftwm::canvas::internal_to_rule;
+use driftwm::canvas::{CanvasLoc, internal_to_rule};
 use driftwm::session::{Origin, SessionEntry};
 use driftwm::stage::ElementId;
 use smithay::utils::{Point, Size};
@@ -26,7 +26,7 @@ impl DriftWm {
             format!("'{app_id}' has no launchable .desktop entry, so it cannot be a placeholder")
         })?;
         let frame = Size::from((rect.w.round() as i32, rect.h.round() as i32));
-        let loc = Point::from((rect.x.round() as i32, rect.y.round() as i32));
+        let loc = CanvasLoc::rounded(Point::from((rect.x, rect.y)));
         let (x, y) = internal_to_rule(loc, frame);
         let entry = SessionEntry {
             id: 0,

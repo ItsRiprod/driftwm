@@ -43,6 +43,10 @@ use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::protocol::wl_touch::{self, WlTouch};
 use wayland_client::{Connection, Dispatch, Proxy as _, QueueHandle, WEnum};
+use wayland_protocols::ext::background_effect::v1::client::{
+    ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
+    ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
+};
 use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notification_v1::{self, ExtIdleNotificationV1},
     ext_idle_notifier_v1::ExtIdleNotifierV1,
@@ -109,6 +113,17 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::{self, 
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     self, ZwlrLayerSurfaceV1,
 };
+use wayland_protocols_wlr::output_management::v1::client::zwlr_output_configuration_head_v1::ZwlrOutputConfigurationHeadV1;
+use wayland_protocols_wlr::output_management::v1::client::zwlr_output_configuration_v1::{
+    self, ZwlrOutputConfigurationV1,
+};
+use wayland_protocols_wlr::output_management::v1::client::zwlr_output_head_v1::{
+    self, ZwlrOutputHeadV1,
+};
+use wayland_protocols_wlr::output_management::v1::client::zwlr_output_manager_v1::{
+    self, ZwlrOutputManagerV1,
+};
+use wayland_protocols_wlr::output_management::v1::client::zwlr_output_mode_v1::ZwlrOutputModeV1;
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
@@ -158,6 +173,11 @@ pub struct State {
     /// Created by [`Client::get_data_device`], not at bind time.
     pub data_device: Option<WlDataDevice>,
     pub kde_decoration_manager: Option<OrgKdeKwinServerDecorationManager>,
+    pub background_effect_manager: Option<ExtBackgroundEffectManagerV1>,
+    /// Kept alive for as long as the client: destroying one unsets its blur
+    /// region.
+    pub background_effects: Vec<ExtBackgroundEffectSurfaceV1>,
+    pub output_management: OutputManagement,
 
     pub windows: Vec<Window>,
     pub layers: Vec<LayerSurface>,
@@ -238,6 +258,9 @@ pub struct State {
     /// as `(surface, scale in 120ths)`, oldest first. Empty until
     /// [`Client::get_fractional_scale`] runs for a surface.
     pub preferred_scales: Vec<(WlSurface, u32)>,
+    /// Every `wl_surface.enter` (true) and `leave` (false) this client has
+    /// received, with the surface and output, oldest first.
+    pub surface_output_events: Vec<(WlSurface, WlOutput, bool)>,
 
     /// The token string from the most recent `xdg_activation_token_v1.done`.
     pub activation_token: Option<String>,
@@ -310,6 +333,51 @@ impl ExtWorkspace {
         self.workspaces
             .iter()
             .any(|w| w.name.as_deref() == Some(name) && self.workspace_enters.contains(&w.handle))
+    }
+}
+
+/// Client-side wlr-output-management-v1 state. The compositor creates the head
+/// and mode proxies, so the recorder owns them like `ExtWorkspace` does.
+#[derive(Default)]
+pub struct OutputManagement {
+    pub manager: Option<ZwlrOutputManagerV1>,
+    pub serial: Option<u32>,
+    pub heads: HashMap<ZwlrOutputHeadV1, HeadRecord>,
+    pub outcomes: Vec<ConfOutcome>,
+    pub finished: bool,
+}
+
+#[derive(Default)]
+pub struct HeadRecord {
+    pub name: String,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfOutcome {
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl OutputManagement {
+    /// The live head proxy the compositor advertised for `name`.
+    pub fn head(&self, name: &str) -> Option<ZwlrOutputHeadV1> {
+        self.heads
+            .iter()
+            .find(|(_, record)| record.name == name)
+            .map(|(head, _)| head.clone())
+    }
+
+    pub fn enabled(&self, name: &str) -> Option<bool> {
+        self.heads
+            .values()
+            .find(|record| record.name == name)
+            .and_then(|record| record.enabled)
+    }
+
+    pub fn last_outcome(&self) -> Option<ConfOutcome> {
+        self.outcomes.last().copied()
     }
 }
 
@@ -421,6 +489,7 @@ pub enum KeyboardEvent {
     },
     Modifiers {
         mods_depressed: u32,
+        mods_locked: u32,
     },
 }
 
@@ -652,6 +721,9 @@ impl Client {
             data_device_manager: None,
             data_device: None,
             kde_decoration_manager: None,
+            background_effect_manager: None,
+            background_effects: Vec::new(),
+            output_management: OutputManagement::default(),
             windows: Vec::new(),
             layers: Vec::new(),
             popups: Vec::new(),
@@ -680,6 +752,7 @@ impl Client {
             kde_default_modes: Vec::new(),
             kde_decoration_modes: Vec::new(),
             preferred_scales: Vec::new(),
+            surface_output_events: Vec::new(),
             activation_token: None,
             ext_workspace: ExtWorkspace::default(),
         };
@@ -795,12 +868,36 @@ impl Client {
             .create_subsurface_with_role(parent, position, size)
     }
 
+    pub fn adopt_as_subsurface(
+        &mut self,
+        surface: &WlSurface,
+        parent: &WlSurface,
+        position: (i32, i32),
+        size: (u16, u16),
+    ) {
+        self.state
+            .adopt_as_subsurface(surface, parent, position, size);
+    }
+
+    pub fn adopt_as_popup(
+        &mut self,
+        surface: &WlSurface,
+        parent: &WlSurface,
+        props: PopupProps,
+    ) -> &mut Popup {
+        self.state.adopt_as_popup(surface, parent, props)
+    }
+
     pub fn set_opaque_region(&mut self, surface: &WlSurface, rects: &[(i32, i32, i32, i32)]) {
         self.state.set_opaque_region(surface, rects);
     }
 
     pub fn set_input_region(&mut self, surface: &WlSurface, rects: &[(i32, i32, i32, i32)]) {
         self.state.set_input_region(surface, rects);
+    }
+
+    pub fn set_blur_region(&mut self, surface: &WlSurface, rects: &[(i32, i32, i32, i32)]) {
+        self.state.set_blur_region(surface, rects);
     }
 
     pub fn create_layer(
@@ -855,6 +952,19 @@ impl Client {
         self.state.popup(surface)
     }
 
+    /// `xdg_popup.reposition` to a positioner built from `props`. The popup
+    /// moves once it acks the configure that answers and commits.
+    pub fn reposition_popup(&mut self, surface: &WlSurface, props: PopupProps) {
+        self.state.reposition_popup(surface, props);
+    }
+
+    /// Destroy the popup's role objects and keep its `wl_surface` with the
+    /// buffer on it, as a toolkit hiding a popover does. `adopt_as_popup`
+    /// shows it again.
+    pub fn drop_popup_role(&mut self, surface: &WlSurface) {
+        self.state.drop_popup_role(surface);
+    }
+
     /// Build an activation token and commit it. `with_serial` decides whether
     /// the token carries a seat serial (an input-driven request) or not (a
     /// spontaneous attention request). The token string arrives asynchronously
@@ -895,6 +1005,12 @@ impl Client {
     /// becomes active once the pointer is over the surface.
     pub fn lock_pointer(&mut self, surface: &WlSurface) -> ZwpLockedPointerV1 {
         self.state.lock_pointer(surface)
+    }
+
+    /// Lock the pointer to `surface` with a one-shot lifetime: once the lock
+    /// is deactivated the object is defunct and a lock needs creating anew.
+    pub fn lock_pointer_oneshot(&mut self, surface: &WlSurface) -> ZwpLockedPointerV1 {
+        self.state.lock_pointer_oneshot(surface)
     }
 
     /// Confine the pointer to `surface` with a persistent lifetime and no
@@ -1039,6 +1155,34 @@ impl Client {
             .iter()
             .filter(|(s, _)| s == surface)
             .map(|(_, scale)| *scale)
+            .collect()
+    }
+
+    /// Names of the outputs `surface` has been entered on and not left since.
+    pub fn outputs_of(&self, surface: &WlSurface) -> Vec<String> {
+        let mut on: Vec<&WlOutput> = Vec::new();
+        for (s, output, entered) in &self.state.surface_output_events {
+            if s != surface {
+                continue;
+            }
+            on.retain(|o| *o != output);
+            if *entered {
+                on.push(output);
+            }
+        }
+        on.into_iter()
+            .map(|o| self.state.outputs[o].clone())
+            .collect()
+    }
+
+    /// Every `wl_surface.enter` (true) and `leave` (false) `surface` has
+    /// received, by output name, oldest first.
+    pub fn output_events_of(&self, surface: &WlSurface) -> Vec<(String, bool)> {
+        self.state
+            .surface_output_events
+            .iter()
+            .filter(|(s, ..)| s == surface)
+            .map(|(_, output, entered)| (self.state.outputs[output].clone(), *entered))
             .collect()
     }
 
@@ -1265,21 +1409,37 @@ impl State {
         position: (i32, i32),
         size: (u16, u16),
     ) -> (WlSurface, WlSubsurface) {
-        let compositor = self.compositor.as_ref().unwrap();
+        let surface = self
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&self.qh, ());
+        let subsurface = self.adopt_as_subsurface(&surface, parent, position, size);
+        (surface, subsurface)
+    }
+
+    /// Give a role-less `surface` (see `create_icon_surface`) the subsurface
+    /// role under `parent`, as [`Self::create_subsurface`] does a new one.
+    pub fn adopt_as_subsurface(
+        &mut self,
+        surface: &WlSurface,
+        parent: &WlSurface,
+        position: (i32, i32),
+        size: (u16, u16),
+    ) -> WlSubsurface {
         let subcompositor = self.subcompositor.as_ref().unwrap();
         let viewporter = self.viewporter.as_ref().unwrap();
         let spbm = self.spbm.as_ref().unwrap();
 
-        let surface = compositor.create_surface(&self.qh, ());
-        let subsurface = subcompositor.get_subsurface(&surface, parent, &self.qh, ());
+        let subsurface = subcompositor.get_subsurface(surface, parent, &self.qh, ());
         subsurface.set_position(position.0, position.1);
-        let viewport = viewporter.get_viewport(&surface, &self.qh, ());
+        let viewport = viewporter.get_viewport(surface, &self.qh, ());
         viewport.set_destination(i32::from(size.0), i32::from(size.1));
         let buffer = spbm.create_u32_rgba_buffer(0, 0, 0, 0, &self.qh, ());
         surface.attach(Some(&buffer), 0, 0);
         surface.commit();
         parent.commit();
-        (surface, subsurface)
+        subsurface
     }
 
     /// Set `surface`'s pending opaque region to the union of `rects`
@@ -1299,6 +1459,20 @@ impl State {
         let region = self.region_from(rects);
         surface.set_input_region(Some(&region));
         region.destroy();
+    }
+
+    /// Ask for `surface`'s background to be blurred under the union of
+    /// `rects` only. Takes effect on the surface's next commit.
+    pub fn set_blur_region(&mut self, surface: &WlSurface, rects: &[(i32, i32, i32, i32)]) {
+        let region = self.region_from(rects);
+        let effect = self
+            .background_effect_manager
+            .as_ref()
+            .unwrap()
+            .get_background_effect(surface, &self.qh, ());
+        effect.set_blur_region(Some(&region));
+        region.destroy();
+        self.background_effects.push(effect);
     }
 
     /// A `wl_region` covering `rects`, given as `(x, y, w, h)`. The compositor
@@ -1420,13 +1594,43 @@ impl State {
             })
             .unwrap();
 
+        let surface = self
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&self.qh, ());
+        self.create_popup_on(surface, &parent_xdg, props)
+    }
+
+    /// [`Self::create_popup_with`] on a role-less `surface` (see
+    /// `create_icon_surface`), whose parent is the toplevel `parent`.
+    pub fn adopt_as_popup(
+        &mut self,
+        surface: &WlSurface,
+        parent: &WlSurface,
+        props: PopupProps,
+    ) -> &mut Popup {
+        let parent_xdg = self
+            .windows
+            .iter()
+            .find(|w| w.surface == *parent)
+            .unwrap()
+            .xdg_surface
+            .clone();
+        self.create_popup_on(surface.clone(), &parent_xdg, props)
+    }
+
+    fn create_popup_on(
+        &mut self,
+        surface: WlSurface,
+        parent_xdg: &XdgSurface,
+        props: PopupProps,
+    ) -> &mut Popup {
         let positioner = self.build_positioner(props);
 
-        let compositor = self.compositor.as_ref().unwrap();
         let xdg_wm_base = self.xdg_wm_base.as_ref().unwrap();
-        let surface = compositor.create_surface(&self.qh, ());
         let xdg_surface = xdg_wm_base.get_xdg_surface(&surface, &self.qh, ());
-        let xdg_popup = xdg_surface.get_popup(Some(&parent_xdg), &positioner, &self.qh, ());
+        let xdg_popup = xdg_surface.get_popup(Some(parent_xdg), &positioner, &self.qh, ());
         positioner.destroy();
 
         self.finish_popup(surface, xdg_surface, xdg_popup)
@@ -1499,6 +1703,21 @@ impl State {
             .unwrap()
     }
 
+    pub fn reposition_popup(&mut self, surface: &WlSurface, props: PopupProps) {
+        let positioner = self.build_positioner(props);
+        let popup = self.popups.iter().find(|p| p.surface == *surface).unwrap();
+        popup.xdg_popup.reposition(&positioner, 0);
+        positioner.destroy();
+    }
+
+    pub fn drop_popup_role(&mut self, surface: &WlSurface) {
+        let index = self.popups.iter().position(|p| p.surface == *surface);
+        let popup = self.popups.remove(index.unwrap());
+        popup.xdg_popup.destroy();
+        popup.xdg_surface.destroy();
+        popup.viewport.destroy();
+    }
+
     pub fn request_activation_token(&mut self, requester: &WlSurface, serial: Option<u32>) {
         let activation = self.xdg_activation.as_ref().unwrap();
         let token = activation.get_activation_token(&self.qh, ());
@@ -1522,6 +1741,12 @@ impl State {
         let constraints = self.pointer_constraints.as_ref().unwrap();
         let pointer = self.pointer.as_ref().unwrap();
         constraints.lock_pointer(surface, pointer, None, Lifetime::Persistent, &self.qh, ())
+    }
+
+    pub fn lock_pointer_oneshot(&mut self, surface: &WlSurface) -> ZwpLockedPointerV1 {
+        let constraints = self.pointer_constraints.as_ref().unwrap();
+        let pointer = self.pointer.as_ref().unwrap();
+        constraints.lock_pointer(surface, pointer, None, Lifetime::Oneshot, &self.qh, ())
     }
 
     pub fn confine_pointer(&mut self, surface: &WlSurface) -> ZwpConfinedPointerV1 {
@@ -1987,6 +2212,11 @@ impl Popup {
         self.viewport.set_destination(i32::from(w), i32::from(h));
     }
 
+    /// `xdg_surface.set_window_geometry`, applied with the next commit.
+    pub fn set_geometry(&self, x: i32, y: i32, w: i32, h: i32) {
+        self.xdg_surface.set_window_geometry(x, y, w, h);
+    }
+
     pub fn recent_configures(&mut self) -> impl Iterator<Item = &PopupConfigure> {
         let start = self.configures_looked_at;
         self.configures_looked_at = self.configures_received.len();
@@ -2114,6 +2344,9 @@ impl Dispatch<WlRegistry, ()> for State {
                     let version = min(version, WlOutput::interface().version);
                     let output = registry.bind(name, version, qh, ());
                     state.outputs.insert(output, String::new());
+                } else if interface == ZwlrOutputManagerV1::interface().name {
+                    let version = min(version, ZwlrOutputManagerV1::interface().version);
+                    state.output_management.manager = Some(registry.bind(name, version, qh, ()));
                 } else if interface == ExtWorkspaceManagerV1::interface().name {
                     let version = min(version, ExtWorkspaceManagerV1::interface().version);
                     state.ext_workspace.manager = Some(registry.bind(name, version, qh, ()));
@@ -2144,6 +2377,9 @@ impl Dispatch<WlRegistry, ()> for State {
                 } else if interface == WpFractionalScaleManagerV1::interface().name {
                     let version = min(version, WpFractionalScaleManagerV1::interface().version);
                     state.fractional_scale_manager = Some(registry.bind(name, version, qh, ()));
+                } else if interface == ExtBackgroundEffectManagerV1::interface().name {
+                    let version = min(version, ExtBackgroundEffectManagerV1::interface().version);
+                    state.background_effect_manager = Some(registry.bind(name, version, qh, ()));
                 }
 
                 let global = Global {
@@ -2179,6 +2415,110 @@ impl Dispatch<WlOutput, ()> for State {
             wl_output::Event::Description { .. } => (),
             _ => unreachable!(),
         }
+    }
+}
+
+impl Dispatch<ZwlrOutputManagerV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _manager: &ZwlrOutputManagerV1,
+        event: <ZwlrOutputManagerV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_output_manager_v1::Event::Head { head } => {
+                state
+                    .output_management
+                    .heads
+                    .insert(head, HeadRecord::default());
+            }
+            zwlr_output_manager_v1::Event::Done { serial } => {
+                state.output_management.serial = Some(serial);
+            }
+            zwlr_output_manager_v1::Event::Finished => state.output_management.finished = true,
+            _ => unreachable!(),
+        }
+    }
+
+    wayland_client::event_created_child!(State, ZwlrOutputManagerV1, [
+        zwlr_output_manager_v1::EVT_HEAD_OPCODE => (ZwlrOutputHeadV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrOutputHeadV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        head: &ZwlrOutputHeadV1,
+        event: <ZwlrOutputHeadV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_output_head_v1::Event::Name { name } => {
+                if let Some(record) = state.output_management.heads.get_mut(head) {
+                    record.name = name;
+                }
+            }
+            zwlr_output_head_v1::Event::Enabled { enabled } => {
+                if let Some(record) = state.output_management.heads.get_mut(head) {
+                    record.enabled = Some(enabled != 0);
+                }
+            }
+            zwlr_output_head_v1::Event::Finished => {
+                state.output_management.heads.remove(head);
+            }
+            _ => (),
+        }
+    }
+
+    wayland_client::event_created_child!(State, ZwlrOutputHeadV1, [
+        zwlr_output_head_v1::EVT_MODE_OPCODE => (ZwlrOutputModeV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrOutputModeV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _mode: &ZwlrOutputModeV1,
+        _event: <ZwlrOutputModeV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwlrOutputConfigurationV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _conf: &ZwlrOutputConfigurationV1,
+        event: <ZwlrOutputConfigurationV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        let outcome = match event {
+            zwlr_output_configuration_v1::Event::Succeeded => ConfOutcome::Succeeded,
+            zwlr_output_configuration_v1::Event::Failed => ConfOutcome::Failed,
+            zwlr_output_configuration_v1::Event::Cancelled => ConfOutcome::Cancelled,
+            _ => unreachable!(),
+        };
+        state.output_management.outcomes.push(outcome);
+    }
+}
+
+impl Dispatch<ZwlrOutputConfigurationHeadV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _conf_head: &ZwlrOutputConfigurationHeadV1,
+        _event: <ZwlrOutputConfigurationHeadV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
     }
 }
 
@@ -2368,16 +2708,24 @@ impl Dispatch<ZwlrLayerShellV1, ()> for State {
 
 impl Dispatch<WlSurface, ()> for State {
     fn event(
-        _state: &mut Self,
-        _proxy: &WlSurface,
+        state: &mut Self,
+        proxy: &WlSurface,
         event: <WlSurface as wayland_client::Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qhandle: &QueueHandle<Self>,
     ) {
         match event {
-            wl_surface::Event::Enter { .. } => (),
-            wl_surface::Event::Leave { .. } => (),
+            wl_surface::Event::Enter { output } => {
+                state
+                    .surface_output_events
+                    .push((proxy.clone(), output, true));
+            }
+            wl_surface::Event::Leave { output } => {
+                state
+                    .surface_output_events
+                    .push((proxy.clone(), output, false));
+            }
             wl_surface::Event::PreferredBufferScale { .. } => (),
             wl_surface::Event::PreferredBufferTransform { .. } => (),
             _ => unreachable!(),
@@ -2554,6 +2902,33 @@ impl Dispatch<WpSinglePixelBufferManagerV1, ()> for State {
     }
 }
 
+impl Dispatch<ExtBackgroundEffectManagerV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtBackgroundEffectManagerV1,
+        _event: <ExtBackgroundEffectManagerV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        // Capabilities: the scenarios only ask for blur, which the compositor
+        // always offers.
+    }
+}
+
+impl Dispatch<ExtBackgroundEffectSurfaceV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtBackgroundEffectSurfaceV1,
+        _event: <ExtBackgroundEffectSurfaceV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        unreachable!()
+    }
+}
+
 impl Dispatch<WpViewporter, ()> for State {
     fn event(
         _state: &mut Self,
@@ -2704,10 +3079,15 @@ impl Dispatch<WlKeyboard, ()> for State {
                     state: u32::from(s),
                 });
             }
-            wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
-                state
-                    .keyboard_events
-                    .push(KeyboardEvent::Modifiers { mods_depressed });
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_locked,
+                ..
+            } => {
+                state.keyboard_events.push(KeyboardEvent::Modifiers {
+                    mods_depressed,
+                    mods_locked,
+                });
             }
             wl_keyboard::Event::Enter { serial, .. } => state.keyboard_enter_serial = Some(serial),
             _ => (),
@@ -3305,8 +3685,8 @@ impl Dispatch<WlDataDevice, ()> for State {
     ]);
 }
 
-/// A pointer event as [`PointerLog`] records it: the ones that say where the
-/// pointer is and by how much it moved.
+/// A pointer event as [`PointerLog`] records it: where the pointer is, how much
+/// it moved, and what it pressed or scrolled.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PointerLogEvent {
     /// Surface-local.
@@ -3326,6 +3706,12 @@ pub enum PointerLogEvent {
         dx_unaccel: f64,
         dy_unaccel: f64,
     },
+    /// `state` is the wire value: 1 pressed, 0 released.
+    Button {
+        button: u32,
+        state: u32,
+    },
+    Axis,
 }
 
 /// What one `wl_pointer` and the `zwp_relative_pointer_v1` made from it have
@@ -3351,6 +3737,12 @@ impl PointerLog {
             frames.push(log.open.clone());
         }
         frames
+    }
+
+    /// Events received since the last `wl_pointer.frame`: ones a client would
+    /// not act on yet.
+    pub fn unframed(&self) -> Vec<PointerLogEvent> {
+        self.0.lock().unwrap().open.clone()
     }
 
     pub fn clear(&self) {
@@ -3454,6 +3846,15 @@ impl Dispatch<WlPointer, PointerLog> for State {
                 x: surface_x,
                 y: surface_y,
             }),
+            wl_pointer::Event::Button {
+                button, state: s, ..
+            } => log.push(PointerLogEvent::Button {
+                button,
+                state: u32::from(s),
+            }),
+            wl_pointer::Event::Axis { .. }
+            | wl_pointer::Event::AxisDiscrete { .. }
+            | wl_pointer::Event::AxisValue120 { .. } => log.push(PointerLogEvent::Axis),
             wl_pointer::Event::Frame => log.close_frame(),
             _ => (),
         }

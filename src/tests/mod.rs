@@ -14,6 +14,7 @@ mod back_pan;
 mod capture_client;
 mod client;
 mod fixture;
+mod foreign_toplevel_client;
 mod gl;
 mod headless;
 mod input_backend;
@@ -22,15 +23,25 @@ mod server;
 
 #[path = "../driftly/tests/activation.rs"]
 mod activation;
+mod adaptive_pan;
 #[path = "../driftly/tests/annotations.rs"]
 mod annotations;
 mod auto_navigate_click;
 mod auto_placement;
+mod auto_scale;
 mod blur_pixels;
 mod bookmarks;
+mod border_ring;
 mod button_actions;
 mod camera_animation;
 mod camera_zoom_ipc;
+mod canvas_camera;
+mod canvas_edge_pixels;
+mod canvas_fence;
+mod canvas_layer_membership;
+mod canvas_rect_uniform;
+mod canvas_state;
+mod canvas_windows;
 mod capture_pixels;
 mod chrome_pixels;
 mod cli_docs;
@@ -38,8 +49,26 @@ mod client_teardown;
 mod config_reload;
 mod configure_sequences;
 mod cycle_windows;
+mod dialog_ends_fullscreen;
+mod dialog_focus;
+#[path = "../../tests/docs_common/mod.rs"]
+mod docs_common;
+mod docs_numbers;
+mod docs_paths;
+mod edge_pan_snap;
+mod empty_app_id;
 mod exec_detect;
+mod exit_creep;
 mod ext_workspace;
+mod far_background_pixels;
+mod far_camera;
+mod far_pixels;
+mod far_robustness;
+mod far_sweep;
+mod fd_exhaustion;
+mod fill_in_place;
+mod fill_moved;
+mod fill_output;
 mod fit_close;
 mod focus_center;
 #[path = "../driftly/tests/focus_fit.rs"]
@@ -49,12 +78,17 @@ mod focus_placement;
 mod focus_timing;
 #[path = "../driftly/tests/focus_warp.rs"]
 mod focus_warp;
+mod foreign_toplevel;
 mod frame_space;
+mod front_window;
 mod fullscreen_centering;
+mod fullscreen_dialogs;
 mod fullscreen_exit_cost;
 mod fullscreen_handoff;
 mod gesture_move;
 mod gesture_resize;
+mod getting_started;
+mod home;
 mod hot_corners;
 mod hotplug;
 mod hover_focus;
@@ -63,6 +97,7 @@ mod interact_min;
 mod ipc_bindings;
 mod ipc_bounds;
 mod ipc_cursor;
+mod ipc_docs;
 mod ipc_focus;
 mod ipc_placed_only;
 mod ipc_socket;
@@ -70,14 +105,24 @@ mod layer_bindings;
 mod layer_destroy_focus;
 mod layer_frame_gating;
 mod layer_hide_focus;
+mod layer_lock_scale;
 mod layer_map_focus;
 mod layer_popup_focus;
 mod layer_resize;
+mod lock_bindings;
+mod lock_modifiers;
+mod lock_resize;
+mod lock_state;
 #[path = "../driftly/tests/lua_types.rs"]
 mod lua_types;
+mod move_starts;
+mod nested_mod_key;
 mod nested_state_file;
 mod opacity;
 mod outer_gap;
+mod output_for_window;
+mod output_geometry;
+mod output_management;
 mod pass_mouse;
 mod pin_ipc;
 mod pinned_phantom;
@@ -85,6 +130,7 @@ mod pinned_scroll;
 mod pointer_constraints;
 mod pointer_motion_dedup;
 mod pointer_pull;
+mod popup_membership;
 mod popups;
 mod pull_cost;
 mod real_clients;
@@ -92,21 +138,27 @@ mod relaunch;
 mod relaunch_line;
 mod render_pixels;
 mod resize_actions;
+mod resize_band;
 mod resize_ipc;
 mod resize_parity;
 mod restore_relaunch;
+mod rounding_pins;
 mod screenshot_write;
 mod scroll_liftoff;
 mod send_to_output;
 mod session_lock;
 mod session_restore;
+mod shader_docs;
+mod sharp_zoom;
 mod snap_actions;
 mod soak;
 mod spawn;
+mod splash_handoff;
 mod stand_in_parity;
 mod step_units;
 mod suspend_flows;
 mod suspended;
+mod system_keyboard;
 mod tablet;
 #[path = "../driftly/tests/tiling.rs"]
 mod tiling;
@@ -115,7 +167,10 @@ mod touch_drag;
 mod touch_layer_chrome;
 mod touch_output;
 mod trackpad_send_events;
+mod translation;
 mod translucent_fullscreen;
+mod typed_limits;
+mod user_moved;
 mod view_velocity;
 mod virtual_keyboard;
 #[path = "../driftly/tests/virtual_pointer.rs"]
@@ -128,8 +183,14 @@ mod window_opening;
 mod window_pid;
 mod window_rules;
 mod zero_relative_motion;
+mod zoom_bakes;
+mod zoom_fixes;
+mod zoom_placement;
+mod zoom_range;
+mod zoom_stop;
 mod zoom_to_fit;
 mod zoomed_damage;
+mod zoomed_membership;
 
 use fixture::Fixture;
 
@@ -137,6 +198,7 @@ use std::time::Duration;
 
 use driftwm::config::Config;
 use driftwm::window_ext::WindowExt;
+use smithay::backend::input::InputTime;
 use smithay::desktop::Window;
 use smithay::input::pointer::MotionEvent;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -195,6 +257,33 @@ fn config_helper_panics_on_a_warning() {
     config(r#"mod_key = "hyper""#);
 }
 
+/// A stage position as the integer point most scenarios compare against. They
+/// place windows at whole i32 positions; one that is not panics here rather
+/// than comparing a narrowed value.
+trait PositionOfI32 {
+    fn position_of_i32<Q>(&self, window: &Q) -> Option<Point<i32, Logical>>
+    where
+        crate::state::StageWindow: PartialEq<Q>;
+}
+
+impl PositionOfI32 for driftwm::stage::Stage<crate::state::StageWindow> {
+    fn position_of_i32<Q>(&self, window: &Q) -> Option<Point<i32, Logical>>
+    where
+        crate::state::StageWindow: PartialEq<Q>,
+    {
+        self.position_of(window).map(|loc| {
+            let narrow = |v: f64| {
+                assert!(
+                    v.fract() == 0.0 && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&v),
+                    "stage position {loc:?} is not a whole i32 point"
+                );
+                v as i32
+            };
+            Point::from((narrow(loc.x()), narrow(loc.y())))
+        })
+    }
+}
+
 /// Drive real-time ticks until every window animation prunes, panicking on
 /// non-convergence. Only valid for entries that actually settle (position-only,
 /// resolved requests, open) — an entry holding an outstanding request would spin
@@ -221,7 +310,7 @@ fn motion(f: &mut Fixture, loc: Point<f64, Logical>) {
     let event = MotionEvent {
         location: loc,
         serial: SERIAL_COUNTER.next_serial(),
-        time: 0,
+        time: InputTime::from_millis(0),
     };
     pointer.motion(f.state(), None, &event);
 }
@@ -231,7 +320,7 @@ fn motion(f: &mut Fixture, loc: Point<f64, Logical>) {
 fn end_grab(f: &mut Fixture) {
     let pointer = f.state().seat.get_pointer().unwrap();
     let serial = SERIAL_COUNTER.next_serial();
-    pointer.unset_grab(f.state(), serial, 0);
+    pointer.unset_grab(f.state(), serial, InputTime::from_millis(0));
 }
 
 /// Map a toplevel with `app_id`, attach a buffer at `size`, and settle.
@@ -310,7 +399,12 @@ fn map_window_with_limits(
 }
 
 fn window_position(f: &mut Fixture, window: &Window) -> Point<i32, Logical> {
-    f.state().stage.position_of(window).expect("staged")
+    f.state().stage.position_of_i32(window).expect("staged")
+}
+
+/// A canvas location from an integer point the test already holds.
+fn canvas_loc(p: Point<i32, Logical>) -> driftwm::canvas::CanvasLoc {
+    driftwm::canvas::CanvasLoc::from((p.x, p.y))
 }
 
 /// `widget` stacks below `window`, and where the two overlap the hit-test finds
@@ -622,7 +716,7 @@ fn fit_and_frame(
     let loc = f
         .state()
         .stage
-        .position_of(&StageWindow::Client(window.clone()))
+        .position_of_i32(&StageWindow::Client(window.clone()))
         .unwrap();
     f.state().with_output_state(|os| {
         os.camera = Point::from((loc.x as f64, loc.y as f64));
@@ -638,22 +732,29 @@ fn fit_and_frame(
     ))
 }
 
-/// Put `window` into the fit and fill membership a resize entry has to clear,
-/// plus the client-visible `Maximized` a fit sets — directly, without the camera
-/// move and reposition a real fit action makes, which would shift the very
-/// anchors [`assert_resize_entered`] checks.
-///
-/// The seeded state violates the fit/fill exclusivity `window_inventory`
-/// debug-asserts, so a test must not read the inventory (a `state` IPC request
-/// or `window_inventory()`) between seeding and the clearing entry point.
-fn seed_fit_and_fill(f: &mut Fixture, window: &Window) {
-    use driftwm::layout::snap::SnapRect;
-    use driftwm::stage::FillSaved;
+/// Put `window` into the fit membership a resize entry has to clear, plus the
+/// client-visible `Maximized` a fit sets — directly, without the camera move and
+/// reposition a real fit action makes, which would shift the very anchors
+/// [`assert_resize_entered`] checks.
+fn seed_fit(f: &mut Fixture, window: &Window) {
     use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 
-    let loc = f.state().stage.position_of(window).expect("staged");
     let size = window.geometry().size;
     f.state().stage.set_fit(window, size);
+    window
+        .toplevel()
+        .expect("toplevel")
+        .with_pending_state(|s| s.states.set(xdg_toplevel::State::Maximized));
+}
+
+/// [`seed_fit`] for the fill membership, which sets no `Maximized`.
+fn seed_fill(f: &mut Fixture, window: &Window) {
+    use driftwm::canvas::CanvasLoc;
+    use driftwm::layout::snap::SnapRect;
+    use driftwm::stage::FillSaved;
+
+    let loc = f.state().stage.position_of_i32(window).expect("staged");
+    let size = window.geometry().size;
     // The viewport rect and its output only matter to the fill-view restore,
     // which no resize entry point reads — a non-degenerate stand-in, with the
     // window seeded where it already is.
@@ -666,18 +767,15 @@ fn seed_fit_and_fill(f: &mut Fixture, window: &Window) {
     let output = f.state().active_output().expect("output").name();
     f.state().stage.set_fill(
         window,
+        size,
         FillSaved {
-            pre_fill_position: loc,
-            pre_fill_size: size,
+            pre_fill_position: CanvasLoc::from((loc.x, loc.y)),
+            filled_size: size,
             viewport_bounds: bounds,
             viewport_output: output,
-            filled_at: loc,
+            filled_at: CanvasLoc::from((loc.x, loc.y)),
         },
     );
-    window
-        .toplevel()
-        .expect("toplevel")
-        .with_pending_state(|s| s.states.set(xdg_toplevel::State::Maximized));
 }
 
 /// A rect's edges, left/top/right/bottom, compared by bits: plain `==` takes
@@ -708,19 +806,20 @@ impl Edges {
 /// `PartialEq`.
 #[derive(Debug, PartialEq)]
 struct FillRecord {
-    pre_fill_position: Point<i32, Logical>,
+    pre_fill_position: driftwm::canvas::CanvasLoc,
     pre_fill_size: smithay::utils::Size<i32, Logical>,
     viewport_bounds: Edges,
     viewport_output: String,
-    filled_at: Point<i32, Logical>,
+    filled_at: driftwm::canvas::CanvasLoc,
 }
 
 impl FillRecord {
     fn of(f: &mut Fixture, window: &Window) -> Option<Self> {
-        let saved = f.state().stage.fill_saved(window)?;
+        let stage = &f.state().stage;
+        let saved = stage.fill_saved(window)?;
         Some(Self {
             pre_fill_position: saved.pre_fill_position,
-            pre_fill_size: saved.pre_fill_size,
+            pre_fill_size: stage.own_size(window)?,
             viewport_bounds: Edges::of(&saved.viewport_bounds),
             viewport_output: saved.viewport_output.clone(),
             filled_at: saved.filled_at,
@@ -782,7 +881,7 @@ fn assert_resize_entered(
     use std::cell::RefCell;
 
     assert_eq!(
-        f.state().stage.fit_saved_size(window),
+        f.state().stage.fit_saved(window),
         None,
         "the resize entry took the window out of fit"
     );
@@ -825,6 +924,22 @@ fn assert_resize_entered(
         !toplevel.with_pending_state(|s| s.states.contains(xdg_toplevel::State::Maximized)),
         "the fit clear was mirrored to the client, or its restore button is dead"
     );
+}
+
+/// The edge `window` is being resized by, if a resize entry seeded one.
+fn resizing_edge(
+    window: &Window,
+) -> Option<smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge> {
+    use crate::grabs::ResizeState;
+    use smithay::wayland::compositor::with_states;
+    use std::cell::RefCell;
+
+    with_states(&server_surface(window), |states| {
+        match *states.data_map.get::<RefCell<ResizeState>>()?.borrow() {
+            ResizeState::Resizing { edges, .. } => Some(edges),
+            _ => None,
+        }
+    })
 }
 
 /// Install a live client [`ResizeGrab`] over `window`, entering the resize

@@ -6,7 +6,8 @@ self-contained so each driftwm release rebases cheaply.
 
 Facts about driftwm are tagged VERIFIED (read in source at tag `v0.21.0`, commit
 `df3de27b26c7998e8a460cffd8a4925cbed3a322`, or seen live) or INFERRED. Re-check them when
-rebasing.
+rebasing. The hooks table below was last matched against upstream `3430c8eb`, 22 commits past
+`v0.24.0`.
 
 ## Why the annotation layer goes inside driftwm
 
@@ -31,7 +32,7 @@ reference, at any z position.
 | `driftly-config` | Rust | `driftly/crates/driftly-config` in this repo, no smithay | evaluates `driftly.lua` (mlua, Lua 5.4 vendored), the `dl` API and the built-in `driftly.whiteboard` and `driftly.frames` modules |
 | annotation glue (bin crate) | Rust | the compositor (`src/driftly/annotations`, `src/driftly/render.rs`, `src/driftly/shaders`) | render elements, text layout, input hit-testing and grabs, keyboard intercept for note editing, pick sessions, IPC dispatch, effects |
 | tiling glue (bin crate) | Rust | the compositor (`src/driftly/tiling/`) | where windows sit inside a frame: the hole a closed one leaves, send, shove and grid (`mod.rs`); where a new window opens: the half of the window under the pointer, or the free spot nearest the pointer (`opening.rs`) |
-| config glue (lib and bin crate) | Rust | the compositor (`src/driftly/config.rs`, `src/driftly/config_watch.rs`) | turns `driftly.lua` into driftwm's config, hot reload |
+| config glue (lib and bin crate) | Rust | the compositor (`src/driftly/config.rs`, driftwm's `watch_config`) | turns `driftly.lua` into driftwm's config, hot reload |
 | `driftly` | Rust | `driftly/crates/driftly` in this repo | board, persistence, undo, selection, pen, whiteboard settings, run blocks, CLI |
 
 Both the fork and the daemon depend on `driftly-core`, so they share one definition of the
@@ -60,8 +61,8 @@ compositor). Nothing reads TOML at runtime.
   event; annotation settings reach the compositor over IPC as before. A reload whose `whiteboard`
   table is wrong keeps the running settings and shows the error first in `status` warnings until a
   reload succeeds; a wrong table at startup runs on the built-in settings the same way
-- `config_watch` watches every loaded file with inotify and calls driftwm's `reload_config` when
-  one changes. A reload that applies sends `config_reloaded` to the subscribed daemon, so the
+- driftwm's `watch_config` (`src/state/reload.rs`) watches the config with inotify; the fork has it
+  watch every file the last load read (`config_files`) and reload when one changes. A reload that applies sends `config_reloaded` to the subscribed daemon, so the
   whiteboard follows the same save without a watcher of its own. A failed reload keeps the running config and shows the error in the error bar; a
   failed load at startup runs on driftwm's defaults and shows the error, so a bad file never stops
   the session
@@ -510,13 +511,15 @@ Drawing notes from slice 2:
 
 Small hook calls in upstream files; everything else is in new files under `src/driftly/`
 (`activation.rs`, `annotations/`, `render.rs`, `tiling/`, three shaders in `shaders/`,
-`config.rs`, `config_watch.rs`, `virtual_pointer.rs`, and `tests/activation.rs`,
+`config.rs`, `virtual_pointer.rs`, and `tests/activation.rs`,
 `tests/annotations.rs`, `tests/tiling.rs`, `tests/focus_warp.rs` and `tests/virtual_pointer.rs`).
 
 | File | Hook |
 |---|---|
 | `Cargo.toml` | path dependencies on `driftly-core` and `driftly-config`; the `driftly` crates as workspace members; `pulldown-cmark` as a workspace dependency, shared with `driftly-core`; cosmic-text 0.19 instead of 0.17, for text decorations (drop this hook when upstream moves) |
-| `src/main.rs` | `mod driftly;`; installs `driftly::config_watch` on the event loop |
+| `src/main.rs` | `mod driftly;` |
+| `src/canvas.rs` | `ZOOM_OUT_BEYOND_FIT` 0.1 instead of 0.5 and `ZOOM_MAX_LIMIT` 100 instead of 8; `src/driftly/config.rs` fills in a missing `zoom.max` with that limit |
+| `src/backend/udev.rs` | `is_intel_ccs` drops every Intel CCS modifier from scan-out, also those of Battlemage, which upstream's list lacks |
 | `src/render/mod.rs` | `mod annotations;` with `#[path = "../driftly/render.rs"]` |
 | `src/tests/mod.rs` | `mod activation;`, `mod annotations;`, `mod tiling;`, the focus warp, the virtual pointer and the `lua_types` generator tests, each with `#[path]` into `src/driftly/tests/` |
 | `src/tests/client.rs` | binds `zwlr_virtual_pointer_manager_v1`; `create_virtual_pointer` |
@@ -524,8 +527,8 @@ Small hook calls in upstream files; everything else is in new files under `src/d
 | `src/input/motion.rs`, `src/input/mod.rs` | `on_pointer_motion_absolute` (`motion.rs`) maps a virtual pointer's motion through `virtual_pointer_target` (its own output, or the whole layout) instead of the active output; `native_screen_pos` split out of `event_screen_pos` (`mod.rs`) for it, since a virtual pointer sends the advertised transform's native orientation even where that transform is render-only |
 | `src/config/mod.rs` | `mod driftly;` with `#[path = "../driftly/config.rs"]`; every load and reload goes through `driftly::load` |
 | `src/config/toml.rs` | the default config path is `driftly.lua`, after `--config` and `DRIFTWM_CONFIG` |
-| `src/state/reload.rs` | a reload goes through `Config::reload_from`, which keeps the running config when the file is missing or broken |
-| `src/state/mod.rs`, `src/state/init.rs` | the `annotations` and `tiling` fields |
+| `src/state/reload.rs` | a reload goes through `Config::reload_from`, which keeps the running config when the file is missing or broken; `watch_config` watches every file in `config_files` (`WatchedFile`, `watch_loaded_files`), not the config alone |
+| `src/state/mod.rs`, `src/state/init.rs` | the `annotations` and `tiling` fields; `session_env_for` names the desktop `driftly` |
 | `src/state/map_pending.rs` | `tile_opening` in `place_if_pending` after the window rules are resolved; `tiled` joins the cases that raise and focus without `navigate_to_window`; in `canvas_spawn` the cursor branch's position goes through `opening_spot` |
 | `src/handlers/xdg_shell.rs` | `tile_closing` in `toplevel_destroyed` |
 | `src/ipc/protocol.rs` | `Request::Annotate`, `Response::Annotations` |

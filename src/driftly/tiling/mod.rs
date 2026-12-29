@@ -12,7 +12,7 @@ use smithay::utils::{Logical, Point, Size};
 use smithay::wayland::seat::WaylandFocus;
 
 use crate::state::{DriftWm, StageWindow, resize_constraints};
-use driftwm::canvas::Chrome;
+use driftwm::canvas::{CanvasLoc, Chrome};
 use driftwm::stage::ElementId;
 use driftwm::window_ext::{WindowExt, is_dialog};
 
@@ -48,19 +48,14 @@ fn area(rect: &Rect) -> f64 {
     rect.w * rect.h
 }
 
-fn frame_rect(chrome: Chrome, loc: Point<i32, Logical>, size: Size<i32, Logical>) -> Rect {
+fn frame_rect(chrome: Chrome, loc: CanvasLoc, size: Size<i32, Logical>) -> Rect {
     let at = chrome.frame_loc(loc);
     let size = chrome.frame_size(size);
-    Rect::new(
-        f64::from(at.x),
-        f64::from(at.y),
-        f64::from(size.w),
-        f64::from(size.h),
-    )
+    Rect::new(at.x(), at.y(), f64::from(size.w), f64::from(size.h))
 }
 
-fn content_at(chrome: Chrome, rect: &Rect) -> Point<i32, Logical> {
-    chrome.content_loc(Point::from((rect.x.round() as i32, rect.y.round() as i32)))
+fn content_at(chrome: Chrome, rect: &Rect) -> CanvasLoc {
+    chrome.content_loc(CanvasLoc::rounded(Point::from((rect.x, rect.y))))
 }
 
 impl DriftWm {

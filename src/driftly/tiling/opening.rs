@@ -8,7 +8,7 @@ use smithay::utils::{Logical, Point, Size};
 use super::{content_at, frame_rect};
 use crate::driftly::annotations::shows_at;
 use crate::state::{DriftWm, PointerOver, StageWindow};
-use driftwm::canvas::Chrome;
+use driftwm::canvas::{CanvasLoc, Chrome, internal_to_rule};
 use driftwm::config::AppliedWindowRule;
 use driftwm::window_ext::is_dialog;
 
@@ -80,26 +80,26 @@ impl DriftWm {
             }
             None => return (rule, false),
         };
-        let at = Point::from((slot.x.round() as i32, slot.y.round() as i32));
+        let at = CanvasLoc::rounded(Point::from((slot.x, slot.y)));
         let size = Size::from((slot.w.round() as i32, slot.h.round() as i32));
         let mut rule = rule.unwrap_or_default();
         rule.size = Some((size.w, size.h));
-        rule.position = Some(driftwm::canvas::internal_to_rule(at, size));
+        rule.position = Some(internal_to_rule(at, size));
         (Some(rule), true)
     }
 
     pub(crate) fn opening_spot(
         &self,
         placing: &Window,
-        pos: (i32, i32),
+        pos: CanvasLoc,
         size: Size<i32, Logical>,
         chrome: Chrome,
-    ) -> (i32, i32) {
+    ) -> CanvasLoc {
         let (Some(output), Some(pointer)) = (self.active_output(), self.seat.get_pointer()) else {
             return pos;
         };
         let cursor = pointer.current_location();
-        let wanted = frame_rect(chrome, Point::from(pos), size);
+        let wanted = frame_rect(chrome, pos, size);
         let except = self.stage.id_of(placing).map(|id| id.0);
         let taken: Vec<Rect> = self
             .tile_occupied(except)
@@ -121,10 +121,7 @@ impl DriftWm {
                     [cursor.x, cursor.y],
                 )
             })
-            .map(|spot| {
-                let loc = content_at(chrome, &spot);
-                (loc.x, loc.y)
-            })
+            .map(|spot| content_at(chrome, &spot))
             .unwrap_or(pos)
     }
 }

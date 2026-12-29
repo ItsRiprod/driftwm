@@ -19,7 +19,7 @@ fn window_at(f: &mut Fixture, id: ClientId, app_id: &str, pos: (i32, i32)) -> Wi
     map_window(f, id, app_id, (300, 200));
     let window = window_by_app_id(f, app_id).unwrap();
     f.state()
-        .map_window(StageWindow::Client(window.clone()), Point::from(pos), false);
+        .map_window(StageWindow::Client(window.clone()), pos, false);
     window
 }
 
@@ -230,7 +230,7 @@ fn a_click_redirected_to_a_modal_dialog_never_warps() {
     let other = window_at(&mut f, id, "other", (1200, 700));
     for (window, pos) in [(&parent, (100, 300)), (&dialog, (1200, 300))] {
         f.state()
-            .map_window(StageWindow::Client(window.clone()), Point::from(pos), false);
+            .map_window(StageWindow::Client(window.clone()), pos, false);
     }
     origin_view(&mut f);
     xdg_dialog.set_modal();

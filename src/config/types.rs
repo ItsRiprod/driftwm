@@ -66,6 +66,7 @@ pub enum Action {
     ExecTerminal,
     ExecLauncher,
     Spawn(String),
+    SpawnLocked(String),
     CloseWindow,
     SuspendWindow,
     NudgeWindow(Direction),
@@ -129,6 +130,7 @@ impl Action {
                 | Action::PanViewport(_)
                 | Action::CycleWindows { .. }
                 | Action::Spawn(_)
+                | Action::SpawnLocked(_)
         )
     }
 
@@ -139,12 +141,16 @@ impl Action {
             self,
             Action::ToggleFullscreen
                 | Action::Spawn(_)
+                | Action::SpawnLocked(_)
                 | Action::ReloadConfig
                 | Action::SwitchLayout(_)
                 | Action::ToggleCursorPan
                 | Action::SetTrackpad(_)
                 | Action::SendToOutput(_)
                 | Action::ToggleDecoration(_)
+                // Its session write saves the windowed rect from the fullscreen
+                // record, which an exit would drop before the client resizes.
+                | Action::Quit
         )
     }
 
@@ -357,6 +363,7 @@ pub enum MouseAction {
     CenterNearest,
     FocusNearest,
     Action(Action),
+    AdaptivePan(AdaptivePanAction),
 }
 
 impl MouseAction {
@@ -371,6 +378,7 @@ impl MouseAction {
                 | Self::PanViewport
                 | Self::CenterNearest
                 | Self::FocusNearest
+                | Self::AdaptivePan(_)
         )
     }
 }
@@ -402,6 +410,20 @@ pub struct GestureBinding {
     pub trigger: GestureTrigger,
 }
 
+/// Type of adaptive pan action: center the window or just focus it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdaptivePanType {
+    Center,
+    Focus,
+}
+
+/// Adaptive pan action with time threshold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdaptivePanAction {
+    pub pan_type: AdaptivePanType,
+    pub threshold_ms: u32,
+}
+
 /// Actions for continuous gesture/mouse triggers (per-frame updates).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContinuousAction {
@@ -415,6 +437,7 @@ pub enum ContinuousAction {
     /// Same as `ResizeWindow` plus cluster propagation: delta applies to the
     /// focused window's snap-cluster neighbors. Opt-in via explicit binding.
     ResizeWindowSnapped,
+    AdaptivePan(AdaptivePanAction),
 }
 
 /// Actions for threshold gesture triggers (fire once after accumulation).
@@ -658,7 +681,8 @@ impl Default for TouchThresholds {
 pub struct KeyboardLayout {
     pub layout: String,
     pub variant: String,
-    pub options: String,
+    /// `None` leaves the options to `XKB_DEFAULT_OPTIONS`; `Some("")` is none.
+    pub options: Option<String>,
     pub model: String,
 }
 
@@ -667,9 +691,14 @@ impl KeyboardLayout {
     /// panics on one in the layout, variant or model, and cuts the options short
     /// at it.
     pub fn contains_nul(&self) -> bool {
-        [&self.layout, &self.variant, &self.options, &self.model]
-            .iter()
-            .any(|field| field.contains('\0'))
+        [
+            &self.layout,
+            &self.variant,
+            self.options.as_deref().unwrap_or_default(),
+            &self.model,
+        ]
+        .iter()
+        .any(|field| field.contains('\0'))
     }
 }
 
@@ -919,6 +948,36 @@ impl RestoreWindows {
     }
 }
 
+/// How far out the view zooms: `[zoom] min`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ZoomMin {
+    /// `"fit"`: half the zoom that shows every window.
+    Fit,
+    /// A number: a fixed floor; 0 is the hard floor.
+    Fixed(f64),
+}
+
+impl ZoomMin {
+    /// The fixed floor if one is set, held above the hard floor.
+    pub fn fixed_floor(self) -> Option<f64> {
+        match self {
+            ZoomMin::Fit => None,
+            ZoomMin::Fixed(floor) => Some(floor.max(crate::canvas::MIN_ZOOM_FLOOR)),
+        }
+    }
+}
+
+/// How far the canvas reaches: `[canvas] size`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CanvasSize {
+    /// `"infinite"`: no edges.
+    Infinite,
+    /// `[w, h]`: a fixed rect around the origin.
+    Fixed(crate::canvas::CanvasBounds),
+    /// `"windows"`: the box around the windows and the anchors.
+    Windows,
+}
+
 /// Parsed window rule from config.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowRule {
@@ -929,7 +988,7 @@ pub struct WindowRule {
     /// Window title.
     pub title: Option<Pattern>,
     // ── One-time placement effects ────────────────────────────────────
-    pub position: Option<(i32, i32)>,
+    pub position: Option<(i64, i64)>,
     pub size: Option<(i32, i32)>,
     pub fullscreen: Option<bool>,
     /// `Some(false)` maps the window without focusing it or moving the camera
@@ -1022,7 +1081,7 @@ pub struct AppliedWindowRule {
     pub pass_keys: PassKeys,
     pub pass_mouse: PassMouse,
     /// Explicit window position requested by the matching rule(s).
-    pub position: Option<(i32, i32)>,
+    pub position: Option<(i64, i64)>,
     /// Explicit window size requested by the matching rule(s).
     pub size: Option<(i32, i32)>,
     pub border_width: Option<i32>,
@@ -1168,7 +1227,7 @@ pub fn effective_decoration_mode<'a>(
 /// Which GPU composites frames on the udev backend.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum RenderGpu {
-    /// The system's boot GPU, falling back to any GPU that works.
+    /// The first GPU with a connected display, the system's boot GPU first.
     #[default]
     Auto,
     Integrated,
@@ -1193,14 +1252,6 @@ pub enum GpuScope {
 pub struct BackendConfig {
     pub render_gpu: RenderGpu,
     pub gpus: GpuScope,
-    /// Keep a secondary GPU's GBM/EGL context alive even after its last
-    /// output disconnects, instead of releasing it so the GPU can hit PCI
-    /// runtime suspend. Trades the idle GPU's power/CPU draw for an instant
-    /// wake: with this off (default), waking a fully-suspended dGPU (power-up,
-    /// on NVIDIA possibly a GSP firmware reload) runs on a background thread
-    /// so it no longer blocks other outputs — but it still takes real time
-    /// before that GPU's own output lights up.
-    pub keep_secondary_gpu_awake: bool,
     pub wait_for_frame_completion: bool,
     pub disable_direct_scanout: bool,
     pub disable_hardware_cursor: bool,
@@ -1418,7 +1469,7 @@ impl DecorationConfig {
     pub const RESIZE_BORDER_WIDTH: i32 = 8;
 }
 
-/// Settings for drawing outlines of other monitors' viewports.
+/// Settings for a line: other monitors' viewports, or the canvas's border.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutputOutlineSettings {
     pub color: [u8; 4],
@@ -1429,9 +1480,9 @@ pub struct OutputOutlineSettings {
 impl Default for OutputOutlineSettings {
     fn default() -> Self {
         Self {
-            color: [0xFF, 0xFF, 0xFF, 0xFF],
+            color: [0x77, 0x76, 0x7B, 0xFF],
             thickness: 1,
-            opacity: 0.5,
+            opacity: 1.0,
         }
     }
 }

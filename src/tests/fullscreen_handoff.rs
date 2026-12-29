@@ -8,7 +8,7 @@
 
 use smithay::utils::{Logical, Point, Size};
 
-use super::{Fixture, map_window, settle, window_by_app_id};
+use super::{Fixture, PositionOfI32, map_window, settle, window_by_app_id};
 
 /// The focused window's stage rect once the client has caught up with every
 /// configure in flight and any owed settle has fired.
@@ -24,7 +24,7 @@ fn settled_rect(
     f.double_roundtrip(id);
     settle(f);
     let window = window_by_app_id(f, app_id).expect("window still mapped");
-    let pos = f.state().stage.position_of(&window).expect("staged");
+    let pos = f.state().stage.position_of_i32(&window).expect("staged");
     (pos, window.geometry().size)
 }
 
@@ -48,8 +48,7 @@ fn one_window(
         os.overview_return = None;
         os.momentum.stop();
     });
-    f.state()
-        .map_window(window.clone(), Point::from((200, 150)), false);
+    f.state().map_window(window.clone(), (200, 150), false);
     f.state().update_output_from_camera();
     (id, surface)
 }

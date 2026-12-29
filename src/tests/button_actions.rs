@@ -10,8 +10,8 @@ use wayland_client::protocol::wl_surface::WlSurface;
 use super::client::ClientId;
 use super::input_backend::{FakeDevice, key_press, key_release, pointer_to, press, release};
 use super::{
-    Fixture, adopt_last_configure, config, map_window, pointer_focus, settle, tick_until_settled,
-    window_by_app_id,
+    Fixture, PositionOfI32, adopt_last_configure, config, map_window, pointer_focus, settle,
+    tick_until_settled, window_by_app_id,
 };
 
 /// evdev codes, the space `key_press` reports in. Super is the default
@@ -37,7 +37,7 @@ size = [400, 300]
 "#;
 
 fn center_of(f: &mut Fixture, window: &Window) -> Point<f64, Logical> {
-    let pos = f.state().stage.position_of(window).expect("staged");
+    let pos = f.state().stage.position_of_i32(window).expect("staged");
     let size = window.geometry().size;
     Point::from((
         pos.x as f64 + size.w as f64 / 2.0,

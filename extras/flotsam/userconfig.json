@@ -1,0 +1,4 @@
+{
+    "idleInhibitCommand": "~/.config/driftwm/scripts/caffeine.sh",
+    "lockCommand": "~/.config/driftwm/scripts/lock.sh"
+}

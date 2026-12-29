@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 
+use driftwm::canvas::CanvasBounds;
+use smithay::backend::renderer::element::Id;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::backend::renderer::gles::element::PixelShaderElement;
 use smithay::backend::renderer::gles::{GlesPixelProgram, GlesRenderer, GlesTexProgram};
 use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::utils::{Logical, Size};
 
 use crate::decorations::DecorationKey;
 
@@ -19,6 +22,9 @@ pub struct RenderCache {
     pub fill_shader: Option<GlesPixelProgram>,
     pub corner_clip_shader: Option<GlesTexProgram>,
     pub background_shader: Option<GlesPixelProgram>,
+    /// The canvas period of `background_shader`'s camera use, where the
+    /// compositor knows it (the built-in dot grid). Set with the program.
+    pub background_shader_period: Option<Size<f64, Logical>>,
     /// `u_time` is referenced — drives per-frame redraws.
     pub background_is_animated: bool,
     /// `u_camera` is referenced — gates camera-driven uniform pushes so a
@@ -30,6 +36,9 @@ pub struct RenderCache {
     /// `u_camera_velocity` or `u_zoom_velocity` is referenced — gates velocity
     /// pushes, and keeps a frame coming until the reading has settled to zero.
     pub background_uses_velocity: bool,
+    /// `u_canvas_rect` is referenced — gates the rect's pushes, so only such a
+    /// shader pays for reading the box round the windows each frame.
+    pub background_uses_canvas: bool,
     pub blur_down_shader: Option<GlesTexProgram>,
     pub blur_up_shader: Option<GlesTexProgram>,
     pub blur_mask_shader: Option<GlesTexProgram>,
@@ -85,6 +94,9 @@ pub struct RenderCache {
     /// [`crate::render::OutlineBufferKey`].
     pub cached_outlines:
         HashMap<String, HashMap<crate::render::OutlineBufferKey, MemoryRenderBuffer>>,
+    /// The canvas line's and the void's element ids, with the canvas rect they
+    /// were minted for. Shared by every output.
+    pub canvas_edge_ids: Option<(CanvasBounds, [Id; 8])>,
     /// Pass-through fragment shader cloned into each `BgChunkCache`.
     pub chunk_bg_shader: Option<GlesTexProgram>,
     pub cached_tile_chunks: HashMap<String, crate::render::BgChunkCache>,
@@ -100,10 +112,12 @@ impl RenderCache {
             fill_shader: None,
             corner_clip_shader: None,
             background_shader: None,
+            background_shader_period: None,
             background_is_animated: false,
             background_uses_camera: false,
             background_uses_zoom: false,
             background_uses_velocity: false,
+            background_uses_canvas: false,
             blur_down_shader: None,
             blur_up_shader: None,
             blur_mask_shader: None,
@@ -124,6 +138,7 @@ impl RenderCache {
             wallpaper_shader: None,
             cached_error_bar: HashMap::new(),
             cached_outlines: HashMap::new(),
+            canvas_edge_ids: None,
             chunk_bg_shader: None,
             cached_tile_chunks: HashMap::new(),
             cached_shader_chunks: HashMap::new(),
@@ -162,12 +177,10 @@ impl RenderCache {
     }
 
     /// Destroy the per-output chunk caches (shader-bake + gigapixel TIFF). For
-    /// identity changes only — output disconnect/remap, scale or transform
-    /// changes, config reload — where the cache's own geometry is what went
-    /// stale. `compose_frame` rebuilds it synchronously on the first frame that
-    /// draws the canvas, which for a gigapixel TIFF is a whole-LOD decode and
-    /// six thread spawns; use [`Self::shrink_background_for_fullscreen`] for
-    /// the transient case.
+    /// an output that goes away only: `compose_frame` rebuilds them
+    /// synchronously on the first frame that draws the canvas, which for a
+    /// gigapixel TIFF is a whole-LOD decode and six thread spawns. Use
+    /// [`Self::shrink_background_for_fullscreen`] for the transient case.
     pub fn remove_background_chunks(&mut self, output_name: &str) {
         self.cached_tile_chunks.remove(output_name);
         self.cached_shader_chunks.remove(output_name);
@@ -197,16 +210,35 @@ impl RenderCache {
         self.blur_cache.retain(|(out, _), _| out != output_name);
     }
 
-    /// Drop all per-output GPU state for `output_name`. Called on output
-    /// disconnect/remap so a later reconnect re-runs `init_background` instead
-    /// of reusing a stale element with the previous geometry.
+    /// Drop all per-output GPU state for `output_name`, which goes away. An
+    /// output that stays and changes size is [`Self::output_geometry_changed`]'s.
     pub fn remove_output(&mut self, output_name: &str) {
+        self.drop_size_keyed_state(output_name);
         self.cached_bg.remove(output_name);
-        self.remove_blur_caches(output_name);
         self.background_last_animate.remove(output_name);
+        self.remove_background_chunks(output_name);
+    }
+
+    /// `output_name`'s mode, scale, transform or position changed. Keeps what
+    /// outlives that: the background element resizes itself every frame, the
+    /// TIFF chunks are in canvas units, and the shader bakes stay unless the
+    /// scale they were baked for is gone. Dropping those would re-read the
+    /// wallpaper image on every step of a host's window drag.
+    pub fn output_geometry_changed(&mut self, output_name: &str, output_scale: f64) {
+        self.drop_size_keyed_state(output_name);
+        if self
+            .cached_shader_chunks
+            .get(output_name)
+            .is_some_and(|c| !c.baked_for_scale(output_scale))
+        {
+            self.cached_shader_chunks.remove(output_name);
+        }
+    }
+
+    fn drop_size_keyed_state(&mut self, output_name: &str) {
+        self.remove_blur_caches(output_name);
         self.cached_error_bar.remove(output_name);
         self.cached_outlines.remove(output_name);
-        self.remove_background_chunks(output_name);
         self.remove_capture_state(output_name);
     }
 }

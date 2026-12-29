@@ -8,7 +8,7 @@ use smithay::utils::{Logical, Point};
 
 use crate::state::StageWindow;
 
-use super::{Fixture, TICK, map_window, settle, window_by_app_id};
+use super::{Fixture, PositionOfI32, TICK, map_window, settle, window_by_app_id};
 
 /// Two windows far enough apart that fitting them needs a zoom well under 1.0.
 /// Focus ends on the right-hand one, so `center-nearest` left has a target.
@@ -24,9 +24,9 @@ fn two_spread_windows(f: &mut Fixture) {
     let left = window_by_app_id(f, "left").expect("left window");
     let right = window_by_app_id(f, "right").expect("right window");
     f.state()
-        .map_window(StageWindow::Client(left), Point::from((0, 0)), false);
+        .map_window(StageWindow::Client(left), (0, 0), false);
     f.state()
-        .map_window(StageWindow::Client(right), Point::from((4000, 0)), true);
+        .map_window(StageWindow::Client(right), (4000, 0), true);
     settle(f);
 }
 
@@ -180,19 +180,18 @@ fn fitting_snapped_out_of_fullscreen_still_pushes_its_neighbours() {
 
     let surface = map_window(&mut f, id, "primary", (400, 300));
     let primary = window_by_app_id(&mut f, "primary").unwrap();
-    f.state()
-        .map_window(primary.clone(), Point::from((900, 300)), false);
+    f.state().map_window(primary.clone(), (900, 300), false);
 
     let side_w = 300;
     map_window(&mut f, id, "right", (300, 300));
     let right = window_by_app_id(&mut f, "right").unwrap();
     f.state()
-        .map_window(right.clone(), Point::from((900 + 400 + gap, 300)), false);
+        .map_window(right.clone(), (900 + 400 + gap, 300), false);
 
     map_window(&mut f, id, "left", (300, 300));
     let left = window_by_app_id(&mut f, "left").unwrap();
     f.state()
-        .map_window(left.clone(), Point::from((900 - gap - side_w, 300)), false);
+        .map_window(left.clone(), (900 - gap - side_w, 300), false);
     settle(&mut f);
 
     f.state().enter_fullscreen(&primary, Some(output.clone()));
@@ -206,15 +205,15 @@ fn fitting_snapped_out_of_fullscreen_still_pushes_its_neighbours() {
 
     // Borders are off by default, so the frame edges the expectations walk are
     // the content edges.
-    let loc = f.state().stage.position_of(&primary).unwrap();
+    let loc = f.state().stage.position_of_i32(&primary).unwrap();
     let size = crate::state::configured_window_size(&primary);
     assert_eq!(
-        f.state().stage.position_of(&right).unwrap(),
+        f.state().stage.position_of_i32(&right).unwrap(),
         Point::from((loc.x + size.w + gap, 300)),
         "the right neighbour tracks the fitted primary's right edge"
     );
     assert_eq!(
-        f.state().stage.position_of(&left).unwrap(),
+        f.state().stage.position_of_i32(&left).unwrap(),
         Point::from((loc.x - gap - side_w, 300)),
         "the left neighbour tracks the fitted primary's left edge"
     );
@@ -238,13 +237,13 @@ fn unfitting_snapped_out_of_fullscreen_still_pulls_the_neighbour_back() {
     super::adopt_last_configure(&mut f, id, &surface);
     settle(&mut f);
 
-    let fit_loc = f.state().stage.position_of(&primary).unwrap();
+    let fit_loc = f.state().stage.position_of_i32(&primary).unwrap();
     let fit_size = primary.geometry().size;
     map_window(&mut f, id, "neighbour", (300, 300));
     let neighbour = window_by_app_id(&mut f, "neighbour").unwrap();
     f.state().map_window(
         neighbour.clone(),
-        Point::from((fit_loc.x + fit_size.w + gap, fit_loc.y)),
+        (fit_loc.x + fit_size.w + gap, fit_loc.y),
         false,
     );
 
@@ -255,10 +254,10 @@ fn unfitting_snapped_out_of_fullscreen_still_pulls_the_neighbour_back() {
     f.state().exit_fullscreen_on(&output);
     f.state().unfit_window_snapped(&primary);
 
-    let loc = f.state().stage.position_of(&primary).unwrap();
+    let loc = f.state().stage.position_of_i32(&primary).unwrap();
     let size = crate::state::configured_window_size(&primary);
     assert_eq!(
-        f.state().stage.position_of(&neighbour).unwrap(),
+        f.state().stage.position_of_i32(&neighbour).unwrap(),
         Point::from((loc.x + size.w + gap, fit_loc.y)),
         "the neighbour tracks the unfitted primary's right edge back in"
     );

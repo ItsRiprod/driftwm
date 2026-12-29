@@ -389,6 +389,64 @@ fn parse_mouse_action_zoom() {
 }
 
 #[test]
+fn parse_mouse_action_adaptive_pan_is_a_drag() {
+    let result = parse_mouse_action("adaptive-pan center 500").unwrap();
+    assert!(matches!(result, MouseAction::AdaptivePan(_)));
+    assert!(result.is_drag());
+}
+
+#[test]
+fn parse_mouse_action_adaptive_pan_with_bad_arguments_says_what_is_wrong() {
+    for (action, problem) in [
+        ("adaptive-pan centre 400", "expected 'center' or 'focus'"),
+        (
+            "adaptive-pan center soon",
+            "threshold must be a number (ms)",
+        ),
+        (
+            "adaptive-pan center",
+            "expected 'adaptive-pan <center|focus> <ms>'",
+        ),
+    ] {
+        let err = parse_mouse_action(action).unwrap_err();
+        assert!(err.contains(problem), "{action}: {err}");
+    }
+}
+
+#[test]
+fn adaptive_pan_swipe_with_bad_arguments_says_what_is_wrong() {
+    use driftwm::config::{GestureTrigger, parse_touch_config_entry};
+    let swipe = GestureTrigger::Swipe { fingers: 3 };
+
+    let gesture = parse_gesture_config_entry(&swipe, "adaptive-pan center soon").unwrap_err();
+    assert!(
+        gesture.contains("threshold must be a number (ms)"),
+        "{gesture}"
+    );
+    let touch = parse_touch_config_entry(&swipe, "adaptive-pan centre 400").unwrap_err();
+    assert!(touch.contains("expected 'center' or 'focus'"), "{touch}");
+}
+
+/// A scroll has no drag for adaptive-pan to time, so only a button takes it.
+#[test]
+fn adaptive_pan_takes_a_button_trigger_and_no_scroll_trigger() {
+    for trigger in ["trackpad-scroll", "wheel-scroll", "wheel-up", "wheel-down"] {
+        let toml = format!("[mouse.anywhere]\n\"ctrl+{trigger}\" = \"adaptive-pan center 400\"\n");
+        let (_, warnings) = Config::from_toml_collect(&toml).unwrap();
+        assert!(
+            matches!(warnings.as_slice(), [w] if w.contains("adaptive-pan needs a button")),
+            "{trigger}: {warnings:?}"
+        );
+    }
+
+    let (_, warnings) = Config::from_toml_collect(
+        "[mouse.anywhere]\n\"ctrl+right\" = \"adaptive-pan center 400\"\n",
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "a button: {warnings:?}");
+}
+
+#[test]
 fn parse_mouse_action_unknown_is_error() {
     let result = parse_mouse_action("bad-action");
     assert!(result.is_err(), "unknown mouse action should return Err");
@@ -484,7 +542,7 @@ fn decoration_fit_snapped_exposed_on_config() {
     let default_config = Config::default();
     assert!(default_config.decoration_fit_snapped);
 
-    let flipped = Config::from_toml("[mouse]\ndecoration_fit_snapped = false").unwrap();
+    let flipped = Config::from_toml("[mouse]\ndecoration_maximize_snapped = false").unwrap();
     assert!(!flipped.decoration_fit_snapped);
 }
 
@@ -888,4 +946,82 @@ fn default_config_background_kind_is_default() {
         BackgroundKind::Default,
         "default config should resolve to BackgroundKind::Default"
     );
+}
+
+fn config_using(fit: &str, fit_snapped: &str, setting: &str) -> String {
+    format!(
+        r#"
+[keybindings]
+"mod+m" = "{fit_snapped}"
+"mod+shift+m" = "{fit}"
+
+[mouse]
+{setting} = false
+
+[mouse.on-window]
+"alt+middle" = "{fit_snapped}"
+"alt+shift+middle" = "{fit}"
+
+[gestures.anywhere]
+"3-finger-hold" = "{fit}"
+"4-finger-hold" = "{fit_snapped}"
+
+[touch.anywhere]
+"3-finger-doubletap" = "{fit_snapped}"
+"3-finger-tap" = "{fit}"
+
+[[outputs]]
+name = "DP-1"
+
+[outputs.hot_corners]
+top_left = "{fit}"
+bottom_right = "{fit_snapped}"
+"#
+    )
+}
+
+#[test]
+fn old_action_and_setting_names_load_as_the_new_ones() {
+    let old = config_using("fit-window", "fit-window-snapped", "decoration_fit_snapped");
+    let new = config_using(
+        "maximize-window",
+        "maximize-window-snapped",
+        "decoration_maximize_snapped",
+    );
+    let (old, old_warnings) = Config::from_toml_collect(&old).unwrap();
+    let (new, new_warnings) = Config::from_toml_collect(&new).unwrap();
+
+    assert!(old_warnings.is_empty(), "old names warn: {old_warnings:#?}");
+    assert!(new_warnings.is_empty(), "new names warn: {new_warnings:#?}");
+    assert_eq!(old, new);
+    assert!(!old.decoration_fit_snapped);
+    assert_eq!(
+        parse_action("fit-window"),
+        Ok(Action::FitWindow),
+        "the old name still parses"
+    );
+    assert_eq!(
+        parse_action("maximize-window-snapped"),
+        Ok(Action::FitWindowSnapped)
+    );
+}
+
+#[test]
+fn the_new_setting_name_wins_over_the_old_in_either_order() {
+    for text in [
+        "[mouse]\ndecoration_maximize_snapped = false\ndecoration_fit_snapped = true",
+        "[mouse]\ndecoration_fit_snapped = true\ndecoration_maximize_snapped = false",
+    ] {
+        let (config, warnings) = Config::from_toml_collect(text).unwrap();
+        assert!(!config.decoration_fit_snapped, "{text}");
+        assert!(warnings.is_empty(), "{text}: {warnings:#?}");
+    }
+    for text in [
+        "[mouse]\ndecoration_maximize_snapped = true\ndecoration_fit_snapped = false",
+        "[mouse]\ndecoration_fit_snapped = false\ndecoration_maximize_snapped = true",
+    ] {
+        let (config, warnings) = Config::from_toml_collect(text).unwrap();
+        assert!(config.decoration_fit_snapped, "{text}");
+        assert!(warnings.is_empty(), "{text}: {warnings:#?}");
+    }
 }

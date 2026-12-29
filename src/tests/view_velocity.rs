@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 use smithay::output::{Mode, Output};
-use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size};
+use smithay::utils::{Logical, Physical, Point, Scale, Size};
 use wayland_client::protocol::wl_shm::Format;
 
 use driftwm::config::{Action, Direction};
@@ -528,7 +528,7 @@ fn a_background_without_the_velocities_idles_on_landing() {
 
 /// Whether `shader` under `cache_shader = true` is baked, `None` where there is
 /// no EGL. A shader that is not baked must render live instead.
-fn baked(test: &str, shader: &str) -> Option<bool> {
+pub(super) fn baked(test: &str, shader: &str) -> Option<bool> {
     let renderer = gl::surfaceless_renderer(test)?;
     let temp = TempDir::new();
     let mut f = shader_fixture(&temp, shader, "cache_shader = true\n");
@@ -727,13 +727,13 @@ fn a_capture_leaves_the_sample_alone() {
         "the output capture shows the output's speed"
     );
 
-    let camera = output_state(&output).camera.to_i32_round();
+    let camera = driftwm::canvas::CanvasLoc::rounded(output_state(&output).camera);
     let shot = temp.path().join("canvas.png");
     let mut backend = f.state().backend.take().expect("renderer installed");
     let captured = crate::render::capture_region_to_png(
         f.state(),
         backend.renderer(),
-        Rectangle::new(camera, (64, 64).into()),
+        driftwm::canvas::CanvasRect::new(camera, (64, 64).into()),
         1.0,
         true,
         None,

@@ -16,6 +16,7 @@
 //! re-locking the surface's user-data mutex.
 
 use driftwm::canvas::{CanvasPos, canvas_to_screen};
+use smithay::backend::input::InputTime;
 use smithay::utils::{Logical, Point};
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 use wayland_client::protocol::wl_surface::WlSurface;
@@ -27,7 +28,7 @@ use super::client::{ClientId, ConstraintEvent};
 use super::input_backend::{
     FakeDevice, key_press, key_release, pointer_relative_motion, pointer_to, trackpad_scroll,
 };
-use super::{Fixture, TICK, config, map_top_layer, map_window, window_by_app_id};
+use super::{Fixture, PositionOfI32, TICK, config, map_top_layer, map_window, window_by_app_id};
 use crate::state::{PointerOver, StageWindow};
 
 const SHADOW: Point<i32, Logical> = Point::new(26, 23);
@@ -64,14 +65,14 @@ fn shadowed_window(f: &mut Fixture, id: ClientId) -> (WlSurface, Point<f64, Logi
         SHADOW,
         "the window must carry the shadow offset, or this scenario tests nothing"
     );
-    let position = f.state().stage.position_of(&window).unwrap();
+    let position = f.state().stage.position_of_i32(&window).unwrap();
     (surface, (position - SHADOW).to_f64())
 }
 
 /// Put the pointer over the window's center, where a constraint on it can arm.
 fn point_at_window_center(f: &mut Fixture, id: ClientId) {
     let window = window_by_app_id(f, "game").unwrap();
-    let position = f.state().stage.position_of(&window).unwrap().to_f64();
+    let position = f.state().stage.position_of_i32(&window).unwrap().to_f64();
     pointer_to(
         f,
         &FakeDevice::mouse(),
@@ -343,7 +344,7 @@ fn a_csd_client_dropping_its_shadow_on_fullscreen_is_corrected_on_its_own_commit
     );
 
     let true_origin =
-        (f.state().stage.position_of(&window).unwrap() - window.geometry().loc).to_f64();
+        (f.state().stage.position_of_i32(&window).unwrap() - window.geometry().loc).to_f64();
     let cursor = f.state().seat.get_pointer().unwrap().current_location();
     let expected_local = cursor - true_origin;
 
@@ -415,7 +416,7 @@ fn a_lock_recreated_after_the_cursor_left_does_not_arm() {
     // so a hand-picked constant lands *inside* the window and the warp keeps the
     // lock it is supposed to drop.
     let window = window_by_app_id(&mut f, "game").unwrap();
-    let above_left = f.state().stage.position_of(&window).unwrap().to_f64();
+    let above_left = f.state().stage.position_of_i32(&window).unwrap().to_f64();
     f.state()
         .warp_pointer(above_left - Point::from((100.0, 100.0)));
     assert!(
@@ -441,6 +442,46 @@ fn a_lock_recreated_after_the_cursor_left_does_not_arm() {
         f.state().seat.get_pointer().unwrap().current_location(),
         before,
         "the cursor must still be free to move"
+    );
+}
+
+/// A one-shot lock is defunct once deactivated, and a client replaces it by
+/// creating another before destroying the old object.
+#[test]
+fn destroying_a_defunct_oneshot_lock_leaves_its_replacement_to_arm() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let (surface, _) = shadowed_window(&mut f, id);
+    point_at_window_center(&mut f, id);
+    let defunct = f.client(id).lock_pointer_oneshot(&surface);
+    f.double_roundtrip(id);
+    assert!(
+        f.state().pointer_constraint_active(),
+        "the lock must arm, or this scenario tests nothing"
+    );
+    let window = window_by_app_id(&mut f, "game").unwrap();
+    let origin = f.state().stage.position_of_i32(&window).unwrap().to_f64();
+    f.state().warp_pointer(origin - Point::from((100.0, 100.0)));
+    f.roundtrip(id);
+    assert_eq!(
+        f.client(id).state.constraint_events.last(),
+        Some(&ConstraintEvent::Unlocked),
+        "the lock must end, or this scenario tests nothing"
+    );
+    let _replacement = f.client(id).lock_pointer_oneshot(&surface);
+    f.double_roundtrip(id);
+
+    defunct.destroy();
+    f.double_roundtrip(id);
+    point_at_window_center(&mut f, id);
+    f.double_roundtrip(id);
+
+    assert!(f.state().pointer_constraint_active());
+    assert_eq!(
+        f.client(id).state.constraint_events.last(),
+        Some(&ConstraintEvent::Locked),
+        "the replacement must tell its client it is locked"
     );
 }
 
@@ -889,11 +930,8 @@ fn a_scroll_pan_under_a_lock_sends_the_locked_client_no_motion() {
 fn locked_pinned_game(f: &mut Fixture, id: ClientId) -> ZwpLockedPointerV1 {
     let (surface, _) = shadowed_window(f, id);
     let window = window_by_app_id(f, "game").unwrap();
-    f.state().map_window(
-        StageWindow::Client(window.clone()),
-        Point::from((400, 200)),
-        false,
-    );
+    f.state()
+        .map_window(StageWindow::Client(window.clone()), (400, 200), false);
     f.state().with_output_state(|os| {
         os.camera = Point::from((0.0, 0.0));
         os.camera_target = None;
@@ -1094,7 +1132,7 @@ fn destroying_the_subsurface_under_a_locked_cursor_releases_the_lock() {
         .client(id)
         .create_subsurface(&surface, (700, 100), (300, 100));
     f.double_roundtrip(id);
-    let position = f.state().stage.position_of(&window).unwrap().to_f64();
+    let position = f.state().stage.position_of_i32(&window).unwrap().to_f64();
     pointer_to(
         &mut f,
         &FakeDevice::mouse(),
@@ -1302,7 +1340,8 @@ fn a_hint_arriving_before_the_pull_does_not_move_a_released_cursor() {
 
     let cursor = f.state().seat.get_pointer().unwrap().current_location();
     let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-    f.state().dispatch_pointer_motion(None, cursor, serial, 0);
+    f.state()
+        .dispatch_pointer_motion(None, cursor, serial, InputTime::from_millis(0));
     let pointer = f.state().seat.get_pointer().unwrap();
     pointer.frame(f.state());
 
@@ -1429,7 +1468,7 @@ fn confine_game_at(f: &mut Fixture, id: ClientId, x: i32, y: i32) -> Point<f64, 
     let surface = map_window(f, id, "game", GEOMETRY_U16);
     let window = window_by_app_id(f, "game").unwrap();
     f.state()
-        .map_window(StageWindow::Client(window), Point::from((x, y)), false);
+        .map_window(StageWindow::Client(window), (x, y), false);
     f.state().with_output_state(|os| {
         os.camera = Point::from((0.0, 0.0));
         os.camera_target = None;

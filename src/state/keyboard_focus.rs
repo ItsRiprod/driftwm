@@ -8,14 +8,12 @@
 use smithay::desktop::{PopupKeyboardGrab, PopupPointerGrab, PopupUngrabStrategy, Window};
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Size};
+use smithay::utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Size};
 use smithay::wayland::seat::WaylandFocus;
 
 use driftwm::canvas::{CanvasPos, ScreenPos, canvas_to_screen, screen_to_canvas};
-use driftwm::layout::snap::SnapRect;
 use driftwm::window_ext::WindowExt;
 
-use super::fit::snap_rect_at;
 use super::{
     DriftWm, FocusIntent, FocusTarget, StageWindow, SuspendedId, layer_counts_for_exclusive_focus,
     layer_is_mapped, output_logical_size, output_state,
@@ -24,13 +22,16 @@ use super::{
 impl DriftWm {
     /// Innermost modal descendant for focus redirect. Chases modal chains
     /// (e.g. file picker → overwrite confirm); capped at 10 to guard against
-    /// circular parents.
+    /// circular parents. A closing dialog is still in the stage while its
+    /// parent takes the focus back, so a dead one doesn't count.
     pub fn topmost_modal_child(&self, window: &Window) -> Option<Window> {
         let parent_surface = window.wl_surface()?;
         let child = self
             .stage
             .windows()
-            .rfind(|w| w.parent_surface().as_ref() == Some(&*parent_surface) && w.is_modal())
+            .rfind(|w| {
+                w.parent_surface().as_ref() == Some(&*parent_surface) && w.is_modal() && w.alive()
+            })
             .and_then(|w| w.client())
             .cloned()?;
         self.topmost_modal_child_inner(&child, 9).or(Some(child))
@@ -44,7 +45,9 @@ impl DriftWm {
         let child = self
             .stage
             .windows()
-            .rfind(|w| w.parent_surface().as_ref() == Some(&*parent_surface) && w.is_modal())
+            .rfind(|w| {
+                w.parent_surface().as_ref() == Some(&*parent_surface) && w.is_modal() && w.alive()
+            })
             .and_then(|w| w.client())
             .cloned()?;
         self.topmost_modal_child_inner(&child, depth - 1)
@@ -194,11 +197,7 @@ impl DriftWm {
     ) -> Option<(Output, Rectangle<f64, Logical>)> {
         let active = self.active_output();
         let reachable = |output: &Output| crosses || active.as_ref() == Some(output);
-        let on_screen = |output: &Output, rect: SnapRect| {
-            let rect = Rectangle::new(
-                Point::from((rect.x_low, rect.y_low)),
-                Size::from((rect.x_high - rect.x_low, rect.y_high - rect.y_low)),
-            );
+        let on_screen = |output: &Output, rect: Rectangle<f64, Logical>| {
             rect.intersection(Rectangle::from_size(output_logical_size(output).to_f64()))
         };
         if let Some(output) = window
@@ -211,13 +210,11 @@ impl DriftWm {
         let chrome = self.element_chrome(window);
         if let Some(site) = self.stage.pin_of(window) {
             let output = self.output_by_name(&site.output)?;
-            let frame = snap_rect_at(
-                site.screen_pos,
-                window.geometry().size,
-                chrome.bar,
-                chrome.border,
+            let frame = Rectangle::new(
+                chrome.frame_loc(site.screen_pos),
+                chrome.frame_size(window.geometry().size),
             );
-            return on_screen(&output, frame)
+            return on_screen(&output, frame.to_f64())
                 .filter(|_| reachable(&output))
                 .map(|visible| (output, visible));
         }
@@ -229,12 +226,16 @@ impl DriftWm {
             .filter(|output| reachable(output) && !self.is_output_fullscreen(output))
             .find_map(|output| {
                 let (camera, zoom) = self.landing_view_on(&output);
-                let screen = SnapRect {
-                    x_low: (frame.x_low - camera.x) * zoom,
-                    x_high: (frame.x_high - camera.x) * zoom,
-                    y_low: (frame.y_low - camera.y) * zoom,
-                    y_high: (frame.y_high - camera.y) * zoom,
-                };
+                let screen = Rectangle::new(
+                    Point::from((
+                        (frame.x_low - camera.x) * zoom,
+                        (frame.y_low - camera.y) * zoom,
+                    )),
+                    Size::from((
+                        (frame.x_high - frame.x_low) * zoom,
+                        (frame.y_high - frame.y_low) * zoom,
+                    )),
+                );
                 on_screen(&output, screen).map(|visible| (output, visible))
             })
     }
@@ -362,7 +363,7 @@ impl DriftWm {
                 && pointer.with_grab(|_, grab| grab.is::<PopupPointerGrab<DriftWm>>())
                     == Some(true);
             if still_the_dead_popup_grab {
-                let time = crate::input::monotonic_msec();
+                let time = crate::input::monotonic_time();
                 pointer.unset_grab(data, SERIAL_COUNTER.next_serial(), time);
             }
         });

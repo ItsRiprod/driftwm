@@ -10,7 +10,8 @@ use crate::state::StageWindow;
 
 use super::input_backend::{FakeDevice, key_press, key_release, pointer_to, press, release};
 use super::{
-    Fixture, adopt_last_configure, assert_widget_below, config, map_window, window_by_app_id,
+    Fixture, PositionOfI32, adopt_last_configure, assert_widget_below, config, map_window,
+    window_by_app_id,
 };
 
 /// The evdev code `key_press` reports Alt as; `alt+right` is the default
@@ -61,11 +62,8 @@ position = [400, -300]
     let id = f.add_client();
     map_window(&mut f, id, "normal", (400, 300));
     let normal = window_by_app_id(&mut f, "normal").unwrap();
-    f.state().map_window(
-        StageWindow::Client(normal.clone()),
-        Point::from((0, 0)),
-        false,
-    );
+    f.state()
+        .map_window(StageWindow::Client(normal.clone()), (0, 0), false);
 
     map_window(&mut f, id, "widget", (400, 300));
     let widget = window_by_app_id(&mut f, "widget").unwrap();
@@ -87,18 +85,12 @@ widget = "movable"
     let id = f.add_client();
     let wsurface = map_window(&mut f, id, "widget", (400, 300));
     let widget = window_by_app_id(&mut f, "widget").unwrap();
-    f.state().map_window(
-        StageWindow::Client(widget.clone()),
-        Point::from((0, 0)),
-        false,
-    );
+    f.state()
+        .map_window(StageWindow::Client(widget.clone()), (0, 0), false);
     map_window(&mut f, id, "normal", (400, 300));
     let normal = window_by_app_id(&mut f, "normal").unwrap();
-    f.state().map_window(
-        StageWindow::Client(normal.clone()),
-        Point::from((300, 200)),
-        false,
-    );
+    f.state()
+        .map_window(StageWindow::Client(normal.clone()), (300, 200), false);
     origin_view(&mut f);
 
     alt_right_drag(&mut f, pt(350.0, 150.0), pt(450.0, 150.0));
@@ -136,28 +128,19 @@ widget = "movable"
     map_window(&mut f, id, "panel", (300, 300));
     let panel = window_by_app_id(&mut f, "panel").unwrap();
     let gap = f.state().config.snap_gap as i32;
-    f.state().map_window(
-        StageWindow::Client(dock.clone()),
-        Point::from((0, 0)),
-        false,
-    );
-    f.state().map_window(
-        StageWindow::Client(panel.clone()),
-        Point::from((300 + gap, 0)),
-        false,
-    );
+    f.state()
+        .map_window(StageWindow::Client(dock.clone()), (0, 0), false);
+    f.state()
+        .map_window(StageWindow::Client(panel.clone()), (300 + gap, 0), false);
     map_window(&mut f, id, "normal", (600, 300));
     let normal = window_by_app_id(&mut f, "normal").unwrap();
-    f.state().map_window(
-        StageWindow::Client(normal.clone()),
-        Point::from((200, 200)),
-        false,
-    );
+    f.state()
+        .map_window(StageWindow::Client(normal.clone()), (200, 200), false);
     origin_view(&mut f);
 
     alt_right_drag(&mut f, pt(250.0, 150.0), pt(350.0, 150.0));
     assert_eq!(
-        f.state().stage.position_of(&panel),
+        f.state().stage.position_of_i32(&panel),
         Some(Point::from((400 + gap, 0))),
         "test setup bug: the resize must push the snapped widget along"
     );

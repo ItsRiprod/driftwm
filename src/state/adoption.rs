@@ -2,18 +2,20 @@
 //! stash that defers it while a live grab drives either side, keeping a
 //! first-commit window hidden until the stash lands or is reclaimed.
 
+use std::rc::Rc;
+
 use smithay::desktop::Window;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{IsAlive, Point, Rectangle, SERIAL_COUNTER, Size};
+use smithay::utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Size};
 use smithay::wayland::seat::WaylandFocus;
 
+use driftwm::canvas::CanvasLoc;
 use driftwm::window_ext::WindowExt;
 
 use crate::decorations::DecorationKey;
-use crate::state::map_pending::may_focus_on_map;
-use crate::state::{DriftWm, RelaunchCommand, StageWindow, SuspendedId};
+use crate::state::{DriftWm, RelaunchCommand, StageWindow, SuspendedId, SuspendedWindow};
 use crate::surface_tree::focus_belongs_to_toplevel;
 
 /// Which path stashed a deferred adopt, which decides how much of the carve-out
@@ -248,7 +250,8 @@ impl DriftWm {
         // window is absent from the focus history entirely: Alt-Tab skips it,
         // and an adopt that follows finds no history slot to restore. Widgets
         // and `focus_on_open = false` keep their exemption.
-        let may_focus = may_focus_on_map(driftwm::config::applied_rule(root).as_ref());
+        let may_focus =
+            Self::rule_allows_focus_on_map(driftwm::config::applied_rule(root).as_ref());
         // The background arm of the placement never focuses or raises a window
         // it tucked behind a fullscreen one, and the reveal stands in for that
         // placement. Asked against the membership as it is now, since the
@@ -262,14 +265,7 @@ impl DriftWm {
                 // relaunch deadline, and a window tucked behind a fullscreen one
                 // was never promised the focus in the first place. Both still owe
                 // it the cycle, joined at the far end rather than the front.
-                // Written to the history directly because that is a back
-                // insertion rather than a promotion — but on the normal writer's
-                // terms: its eligibility filter, and its freeze while a cycle is
-                // walking the list.
-                if self.enters_focus_history(&client) && self.stage.cycle_state().is_none() {
-                    let back = self.stage.focus_history().len();
-                    self.stage.restore_focus_history_at(&client, back);
-                }
+                self.join_focus_history_last(&client);
             } else {
                 let serial = SERIAL_COUNTER.next_serial();
                 self.raise_and_focus(&window, serial);
@@ -296,6 +292,7 @@ impl DriftWm {
         // the window has the slot.
         if cause != RevealCause::Adopt {
             self.apply_queued_geometry_request(root);
+            self.window_placed_fresh(&window);
         }
     }
 
@@ -444,6 +441,20 @@ impl DriftWm {
                 continue;
             }
             self.deferred_adoptions.remove(idx);
+            // With no token to answer, a front window was stashed for its size:
+            // drop it if it left that size during the grab, or if the window and
+            // the stand-in were dragged apart. Not one stashed at its first
+            // commit, which is hidden and owed the reveal below.
+            if origin == AdoptOrigin::Activation
+                && self
+                    .pending_relaunches
+                    .get(&sid)
+                    .is_some_and(|p| p.token.is_none())
+                && self.standin_behind(&window) == Some(sid)
+                && !self.came_to_the_slots_size(&window, sid)
+            {
+                continue;
+            }
             // Ahead of the adopt, and in the same dispatch as it: the window is
             // visible from here on, and no frame may be composed showing it at
             // the placement it is about to be teleported out of.
@@ -470,6 +481,29 @@ impl DriftWm {
         }
     }
 
+    /// The content position and size stand-in `s` hands the window that adopts
+    /// it.
+    ///
+    /// A CSD-origin stand-in shrank its body under the bar at conversion, so
+    /// the app gets the full window back: above the body by the current bar
+    /// height, sized to include it. If the bar height changed while suspended
+    /// the outer rect drifts by the difference, as a live SSD window's does on
+    /// reload. An SSD-origin adopt keeps the body rect; the bar re-attaches via
+    /// the normal decoration path.
+    pub(super) fn adopt_rect(&self, s: &Rc<SuspendedWindow>) -> (CanvasLoc, Size<i32, Logical>) {
+        let suspended = StageWindow::Suspended(s.clone());
+        let pos = self.stage.position_of(&suspended).unwrap_or_default();
+        let body_size = s.size.get();
+        if !s.csd {
+            return (pos, body_size);
+        }
+        let bar = self.window_ssd_bar(&suspended);
+        (
+            pos - Point::from((0, bar)),
+            Size::from((body_size.w, body_size.h + bar)),
+        )
+    }
+
     /// Adopt `window` (a relaunched client's freshly-mapped toplevel) into
     /// suspended window `sid`: a compound stage op — remove the window's own
     /// fresh entry (its `ElementId` discarded), then `Stage::replace` the
@@ -492,35 +526,25 @@ impl DriftWm {
         // adopt is, not at each route into it.
         self.end_hiding_for_adopt(root);
         let suspended = StageWindow::Suspended(s.clone());
+        let was_in_front = self.place_behind(window).as_ref() == Some(&suspended);
+        let covered = self.has_front_window(sid);
+        self.forget_front_window(root);
         let pos = self.stage.position_of(&suspended).unwrap_or_default();
-        let body_size = s.size.get();
-        let bar_i = self.window_ssd_bar(&suspended);
+        // Ahead of the relaunch's cancel below, which takes its place with it.
+        self.young_window_adopted(window, &s, pos);
 
-        // A CSD-origin stand-in shrank its body under the bar at conversion, so
-        // hand the app back the full window: positioned above the body by the
-        // current bar height, sized to include it. If the bar height changed
-        // while suspended the outer rect drifts by the difference — the same
-        // drift a live SSD window sees on reload, so no special handling. An
-        // SSD-origin adopt keeps the body rect; its SSD bar re-attaches via the
-        // normal decoration path.
-        let (adopt_pos, adopt_size) = if s.csd {
-            (
-                Point::from((pos.x, pos.y - bar_i)),
-                Size::from((body_size.w, body_size.h + bar_i)),
-            )
-        } else {
-            (pos, body_size)
-        };
+        let (adopt_pos, adopt_size) = self.adopt_rect(&s);
 
         // Inherit the suspended window's focus if it held it (a relaunch the
-        // user is waiting on ends up focused); focus that already moved on is
-        // left where it is.
+        // user is waiting on ends up focused), or the splash in front of it
+        // does; focus that already moved on is left where it is.
         let refocus = matches!(
             self.window_focus,
             Some(crate::state::FocusIntent::Suspended(held)) if held == sid
-        ) || self
-            .window_focus_surface()
-            .is_some_and(|t| focus_belongs_to_toplevel(&t.0, root));
+        ) || self.front_window_yields_focus(sid)
+            || self
+                .window_focus_surface()
+                .is_some_and(|t| focus_belongs_to_toplevel(&t.0, root));
 
         // `remove` below drops the adopted window from the focus history; the
         // refocus path re-seats it at the front, but a non-refocus adopt (an
@@ -531,10 +555,11 @@ impl DriftWm {
         let history_slot = self.stage.focus_history().iter().position(|w| *w == client);
 
         // Crossfade the departing stand-in over the window that takes its slot
-        // (backend-gated — headless never accumulates render transients). Drop
-        // animation entries for both involved ids: the discarded fresh entry and
-        // the suspended entry the window inherits.
-        if self.backend.is_some() {
+        // (backend-gated — headless never accumulates render transients), unless
+        // a splash is in front: a fade draws above every window. Drop animation
+        // entries for both involved ids: the discarded fresh entry and the
+        // suspended entry the window inherits.
+        if self.backend.is_some() && !covered {
             // Read before the relaunch is cancelled and focus moves below, so the
             // fade keeps the chrome the user was actually looking at.
             let launching = self.is_suspended_launching(sid);
@@ -570,6 +595,11 @@ impl DriftWm {
         self.stage
             .replace(&suspended, StageWindow::Client(window.clone()));
         self.stage.set_position(window, adopt_pos);
+        // A widget is painted beneath every window and the hit tests walk the
+        // stage, so it cannot keep a stand-in's slot among the windows.
+        if window.is_widget() {
+            self.enforce_below_windows();
+        }
         // The adopted window restores (fit/fullscreen round-trips) to its
         // reassembled size.
         self.stage.set_restore_size_if_missing(window, adopt_size);
@@ -623,8 +653,16 @@ impl DriftWm {
             // Activated hint here — it rides the decoration-tail configure the
             // caller sends, and any displaced peer is deactivated on the wire.
             self.activate_riding_batch(window);
+            // The slot may lie under windows the front window, which the user
+            // was in, stood above.
+            if was_in_front {
+                self.stage.raise_with_children(&client);
+                self.enforce_below_windows();
+            }
         } else if let Some(idx) = history_slot {
             self.stage.restore_focus_history_at(&client, idx);
+        } else {
+            self.join_focus_history_last(&client);
         }
 
         // Hold the adopted rect from the first frame: the client is still

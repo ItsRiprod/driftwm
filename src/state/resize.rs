@@ -18,7 +18,7 @@ use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 
 use super::{DriftWm, StageWindow};
 use crate::grabs::{ResizeState, SizeConstraints};
-use driftwm::canvas::Chrome;
+use driftwm::canvas::{CanvasLoc, Chrome};
 use driftwm::config::Direction;
 
 /// A size a non-interactive resize asked a client for, and the committed sizes
@@ -44,7 +44,7 @@ pub(crate) struct PendingResize {
 /// The placement a step promised, kept until the next step can check it against
 /// what the client actually committed.
 struct StepPlacement {
-    placed: Point<i32, Logical>,
+    placed: CanvasLoc,
     /// Per axis, whether the step moved the low edge — the only case where the
     /// position has to absorb what the client did with the size.
     moved_low: (bool, bool),
@@ -82,7 +82,7 @@ impl PendingResize {
 /// sits once the part of the last step's placement the client refused is taken
 /// back, and the size that placement assumes.
 pub(super) struct StepStart {
-    pub(super) loc: Point<i32, Logical>,
+    pub(super) loc: CanvasLoc,
     pub(super) size: Size<i32, Logical>,
 }
 
@@ -170,6 +170,19 @@ impl DriftWm {
         }
     }
 
+    /// Whether a placement that sets `window`'s size as well as its position
+    /// owns it: a fill, a fit, fullscreen, or an exit owing its recenter. A
+    /// resize grab's sizes then no longer say where the window goes, so the
+    /// grab's commit-time move and the windows' box both defer to the placement.
+    pub(crate) fn placement_owns_size(&self, window: &Window) -> bool {
+        self.stage.is_fill(window)
+            || self.stage.is_fit(window)
+            || self.is_window_fullscreen(window)
+            || window
+                .wl_surface()
+                .is_some_and(|surface| self.pending_recenter.contains_key(&surface.id()))
+    }
+
     /// Enter a client-side resize: drop fit/fill membership, seed the
     /// `ResizeState` that `handle_resize_commit` repositions from, and put the
     /// toplevel into `Resizing` without `Maximized`.
@@ -240,14 +253,17 @@ impl DriftWm {
     /// which re-derives from its own rect instead. It rides in here rather than
     /// being patched on afterwards so a request that never went out (a step with
     /// nothing to grant returns below) cannot promise anything.
+    ///
+    /// Each edge the request moves stops at the fence; the size given is
+    /// returned.
     pub(crate) fn resize_element_to(
         &mut self,
         element: &StageWindow,
         size: Size<i32, Logical>,
-        loc: Point<i32, Logical>,
+        loc: CanvasLoc,
         raise: bool,
         step_axes: Option<(bool, bool)>,
-    ) {
+    ) -> Size<i32, Logical> {
         // "Nothing to do" is the caller's own question: a step is done when the
         // size its placement assumes is already the target, an absolute request
         // when it repeats the one still outstanding. Reading the request here for
@@ -257,8 +273,9 @@ impl DriftWm {
             Some(_) => self.placed_element_size(element),
             None => self.requested_element_size(element),
         };
+        let (size, loc) = self.fenced_resize(element, previous, size, loc);
         if size == previous && self.stage.position_of(element) == Some(loc) {
-            return;
+            return size;
         }
 
         // This writes a placement directly, and an owed recenter fires on the
@@ -345,6 +362,7 @@ impl DriftWm {
         // bumps this: `handle_resize_commit` returns early outside a grab, and a
         // stand-in has no commit to reach it with at all.
         self.render.blur_geometry_generation += 1;
+        size
     }
 
     /// Walk the `dir` edge of the focused element outward by `step` screen px
@@ -408,21 +426,12 @@ impl DriftWm {
             if dh == 0 { current.h } else { clamped.1 },
         ));
         // Only an axis whose low edge is the named one moves the position, and it
-        // absorbs the whole granted delta. Saturating, because an unconstrained
-        // client granted a pathological `resize_step` shifts by nearly the whole
-        // `i32` range from a canvas position that can already be anywhere in it.
-        let loc = Point::from((
-            if ux < 0.0 {
-                loc.x.saturating_sub(size.w - current.w)
-            } else {
-                loc.x
-            },
-            if uy < 0.0 {
-                loc.y.saturating_sub(size.h - current.h)
-            } else {
-                loc.y
-            },
-        ));
+        // absorbs the whole granted delta.
+        let loc = loc
+            - Point::from((
+                if ux < 0.0 { size.w - current.w } else { 0 },
+                if uy < 0.0 { size.h - current.h } else { 0 },
+            ));
         self.resize_element_to(element, size, loc, true, Some((ux < 0.0, uy < 0.0)));
     }
 
@@ -468,18 +477,20 @@ impl DriftWm {
             return Some(StepStart { loc, size });
         };
         let loc = match &record.step {
-            Some(step) if record.is_live(window) && loc == step.placed => Point::from((
-                if step.moved_low.0 {
-                    loc.x.saturating_add(record.requested.w - size.w)
-                } else {
-                    loc.x
-                },
-                if step.moved_low.1 {
-                    loc.y.saturating_add(record.requested.h - size.h)
-                } else {
-                    loc.y
-                },
-            )),
+            Some(step) if record.is_live(window) && loc == step.placed => {
+                loc + Point::from((
+                    if step.moved_low.0 {
+                        record.requested.w - size.w
+                    } else {
+                        0
+                    },
+                    if step.moved_low.1 {
+                        record.requested.h - size.h
+                    } else {
+                        0
+                    },
+                ))
+            }
             _ => loc,
         };
         Some(StepStart { loc, size })

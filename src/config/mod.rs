@@ -5,39 +5,44 @@ mod display;
 mod driftly;
 mod parse;
 mod parse_helpers;
+mod system_keyboard;
 mod toml;
 mod types;
 
 pub use driftly::files as config_files;
 pub use parse::{
-    ACTION_NAMES, parse_action, parse_direction, parse_gesture_binding, parse_gesture_config_entry,
-    parse_gesture_trigger, parse_key_combo, parse_mouse_action, parse_mouse_binding,
-    parse_tap_combo, parse_touch_config_entry, parse_touch_trigger,
+    ACTION_NAMES, mouse_action_fits, parse_action, parse_direction, parse_gesture_binding,
+    parse_gesture_config_entry, parse_gesture_trigger, parse_key_combo, parse_mouse_action,
+    parse_mouse_binding, parse_tap_combo, parse_touch_config_entry, parse_touch_trigger,
 };
-pub use toml::{config_path, set_config_path};
+pub use system_keyboard::{LOCALE1_PROPERTIES, SystemKeyboard, parse_locale1_json};
+pub use toml::{config_path, config_path_in, set_config_path};
 pub use types::*;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 
 use smithay::backend::input::AxisSource;
 use smithay::input::keyboard::{Keysym, ModifiersState};
 use smithay::utils::{Logical, Point};
 
+use crate::canvas::{CAMERA_LIMIT, NATIVE_ZOOM, ZOOM_MAX_LIMIT};
 use defaults::{
     default_bindings, default_gesture_bindings, default_mouse_bindings, default_touch_bindings,
 };
+use parse::names_modifier;
 use parse_helpers::{
-    Warnings, clamp_warn, collect_warn, finite_non_negative, non_negative, non_negative_or_inf,
-    parse_backend_config, parse_decoration_config, parse_effects_config, parse_focus_placement,
-    parse_output_outline, parse_output_rule, parse_pattern, parse_restore_windows,
-    parse_window_rule, positive_or_default,
+    Warnings, clamp_warn, collect_warn, corrected_warn, finite_non_negative, non_negative,
+    non_negative_or_inf, parse_backend_config, parse_canvas_size, parse_decoration_config,
+    parse_effects_config, parse_focus_placement, parse_output_outline, parse_output_rule,
+    parse_pattern, parse_restore_windows, parse_window_rule, parse_zoom_min, positive_or_default,
 };
-use toml::{ConfigFile, expand_tilde};
+use system_keyboard::switch_chord;
+use toml::{ConfigFile, PassListFile, expand_tilde};
 
 /// Env vars the compositor sets as toolkit fallbacks.
 /// `[env]` config entries take precedence over these.
-const TOOLKIT_DEFAULTS: &[(&str, &str)] = &[
+pub const TOOLKIT_DEFAULTS: &[(&str, &str)] = &[
     ("MOZ_ENABLE_WAYLAND", "1"),
     ("QT_QPA_PLATFORM", "wayland;xcb"),
     ("SDL_VIDEODRIVER", "wayland,x11"),
@@ -141,7 +146,7 @@ fn merge_context_bindings<K: Eq + Hash + Clone, V>(
         let Some(entries) = table else {
             continue;
         };
-        for (key_str, action_str) in &entries {
+        for (key_str, action_str) in &in_apply_order(entries) {
             let key = match parse_key(key_str) {
                 Ok(key) => key,
                 Err(msg) => {
@@ -163,6 +168,60 @@ fn merge_context_bindings<K: Eq + Hash + Clone, V>(
         }
     }
     inserted
+}
+
+/// A binding table's entries in a fixed order, so the same spelling of a combo
+/// wins on every load: by string, and those naming a literal `alt` last (they
+/// beat `mod` when Mod is Alt).
+fn in_apply_order(table: HashMap<String, String>) -> Vec<(String, String)> {
+    let mut entries: Vec<_> = table.into_iter().collect();
+    entries.sort_by_cached_key(|(combo, _)| (names_modifier(combo, "alt"), combo.clone()));
+    entries
+}
+
+/// With Mod as Alt, a combo naming both collides with the plain-alt one, so it
+/// is dropped from every table and pass list. Warns only when the config sets
+/// `mod_key = "alt"` itself; a nested default would show the error bar every start.
+fn skip_mod_alt_combos(raw: &mut ConfigFile, warn: bool, errors: &mut Warnings) {
+    let mut skipped = BTreeSet::new();
+    let mut keep = |combo: &str| {
+        let keep = !(names_modifier(combo, "mod") && names_modifier(combo, "alt"));
+        if !keep {
+            skipped.insert(combo.to_owned());
+        }
+        keep
+    };
+    for table in [
+        &mut raw.keybindings,
+        &mut raw.mouse.on_window,
+        &mut raw.mouse.on_canvas,
+        &mut raw.mouse.anywhere,
+        &mut raw.gestures.on_window,
+        &mut raw.gestures.on_canvas,
+        &mut raw.gestures.anywhere,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        table.retain(|combo, _| keep(combo));
+    }
+    for rule in raw.window_rules.iter_mut().flatten() {
+        for pass in [&mut rule.pass_keys, &mut rule.pass_mouse] {
+            if let Some(PassListFile::List(combos)) = pass {
+                combos.retain(|combo| keep(combo));
+            }
+        }
+    }
+    for combo in skipped {
+        let msg = format!(
+            "config: '{combo}' names both mod and alt, the same key while mod is alt; skipping it"
+        );
+        if warn {
+            collect_warn(errors, msg);
+        } else {
+            tracing::warn!("{msg}");
+        }
+    }
 }
 
 /// The `[section]` sub-table name of a binding context (`on-window`, etc.).
@@ -222,7 +281,7 @@ pub struct Config {
     /// Pixels per grow-window / shrink-window step (no default binding), and
     /// per resize-to-snap shrink with no stop inside the window.
     pub resize_step: i32,
-    /// Pixels per keyboard pan (Mod+Ctrl+Arrow).
+    /// Pixels per keyboard pan (Mod+Ctrl+Shift+Arrow).
     pub pan_step: f64,
     /// Keyboard repeat delay (ms) and rate (keys/sec).
     pub repeat_delay: i32,
@@ -279,6 +338,12 @@ pub struct Config {
     /// anywhere on it moves it. `0.0` disables the feature (strict `<`
     /// comparison, so the sentinel needs no special case).
     pub zoom_interact_min: f64,
+    /// Highest zoom input reaches, `NATIVE_ZOOM` to `ZOOM_MAX_LIMIT`. At
+    /// `NATIVE_ZOOM` nothing is magnified.
+    pub zoom_max: f64,
+    /// Lowest zoom input reaches. Never above `NATIVE_ZOOM`, so a zoom of
+    /// 1.0 is always inside the range.
+    pub zoom_min: ZoomMin,
     pub snap_enabled: bool,
     pub snap_gap: f64,
     /// Inset from the usable area's edge to a window's title bar / content edge
@@ -299,6 +364,11 @@ pub struct Config {
     pub touch_thresholds: TouchThresholds,
     pub layout_independent: bool,
     pub keyboard_layout: KeyboardLayout,
+    /// None of `[input.keyboard]` layout, variant, options and model is in the
+    /// file, so the system's keyboard layout may stand in for them.
+    pub keyboard_layout_unset: bool,
+    /// `keyboard_layout` is the system's, so the system's switch decides taps.
+    layout_from_system: bool,
     /// Restore each window's last-used keyboard layout when it regains focus.
     pub remember_layout_per_window: bool,
     pub autostart: Vec<String>,
@@ -309,6 +379,13 @@ pub struct Config {
     pub decorations: DecorationConfig,
     pub output_outline: OutputOutlineSettings,
     pub nav_anchors: Vec<Point<f64, Logical>>,
+    /// The canvas point (internal, Y-down) home-toggle goes to and a new
+    /// output's view starts centered on.
+    pub home: Point<f64, Logical>,
+    pub canvas_size: CanvasSize,
+    /// Black beyond the border of a canvas with a size.
+    pub canvas_void: bool,
+    pub canvas_outline: OutputOutlineSettings,
     /// The bookmark registry seed: named canvas points (Y-up, window-center
     /// convention) that populate `DriftWm::bookmarks` at startup. This is a
     /// seed only — the live registry is the source of truth once running.
@@ -331,11 +408,15 @@ pub struct Config {
     /// fires its action when the chord is pressed and released with no other
     /// key on top. Keyed by the exact modifier set.
     tap_bindings: HashMap<Modifiers, Action>,
+    /// Every tap chord `[keybindings]` names, `"none"` included: a layout
+    /// switch from the system never takes a chord the user spoke for.
+    named_taps: HashSet<Modifiers>,
     pub mouse: ContextBindings<MouseBinding, MouseAction>,
     /// When `true` (default), dragging a window's edge or corner resizes it
-    /// via the invisible resize border (SSD frame or CSD margin). When `false`,
-    /// that border is inert — resize only through explicit bindings (e.g.
-    /// `alt+RMB`) or gestures.
+    /// via its drawn border and the invisible resize band beyond it. When
+    /// `false`, a window has no invisible band and its drawn border resizes
+    /// nothing — resize only through explicit bindings (e.g. `alt+RMB`) or
+    /// gestures. The drawn border is the window's either way.
     pub resize_on_border: bool,
     /// When `true`, resizing a window by dragging its edge (SSD or CSD
     /// border) propagates to every window connected to it via snap
@@ -450,6 +531,20 @@ impl Config {
         self.gestures.lookup(&binding, context)
     }
 
+    /// Whether `trigger` is bound in `[gestures.on-window]` itself, not only
+    /// reached from there through the `anywhere` fallback.
+    pub fn gesture_bound_on_window(
+        &self,
+        modifiers: &ModifiersState,
+        trigger: &GestureTrigger,
+    ) -> bool {
+        let binding = GestureBinding {
+            modifiers: Modifiers::from_state(modifiers),
+            trigger: trigger.clone(),
+        };
+        self.gestures.on_window.contains_key(&binding)
+    }
+
     /// Look up a touch gesture action by trigger and context. Touch has no
     /// modifiers, so the trigger is the key directly.
     pub fn touch_lookup(
@@ -479,8 +574,17 @@ impl Config {
     /// Parse a TOML string into a Config, collecting validation warnings
     /// (out-of-bounds values, deprecated fields, etc.) alongside.
     pub fn from_toml_collect(toml_str: &str) -> Result<(Self, Vec<String>), ::toml::de::Error> {
+        Self::from_toml_collect_for(toml_str, false)
+    }
+
+    /// Like `from_toml_collect`, for a compositor that runs `nested` in a window
+    /// of another desktop, where an unset or unknown `mod_key` is Alt.
+    pub fn from_toml_collect_for(
+        toml_str: &str,
+        nested: bool,
+    ) -> Result<(Self, Vec<String>), ::toml::de::Error> {
         let raw: ConfigFile = ::toml::from_str(toml_str)?;
-        Ok(Self::from_raw_collect(raw))
+        Ok(Self::from_raw_collect(raw, nested))
     }
 
     /// Load config from `$XDG_CONFIG_HOME/driftly/driftly.lua` (or `~/.config/driftly/driftly.lua`).
@@ -491,18 +595,18 @@ impl Config {
 
     /// Like `load()` but returns config file warnings (out-of-bounds values, etc.)
     /// alongside the config so callers can surface them in the on-screen error bar.
-    pub fn load_collect() -> (Self, Vec<String>) {
-        Self::load_from_collect(&config_path())
+    pub fn load_collect(nested: bool) -> (Self, Vec<String>) {
+        Self::load_from_collect(&config_path(), nested)
     }
 
     /// Load config from an explicit path. Used by `--config <path>` CLI arg.
     /// Missing file → all defaults. Parse failure → error log + all defaults.
     pub fn load_from(config_path: &std::path::Path) -> Self {
-        Self::load_from_collect(config_path).0
+        Self::load_from_collect(config_path, false).0
     }
 
     /// Like `load_from` but returns config file warnings alongside the config.
-    pub fn load_from_collect(config_path: &std::path::Path) -> (Self, Vec<String>) {
+    pub fn load_from_collect(config_path: &std::path::Path, nested: bool) -> (Self, Vec<String>) {
         let (raw, mut warnings) = match driftly::load(config_path) {
             Ok(Some(cf)) => {
                 tracing::info!("Loaded config from {}", config_path.display());
@@ -518,16 +622,19 @@ impl Config {
                 (ConfigFile::default(), vec![msg])
             }
         };
-        let (cfg, extra) = Self::from_raw_collect(raw);
+        let (cfg, extra) = Self::from_raw_collect(raw, nested);
         warnings.extend(extra);
         (cfg, warnings)
     }
 
     /// Load the config at `path` for a hot reload: unlike `load_from`, a missing
     /// or broken file is an error, so the caller keeps the running config.
-    pub fn reload_from(path: &std::path::Path) -> Result<(Self, Vec<String>), String> {
+    pub fn reload_from(
+        path: &std::path::Path,
+        nested: bool,
+    ) -> Result<(Self, Vec<String>), String> {
         match driftly::load(path) {
-            Ok(Some(cf)) => Ok(Self::from_raw_collect(cf)),
+            Ok(Some(cf)) => Ok(Self::from_raw_collect(cf, nested)),
             Ok(None) => Err(format!("config: {} does not exist", path.display())),
             Err(e) => Err(format!("config error: {e}")),
         }
@@ -538,7 +645,7 @@ impl Config {
     /// file is not a failure: the compositor runs on built-in defaults.
     pub fn check_from(path: &std::path::Path) -> Result<Vec<String>, String> {
         match driftly::load(path) {
-            Ok(Some(cf)) => Ok(Self::from_raw_collect(cf).1),
+            Ok(Some(cf)) => Ok(Self::from_raw_collect(cf, false).1),
             Ok(None) => Ok(vec![]),
             Err(e) => Err(format!("config error: {e}")),
         }
@@ -548,13 +655,13 @@ impl Config {
     /// Never touches process env — child env is built into `child_env` and
     /// applied via `Command::envs()` per spawn.
     fn from_raw(raw: ConfigFile) -> Self {
-        Self::from_raw_collect(raw).0
+        Self::from_raw_collect(raw, false).0
     }
 
     /// Like `from_raw` but returns config file warnings (out-of-bounds values,
     /// deprecated fields, etc.) alongside the config so callers can surface
     /// them in the on-screen error bar.
-    fn from_raw_collect(raw: ConfigFile) -> (Self, Vec<String>) {
+    fn from_raw_collect(mut raw: ConfigFile, nested: bool) -> (Self, Vec<String>) {
         let mut errors: Warnings = Vec::new();
 
         /// Collect a validation warning: log it and also push to the errors vec.
@@ -564,15 +671,27 @@ impl Config {
             };
         }
 
+        // A nested window shares the keyboard with the host desktop, which
+        // takes most Super combos for itself.
+        let (default_mod_key, default_name) = if nested {
+            (ModKey::Alt, "alt")
+        } else {
+            (ModKey::Super, "super")
+        };
         let mod_key = match raw.mod_key.as_deref() {
+            None => default_mod_key,
             Some("alt") => ModKey::Alt,
-            Some("super") | None => ModKey::Super,
+            Some("super") => ModKey::Super,
             Some("mod3") => ModKey::Mod3,
             Some(other) => {
-                warn_and_collect!("config: unknown mod_key '{other}', using super");
-                ModKey::Super
+                warn_and_collect!("config: unknown mod_key '{other}', using {default_name}");
+                default_mod_key
             }
         };
+        if mod_key == ModKey::Alt {
+            let written = raw.mod_key.as_deref() == Some("alt");
+            skip_mod_alt_combos(&mut raw, written, &mut errors);
+        }
 
         let window_placement = match raw.window_placement.as_deref() {
             Some("cursor") => WindowPlacement::Cursor,
@@ -625,12 +744,14 @@ impl Config {
         };
 
         let mut tap_bindings: HashMap<Modifiers, Action> = HashMap::new();
+        let mut named_taps: HashSet<Modifiers> = HashSet::new();
         if let Some(user_bindings) = raw.keybindings {
-            for (key_str, action_str) in &user_bindings {
+            for (key_str, action_str) in &in_apply_order(user_bindings) {
                 // A bare modifier chord (no keysym) is a tap-modifier binding.
                 if let Some(tap_result) = parse::parse_tap_combo(key_str, mod_key) {
                     match tap_result {
                         Ok(mods) => {
+                            named_taps.insert(mods.clone());
                             if action_str == "none" {
                                 tap_bindings.remove(&mods);
                             } else {
@@ -687,7 +808,11 @@ impl Config {
 
         let resize_on_border = raw.mouse.resize_on_border.unwrap_or(true);
         let decoration_resize_snapped = raw.mouse.decoration_resize_snapped.unwrap_or(true);
-        let decoration_fit_snapped = raw.mouse.decoration_fit_snapped.unwrap_or(true);
+        let decoration_fit_snapped = raw
+            .mouse
+            .decoration_maximize_snapped
+            .or(raw.mouse.decoration_fit_snapped)
+            .unwrap_or(true);
         let mut mouse_bindings = if disable_mouse {
             ContextBindings::empty()
         } else {
@@ -704,8 +829,11 @@ impl Config {
                 parse_mouse_binding(key, mod_key)
                     .map_err(|e| format!("config: invalid mouse binding '{key}': {e}"))
             },
-            |_, key, action| {
+            |binding, key, action| {
                 parse_mouse_action(action)
+                    .and_then(|parsed| {
+                        mouse_action_fits(&binding.trigger, &parsed).map(|()| parsed)
+                    })
                     .map_err(|e| format!("config: invalid mouse binding '{key}' = '{action}': {e}"))
             },
             &mut errors,
@@ -963,22 +1091,24 @@ impl Config {
             ),
         };
 
-        let keyboard_layout = {
-            let k = &raw.input.keyboard;
-            KeyboardLayout {
-                layout: k.layout.clone().unwrap_or_else(|| "us".into()),
-                variant: k.variant.clone().unwrap_or_default(),
-                options: k.options.clone().unwrap_or_default(),
-                model: k.model.clone().unwrap_or_default(),
-            }
+        let k = &raw.input.keyboard;
+        let keyboard_layout_unset =
+            k.layout.is_none() && k.variant.is_none() && k.options.is_none() && k.model.is_none();
+        let keyboard_layout = KeyboardLayout {
+            layout: k.layout.clone().unwrap_or_else(|| "us".into()),
+            variant: k.variant.clone().unwrap_or_default(),
+            options: k.options.clone().filter(|options| !options.is_empty()),
+            model: k.model.clone().unwrap_or_default(),
         };
 
-        // A group-switch xkb option bound to a modifier pair (alt+shift,
-        // ctrl+shift) rewrites the second key into a layout switch, so that
-        // exact chord never registers — a tap binding on it would silently
-        // never fire. Flag it instead of letting the user debug the silence.
+        // A group-switch xkb option on a modifier pair (see `switch_chord`)
+        // rewrites the second key into a layout switch, so a chord that holds
+        // the pair never registers — a tap binding on it would silently never fire.
+        // Flag it instead of letting the user debug the silence.
         for mods in tap_bindings.keys() {
-            if let Some(opt) = tap_option_conflict(mods, &keyboard_layout.options) {
+            if let Some(opt) =
+                tap_option_conflict(mods, keyboard_layout.options.as_deref().unwrap_or_default())
+            {
                 warn_and_collect!(
                     "config: tap binding '{}' will never fire while [input.keyboard] options has \
                      {} (it consumes those modifiers for layout switching) — remove the option \
@@ -1104,19 +1234,27 @@ impl Config {
         // Y-up values kept as-is (unlike anchors); conversion happens at use
         // sites. Absent section → corner defaults; explicit-empty → no seeds. A
         // non-finite coordinate (TOML accepts nan/inf) would serialize to JSON
-        // null and quarantine the whole session file, so drop it here.
+        // null and quarantine the whole session file, so drop it here, along
+        // with one past the range a typed camera target may name.
         let navigation_bookmarks: BTreeMap<String, [f64; 2]> = match raw.navigation.bookmarks {
             Some(map) => map
                 .into_iter()
                 .filter(|(name, [x, y])| {
-                    let ok = x.is_finite() && y.is_finite();
-                    if !ok {
+                    if !x.is_finite() || !y.is_finite() {
                         warn_and_collect!(
                             "config: [navigation.bookmarks] \"{name}\" has a non-finite \
                              coordinate, ignoring"
                         );
+                        return false;
                     }
-                    ok
+                    if x.abs() > CAMERA_LIMIT || y.abs() > CAMERA_LIMIT {
+                        warn_and_collect!(
+                            "config: [navigation.bookmarks] \"{name}\" must be within \
+                             ±{CAMERA_LIMIT:e}, ignoring"
+                        );
+                        return false;
+                    }
+                    true
                 })
                 .collect(),
             None => DEFAULT_BOOKMARKS
@@ -1124,6 +1262,37 @@ impl Config {
                 .map(|(k, v)| (k.to_string(), *v))
                 .collect(),
         };
+
+        // A new output's camera is derived from home, so it is held to the
+        // checks a typed camera target gets, as bookmarks and anchors are.
+        let home = match raw.navigation.home {
+            Some([x, y]) if !x.is_finite() || !y.is_finite() => {
+                warn_and_collect!(
+                    "config: [navigation] home has a non-finite coordinate, ignoring"
+                );
+                Point::from((0.0, 0.0))
+            }
+            Some([x, y]) if x.abs() > CAMERA_LIMIT || y.abs() > CAMERA_LIMIT => {
+                warn_and_collect!(
+                    "config: [navigation] home must be within ±{CAMERA_LIMIT:e}, ignoring"
+                );
+                Point::from((0.0, 0.0))
+            }
+            Some([x, y]) => Point::from((x, -y)),
+            None => Point::from((0.0, 0.0)),
+        };
+
+        let canvas_size = parse_canvas_size(raw.canvas.size, &mut errors);
+        if let CanvasSize::Fixed(bounds) = canvas_size
+            && !bounds.contains(home)
+        {
+            corrected_warn(
+                &mut errors,
+                "config: [navigation] home lies outside canvas.size; home-toggle still goes \
+                 there, a new monitor starts at the nearest point inside"
+                    .to_string(),
+            );
+        }
 
         let restore_windows = match raw.session.restore_windows.map(parse_restore_windows) {
             None => RestoreWindows::StandIn,
@@ -1133,6 +1302,54 @@ impl Config {
                 RestoreWindows::StandIn
             }
         };
+
+        let zoom_max = clamp_warn(
+            raw.zoom.max.unwrap_or(NATIVE_ZOOM),
+            NATIVE_ZOOM,
+            ZOOM_MAX_LIMIT,
+            "zoom.max",
+            &mut errors,
+        );
+        let zoom_min = match raw.zoom.min.map(parse_zoom_min) {
+            None => ZoomMin::Fit,
+            Some(Ok(ZoomMin::Fixed(floor))) if floor.is_nan() => {
+                warn_and_collect!("config: zoom.min is not a number, using \"fit\"");
+                ZoomMin::Fit
+            }
+            Some(Ok(ZoomMin::Fixed(floor))) => {
+                ZoomMin::Fixed(clamp_warn(floor, 0.0, NATIVE_ZOOM, "zoom.min", &mut errors))
+            }
+            Some(Ok(fit)) => fit,
+            Some(Err(other)) => {
+                warn_and_collect!("config: unknown zoom.min '{other}', using \"fit\"");
+                ZoomMin::Fit
+            }
+        };
+        // clamp_warn (not non_negative): folds NaN into the below-min branch
+        // → 0.0 → off, and rejects values above NATIVE_ZOOM rather than
+        // silently accepting a threshold no zoom can ever fall below.
+        let interact_min = clamp_warn(
+            raw.zoom.interact_min.unwrap_or(0.5),
+            0.0,
+            NATIVE_ZOOM,
+            "zoom.interact_min",
+            &mut errors,
+        );
+        // Pick mode is a strict `<`, so a floor at or above the threshold keeps
+        // the view out of it for good.
+        if raw.zoom.interact_min.is_some()
+            && interact_min > 0.0
+            && let ZoomMin::Fixed(floor) = zoom_min
+            && interact_min <= floor
+        {
+            corrected_warn(
+                &mut errors,
+                format!(
+                    "config: zoom.interact_min {interact_min} is never reached: zoom.min \
+                     {floor} keeps the view at or above it (0 turns it off)"
+                ),
+            );
+        }
 
         let config = Self {
             mod_key,
@@ -1231,16 +1448,9 @@ impl Config {
             ),
             zoom_reset_on_new_window: raw.zoom.reset_on_new_window.unwrap_or(false),
             zoom_reset_on_activation: raw.zoom.reset_on_activation.unwrap_or(true),
-            // clamp_warn (not non_negative): folds NaN into the below-min branch
-            // → 0.0 → off, and rejects values above NATIVE_ZOOM: navigating to a
-            // window never lands below this threshold, and fits never magnify.
-            zoom_interact_min: clamp_warn(
-                raw.zoom.interact_min.unwrap_or(0.5),
-                0.0,
-                crate::canvas::NATIVE_ZOOM,
-                "zoom.interact_min",
-                &mut errors,
-            ),
+            zoom_interact_min: interact_min,
+            zoom_max,
+            zoom_min,
             snap_enabled: raw.snap.enabled.unwrap_or(true),
             snap_gap: finite_non_negative(raw.snap.gap, "snap.gap", 12.0, &mut errors),
             snap_outer_gap: finite_non_negative(
@@ -1275,6 +1485,8 @@ impl Config {
             touch_thresholds,
             layout_independent: raw.input.keyboard.layout_independent.unwrap_or(true),
             keyboard_layout,
+            keyboard_layout_unset,
+            layout_from_system: false,
             remember_layout_per_window: raw
                 .input
                 .keyboard
@@ -1291,6 +1503,7 @@ impl Config {
             ),
             output_outline: parse_output_outline(
                 raw.output.outline.unwrap_or_default(),
+                "output.outline",
                 &mut errors,
             ),
             nav_anchors: raw
@@ -1299,17 +1512,28 @@ impl Config {
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|[x, y]| {
-                    let ok = x.is_finite() && y.is_finite();
-                    if !ok {
+                    if !x.is_finite() || !y.is_finite() {
                         warn_and_collect!(
                             "config: [navigation] anchors entry [{x}, {y}] has a non-finite \
                              coordinate, ignoring"
                         );
+                        return false;
                     }
-                    ok
+                    if x.abs() > CAMERA_LIMIT || y.abs() > CAMERA_LIMIT {
+                        warn_and_collect!(
+                            "config: [navigation] anchors entry [{x}, {y}] must be within \
+                             ±{CAMERA_LIMIT:e}, ignoring"
+                        );
+                        return false;
+                    }
+                    true
                 })
                 .map(|[x, y]| Point::from((x, -y)))
                 .collect(),
+            home,
+            canvas_size,
+            canvas_void: raw.canvas.void.unwrap_or(true),
+            canvas_outline: parse_output_outline(raw.canvas.outline, "canvas.outline", &mut errors),
             navigation_bookmarks,
             autostart: raw.autostart.unwrap_or_default(),
             env: raw.env,
@@ -1322,6 +1546,7 @@ impl Config {
             output_configs,
             bindings,
             tap_bindings,
+            named_taps,
             mouse: mouse_bindings,
             resize_on_border,
             decoration_resize_snapped,
@@ -1332,7 +1557,7 @@ impl Config {
             caps_lock: raw.input.keyboard.caps_lock.unwrap_or(false),
         };
         // Stable sort by severity so the error bar's single slot shows the most
-        // actionable warning first (rejected values before auto-clamped ones),
+        // actionable warning first (rejected values before corrections),
         // preserving parse order within each severity.
         errors.sort_by_key(|(severity, _)| *severity);
         let errors = errors.into_iter().map(|(_, msg)| msg).collect();
@@ -1380,6 +1605,15 @@ impl Config {
             }
         }
         result
+    }
+
+    /// The widest border this config can give a window: `[decorations]
+    /// border_width` or any window rule's.
+    pub fn widest_border(&self) -> i32 {
+        self.window_rules
+            .iter()
+            .filter_map(|rule| rule.border_width)
+            .fold(self.decorations.border_width, i32::max)
     }
 
     /// Variant of `resolve_window_rules` for canvas-layer instances. Pairs with
@@ -1444,16 +1678,13 @@ fn tap_combo_label(m: &Modifiers) -> String {
 /// If a tap chord would be made unreachable by an xkb group-switch option in
 /// `options` (comma-separated), return the offending option token. Only
 /// modifier-*pair* toggles conflict: they turn the second modifier into a group
-/// switch, so the pair never forms a held chord. Single-key toggles
+/// switch, so no chord that holds the pair forms. Single-key toggles
 /// (`grp:caps_toggle`, etc.) consume no modifier and so never conflict.
 fn tap_option_conflict<'a>(mods: &Modifiers, options: &'a str) -> Option<&'a str> {
-    options.split(',').map(str::trim).find(|opt| {
-        (mods.alt && mods.shift && opt.contains("alt") && opt.contains("shift"))
-            || (mods.ctrl
-                && mods.shift
-                && (opt.contains("ctrl") || opt.contains("control"))
-                && opt.contains("shift"))
-    })
+    options
+        .split(',')
+        .map(str::trim)
+        .find(|option| switch_chord(option).is_some_and(|pair| mods.union(&pair) == *mods))
 }
 
 fn resolve_background_kind(

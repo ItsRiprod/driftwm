@@ -4,14 +4,51 @@
 //! wider "under any live grab" question, which adds a client resize, witnessed
 //! by its surface.
 
+use driftwm::canvas::{CanvasPos, canvas_to_screen};
+use smithay::input::pointer::GrabStartData;
+use smithay::output::Output;
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::seat::WaylandFocus;
 
-use crate::grabs::ResizeState;
+use crate::grabs::{MoveGrab, ResizeState};
 
-use super::{ClusterMember, DriftWm, StageWindow};
+use super::{ClusterMember, DriftWm, StageWindow, output_state};
 
 impl DriftWm {
+    /// The grab that moves `element` from `start`: in screen space on its pin's
+    /// output for a pinned window, else on `output`'s canvas, carrying its snap
+    /// cluster when `cluster`. Every lookup comes before the arm, so `None`
+    /// leaves nothing behind. Raising, focusing and installing are the caller's.
+    pub(crate) fn begin_move(
+        &mut self,
+        element: &StageWindow,
+        start: GrabStartData<DriftWm>,
+        output: Option<Output>,
+        cluster: bool,
+    ) -> Option<MoveGrab> {
+        let target = ClusterMember::from_element(element);
+        if let Some(site) = self.stage.pin_of(element).cloned() {
+            let output = self.output_by_name(&site.output)?;
+            let (camera, zoom) = {
+                let os = output_state(&output);
+                (os.camera, os.zoom)
+            };
+            let cursor_screen = canvas_to_screen(CanvasPos(start.location), camera, zoom).0;
+            let grab_offset = site.screen_pos.to_f64() - cursor_screen;
+            self.arm_interactive_move(&target);
+            return Some(MoveGrab::new_pinned(start, target, output, grab_offset));
+        }
+        let origin = self.stage.position_of(element)?;
+        let output = output?;
+        let members = if cluster {
+            self.cluster_snapshot_for_drag(element, origin)
+        } else {
+            Vec::new()
+        };
+        self.arm_interactive_move(&target);
+        Some(MoveGrab::new(start, target, origin, output, members))
+    }
+
     /// Take every output's viewport out of flight — camera target, zoom target,
     /// zoom anchor and momentum — and record `target` as under a fresh
     /// interactive move grab. Called at grab install (not first motion) so a
@@ -52,11 +89,11 @@ impl DriftWm {
     /// An element mid-interactive-move or -resize is being driven by a live
     /// grab, so nothing may reposition it out from under that grab: adopting a
     /// window into a stand-in slot would be fought by the next motion (which
-    /// snaps it back, with button-up reseeding the snap rect), and an animation
-    /// entry would re-seed its leg on every motion and rubber-band behind the
-    /// cursor. Unlike the durable fullscreen/pinned/widget/dialog carve-outs
-    /// this is transient, so the relaunch caller stashes the adopt for the
-    /// grab's release rather than dismissing.
+    /// snaps it back, with the grab's end reseeding the snap rect), and an
+    /// animation entry would re-seed its leg on every motion and rubber-band
+    /// behind the cursor. Unlike the durable fullscreen/pinned/widget/dialog
+    /// carve-outs this is transient, so the relaunch caller stashes the adopt
+    /// for the grab's release rather than dismissing.
     pub(crate) fn element_under_interactive_grab(&self, element: &StageWindow) -> bool {
         if self.element_under_interactive_move(element) {
             return true;

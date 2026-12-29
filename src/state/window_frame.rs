@@ -9,10 +9,10 @@
 use smithay::desktop::Window;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point, Rectangle, Size};
+use smithay::utils::{Logical, Point, Size};
 use smithay::wayland::seat::WaylandFocus;
 
-use driftwm::canvas::Chrome;
+use driftwm::canvas::{CanvasLoc, CanvasRect, Chrome};
 use driftwm::config::{AppliedWindowRule, DecorationMode, OpenedDecoration};
 use driftwm::layout::snap::SnapRect;
 use driftwm::window_ext::{WindowExt, decoration_mode_to_wire};
@@ -128,7 +128,7 @@ impl DriftWm {
             .snap_rect_for(&element)
             .zip(self.stage.position_of(window))
             .map(|(old_rect, loc)| {
-                let content = Rectangle::new(loc, window.geometry().size);
+                let content = CanvasRect::new(loc, window.geometry().size);
                 let new_rect = self.frame_with(content, shows_bar, applied.as_ref(), rule.as_ref());
                 (old_rect, new_rect)
             });
@@ -149,7 +149,11 @@ impl DriftWm {
         self.render.border_cache.remove(&key);
         self.render.shadow_cache.remove(&key);
 
-        if let Some((old_rect, new_rect)) = frames {
+        // With no room for the whole cluster at the fence, the frame grows over
+        // its neighbours; the window itself stays put whatever its frame does.
+        if let Some((old_rect, new_rect)) = frames
+            && self.cluster_push_fits(window, old_rect, new_rect)
+        {
             self.shift_fit_cluster(window, old_rect, new_rect, None);
         }
         self.refresh_stable_snap_rect(&element);
@@ -208,7 +212,7 @@ impl DriftWm {
     pub(crate) fn decoration_undo_plan(
         &self,
         window: &Window,
-        content: Rectangle<i32, Logical>,
+        content: CanvasRect,
     ) -> Option<DecorationUndo> {
         let surface = window.wl_surface()?;
         let applied = driftwm::config::applied_rule(&surface)?;
@@ -236,7 +240,7 @@ impl DriftWm {
     /// window's rule `applied` gives with its `decoration` set to `decoration`.
     fn frame_with(
         &self,
-        content: Rectangle<i32, Logical>,
+        content: CanvasRect,
         shows_bar: bool,
         applied: Option<&AppliedWindowRule>,
         decoration: Option<&DecorationMode>,
@@ -430,13 +434,13 @@ impl DriftWm {
 /// [`frame_loc_for_center`]. Shared by `window_visual_center`, `nav_center`, and
 /// the fit/fill/fullscreen exit settles so the formula can't drift.
 pub(crate) fn visual_frame_center(
-    loc: Point<i32, Logical>,
+    loc: CanvasLoc,
     size: Size<i32, Logical>,
     bar: f64,
 ) -> Point<f64, Logical> {
     Point::from((
-        loc.x as f64 + size.w as f64 / 2.0,
-        loc.y as f64 - bar + (size.h as f64 + bar) / 2.0,
+        loc.x() + size.w as f64 / 2.0,
+        loc.y() - bar + (size.h as f64 + bar) / 2.0,
     ))
 }
 
@@ -457,6 +461,14 @@ pub(crate) fn configured_window_size(window: &Window) -> Size<i32, Logical> {
         .unwrap_or_else(|| window.geometry().size)
 }
 
+/// Whether the client has committed since acking the last size it was sent.
+pub(crate) fn answered_configured_size(window: &Window) -> bool {
+    let answered = window
+        .toplevel()
+        .and_then(|t| t.with_committed_state(|state| state.and_then(|s| s.size)));
+    answered == Some(configured_window_size(window))
+}
+
 /// Content top-left that places a frame of `size` (plus its `bar` strip) so its
 /// visual center lands on `center`. Inverse of [`visual_frame_center`]; used by
 /// the fit exit and the pending-recenter completion to re-place a window around
@@ -465,10 +477,10 @@ pub(crate) fn frame_loc_for_center(
     center: Point<f64, Logical>,
     size: Size<i32, Logical>,
     bar: i32,
-) -> Point<i32, Logical> {
+) -> CanvasLoc {
     let total_h = size.h + bar;
-    Point::from((
-        (center.x - size.w as f64 / 2.0) as i32,
-        (center.y - total_h as f64 / 2.0) as i32 + bar,
-    ))
+    CanvasLoc::truncated(Point::from((
+        center.x - size.w as f64 / 2.0,
+        center.y - total_h as f64 / 2.0,
+    ))) + Point::from((0, bar))
 }

@@ -15,7 +15,8 @@ use crate::state::{AdoptOrigin, DeferredAdopt, StageWindow, SuspendedId};
 
 use super::client::ClientId;
 use super::{
-    Fixture, is_activated, map_window, server_surface, tick_until_settled, window_by_app_id,
+    Fixture, PositionOfI32, is_activated, map_window, server_surface, tick_until_settled,
+    window_by_app_id,
 };
 
 fn pin(f: &mut Fixture, window: Option<WindowSelector>, value: Option<bool>) -> Reply {
@@ -62,13 +63,9 @@ fn setup(zoom: f64) -> (Fixture, Output, ClientId, Window, ElementId) {
 
 /// A stand-in with no client behind it, plus its stage id.
 fn insert_suspended(f: &mut Fixture) -> (SuspendedId, u64) {
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((400, 300)), "s", "S");
     let element = StageWindow::Suspended(f.state().find_suspended(sid).unwrap());
     let window_id = f.state().stage.id_of(&element).unwrap().0;
     (sid, window_id)
@@ -78,7 +75,7 @@ fn insert_suspended(f: &mut Fixture) -> (SuspendedId, u64) {
 fn set_on_pins_at_the_screen_rect_the_window_is_drawn_at() {
     let (mut f, output, _client, window, eid) = setup(0.5);
     let (camera, zoom) = (f.state().camera(), f.state().zoom());
-    let loc = f.state().stage.position_of(&window).unwrap().to_f64();
+    let loc = f.state().stage.position_of_i32(&window).unwrap().to_f64();
     let on_screen = Rectangle::new(
         Point::from(((loc.x - camera.x) * zoom, (loc.y - camera.y) * zoom)),
         Size::from((400.0 * zoom, 300.0 * zoom)),
@@ -121,7 +118,7 @@ fn set_off_returns_to_canvas_with_no_visual_jump() {
 
     assert!(!f.state().is_pinned(&window), "the window unpinned");
     assert_eq!(
-        f.state().stage.position_of(&window),
+        f.state().stage.position_of_i32(&window),
         Some(
             screen_to_canvas(ScreenPos(site.screen_pos.to_f64()), camera, zoom)
                 .0
@@ -218,7 +215,7 @@ fn get_reports_pin_membership_and_re_setting_the_held_state_is_a_no_op() {
 
     assert_eq!(pin(&mut f, None, Some(false)), Ok(Response::Pin(false)));
     tick_until_settled(&mut f);
-    let position = f.state().stage.position_of(&window);
+    let position = f.state().stage.position_of_i32(&window);
     let chases = f.state().window_animations.len();
     assert_eq!(
         pin(&mut f, None, Some(false)),
@@ -226,7 +223,7 @@ fn get_reports_pin_membership_and_re_setting_the_held_state_is_a_no_op() {
         "and so does re-setting off"
     );
     assert_eq!(
-        f.state().stage.position_of(&window),
+        f.state().stage.position_of_i32(&window),
         position,
         "position untouched"
     );
@@ -240,10 +237,9 @@ fn get_reports_pin_membership_and_re_setting_the_held_state_is_a_no_op() {
 #[test]
 fn the_pin_seed_is_the_in_flight_visual_not_the_settled_rect() {
     let (mut f, _output, _client, window, eid) = setup(0.5);
+    f.state().map_window(window.clone(), (900, 300), false);
     f.state()
-        .map_window(window.clone(), Point::from((900, 300)), false);
-    f.state()
-        .animate_window_move_from(&window, Point::from((0, 0)), None);
+        .animate_window_move_from(&window, driftwm::canvas::CanvasLoc::from((0, 0)), None);
     f.state()
         .tick_window_animations(std::time::Duration::from_millis(16));
     let in_flight = visual_rect(&mut f, eid);
@@ -365,7 +361,7 @@ fn set_on_a_window_that_is_not_on_screen_yet_is_refused() {
     window.ack_last_and_commit();
     f.double_roundtrip(id);
     let (camera, zoom) = (f.state().camera(), f.state().zoom());
-    let loc = f.state().stage.position_of(&server).unwrap().to_f64();
+    let loc = f.state().stage.position_of_i32(&server).unwrap().to_f64();
 
     assert_eq!(pin(&mut f, early(), Some(true)), Ok(Response::Pin(true)));
     assert_eq!(
@@ -400,7 +396,7 @@ fn unpinning_by_selector_does_not_steal_activation_from_the_focused_window() {
 fn the_action_verb_still_toggles_pin_after_the_split() {
     let (mut f, _output, _client, window, _eid) = setup(0.5);
     let (camera, zoom) = (f.state().camera(), f.state().zoom());
-    let canvas_loc = f.state().stage.position_of(&window).unwrap().to_f64();
+    let canvas_loc = f.state().stage.position_of_i32(&window).unwrap().to_f64();
 
     assert_eq!(
         dispatch(Request::Action("toggle-pin-to-screen".into()), f.state()),
@@ -417,7 +413,7 @@ fn the_action_verb_still_toggles_pin_after_the_split() {
 
     assert!(!f.state().is_pinned(&window), "the second toggle unpinned");
     assert_eq!(
-        f.state().stage.position_of(&window),
+        f.state().stage.position_of_i32(&window),
         Some(canvas_loc.to_i32_round()),
         "and landed back on the canvas point it started from"
     );

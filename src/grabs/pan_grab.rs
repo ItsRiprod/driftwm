@@ -8,7 +8,7 @@ use smithay::{
 };
 
 use crate::state::{DriftWm, output_logical_size, output_state};
-use driftwm::canvas::{CanvasPos, ScreenPos, canvas_to_screen, screen_to_canvas};
+use driftwm::canvas::{CanvasPos, ScreenPos, canvas_to_screen, grid_step, screen_to_canvas};
 
 /// Max squared screen-pixel distance for a press-release to count as a
 /// "click" (deselect) rather than a "drag" (pan). 5px → 25.
@@ -23,27 +23,30 @@ const WARP_NOISE: f64 = 1e-6;
 /// the viewport coasts on release.
 pub struct PanGrab {
     pub start_data: GrabStartData<DriftWm>,
-    pub last_screen_pos: Point<f64, Logical>,
-    /// Position at grab start — compared on release to decide click vs drag.
-    pub start_screen_pos: Point<f64, Logical>,
-    pub from_empty_canvas: bool,
-    /// True once pointer has moved past CLICK_THRESHOLD from start.
-    pub dragged: bool,
-    /// Output this grab is pinned to; uses its camera/zoom throughout.
-    pub output: Output,
-    /// Last cursor canvas position clamped to `output`'s bounds. Re-dispatched
-    /// when input routing momentarily crosses to another output mid-pan.
-    pub last_clamped_location: Point<f64, Logical>,
+    pub(crate) pan: PanGrabState,
 }
 
-impl PointerGrab<DriftWm> for PanGrab {
-    fn motion(
+pub(crate) struct PanGrabState {
+    pub(crate) last_screen_pos: Point<f64, Logical>,
+    /// Position at grab start — compared on release to decide click vs drag.
+    pub(crate) start_screen_pos: Point<f64, Logical>,
+    pub(crate) from_empty_canvas: bool,
+    /// True once pointer has moved past CLICK_THRESHOLD from start.
+    pub(crate) dragged: bool,
+    /// Output this grab is pinned to; uses its camera/zoom throughout.
+    pub(crate) output: Output,
+    /// Last cursor canvas position clamped to `output`'s bounds. Re-dispatched
+    /// when input routing momentarily crosses to another output mid-pan.
+    pub(crate) last_clamped_location: Point<f64, Logical>,
+}
+
+impl PanGrabState {
+    pub(super) fn update_motion(
         &mut self,
         data: &mut DriftWm,
         handle: &mut PointerInnerHandle<'_, DriftWm>,
-        _focus: Option<(<DriftWm as SeatHandler>::PointerFocus, Point<f64, Logical>)>,
         event: &MotionEvent,
-    ) {
+    ) -> Point<f64, Logical> {
         // If input routing crossed to another output mid-pan, event.location is
         // expressed in that output's canvas frame; running it through this
         // output's camera yields a bogus delta that runs the camera away. Snap
@@ -60,7 +63,7 @@ impl PointerGrab<DriftWm> for PanGrab {
                 time: event.time,
             };
             handle.motion(data, None, &clamped_event);
-            return;
+            return Point::from((0.0, 0.0));
         }
 
         let (camera, zoom) = {
@@ -83,7 +86,16 @@ impl PointerGrab<DriftWm> for PanGrab {
         // A cursor that kept its screen spot (a camera or zoom tick's own warp,
         // or a push against the clamp) is no drag, and even a zero pan would end
         // whatever animation is running.
-        let held_still = screen_delta.x.abs() < WARP_NOISE && screen_delta.y.abs() < WARP_NOISE;
+        // Far out the cursor's canvas position rounds twice between two reads
+        // (this grab's re-place and the warp), half a grid step each, so at a
+        // zoom of at most 1 up to one step in screen px (above 1 it is `zoom`
+        // times that); in range that stays below WARP_NOISE.
+        let noise = |now: f64, before: f64| {
+            WARP_NOISE.max(grid_step(now.abs().max(before.abs())) * zoom.max(1.0))
+        };
+        let held_still = screen_delta.x.abs()
+            < noise(event.location.x, self.last_clamped_location.x)
+            && screen_delta.y.abs() < noise(event.location.y, self.last_clamped_location.y);
         // drift_pan_on returns zero while fullscreen locks the camera; the grab
         // stays live regardless, so a fullscreen exit mid-drag resumes without a jump.
         let camera_delta = if held_still {
@@ -94,7 +106,7 @@ impl PointerGrab<DriftWm> for PanGrab {
                     -screen_delta.x * mouse_speed / zoom,
                     -screen_delta.y * mouse_speed / zoom,
                 )),
-                event.time,
+                event.time.millis(),
                 &self.output,
             )
         };
@@ -118,6 +130,46 @@ impl PointerGrab<DriftWm> for PanGrab {
             time: event.time,
         };
         handle.motion(data, None, &adjusted);
+        if held_still {
+            Point::from((0.0, 0.0))
+        } else {
+            Point::from((-screen_delta.x, -screen_delta.y))
+        }
+    }
+
+    pub(super) fn clear_focus_if_click(&self, data: &mut DriftWm) {
+        // Click-without-drag on empty canvas → unfocus. Must run BEFORE
+        // unset_grab — unset() holds the pointer mutex and the seat
+        // access would deadlock there.
+        if self.from_empty_canvas && !self.dragged {
+            let serial = SERIAL_COUNTER.next_serial();
+            data.clear_focus_to_empty_canvas(serial);
+        }
+    }
+
+    /// For the grab's `unset`. A release that flings has already cleared the
+    /// flag and launched its fling. Any other end (another grab taking over,
+    /// an unplug, an adaptive pan's quick release) finds it set, which would
+    /// hold every later fling on this output back, so the pan stops where it
+    /// is.
+    pub(super) fn stop_if_held(&self) {
+        let mut os = output_state(&self.output);
+        if os.panning {
+            os.panning = false;
+            os.momentum.stop();
+        }
+    }
+}
+
+impl PointerGrab<DriftWm> for PanGrab {
+    fn motion(
+        &mut self,
+        data: &mut DriftWm,
+        handle: &mut PointerInnerHandle<'_, DriftWm>,
+        _focus: Option<(<DriftWm as SeatHandler>::PointerFocus, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        self.pan.update_motion(data, handle, event);
     }
 
     fn button(
@@ -128,30 +180,17 @@ impl PointerGrab<DriftWm> for PanGrab {
     ) {
         handle.button(data, event);
         if handle.current_pressed().is_empty() {
-            // Click-without-drag on empty canvas → unfocus. Must run BEFORE
-            // unset_grab — unset() holds the pointer mutex and the seat
-            // access would deadlock there.
-            if self.from_empty_canvas && !self.dragged {
-                let serial = SERIAL_COUNTER.next_serial();
-                data.clear_focus_to_empty_canvas(serial);
-            }
+            self.pan.clear_focus_if_click(data);
             // The grab's own output, not the active one: a pen or a touch can
             // make another output active mid-drag with no motion to pull it back.
-            output_state(&self.output).panning = false;
-            data.launch_momentum_on(&self.output);
+            output_state(&self.pan.output).panning = false;
+            data.launch_momentum_on(&self.pan.output);
             handle.unset_grab(self, data, event.serial, event.time, true);
         }
     }
 
-    /// A release has already cleared the flag and launched its fling. Any other
-    /// end (another grab taking over, an unplug) finds it set, which would hold
-    /// every later fling on this output back, so the pan stops where it is.
     fn unset(&mut self, _data: &mut DriftWm) {
-        let mut os = output_state(&self.output);
-        if os.panning {
-            os.panning = false;
-            os.momentum.stop();
-        }
+        self.pan.stop_if_held();
     }
 
     crate::grabs::forward_pointer_grab_methods!();

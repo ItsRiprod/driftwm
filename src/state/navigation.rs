@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use crate::surface_tree::focus_belongs_to_window;
 use driftwm::canvas::{
-    CanvasPos, Chrome, ScreenPos, canvas_to_screen, closest_point_on_rect, leading_edge_camera,
-    minimal_reveal_camera, screen_to_canvas, zoom_to_fit,
+    CanvasPos, Chrome, ScreenPos, canvas_to_screen, closest_point_on_rect, grid_step,
+    leading_edge_camera, minimal_reveal_camera, screen_to_canvas, zoom_to_fit,
 };
 use driftwm::layout::snap::SnapRect;
 use driftwm::window_ext::WindowExt;
@@ -13,6 +13,7 @@ use smithay::{
     output::Output,
     reexports::{
         calloop::timer::{TimeoutAction, Timer},
+        wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
         wayland_server::{Resource, protocol::wl_surface::WlSurface},
     },
     utils::{IsAlive, Logical, Point, Rectangle, Size},
@@ -44,6 +45,13 @@ const ACTIVATION_ONSCREEN_THRESHOLD: f64 = f64::EPSILON;
 /// frame flush on an edge carries float rounding through the camera anchor,
 /// and a hair's overhang must not read as clipped.
 const IN_VIEW_NOISE: f64 = 1e-6;
+
+/// [`IN_VIEW_NOISE`] on the axis where the camera sits at `camera`. Far out
+/// the reveal camera and the pan that lands on it each round at the camera's
+/// grid step, a few steps all told; in range four steps stay below the floor.
+fn in_view_noise(camera: f64, zoom: f64) -> f64 {
+    IN_VIEW_NOISE.max(4.0 * zoom * grid_step(camera))
+}
 
 /// What a navigation does to the zoom it arrives at. The restore variant names
 /// its fallback rather than leaving it implied, so a call site picking a restore
@@ -173,7 +181,8 @@ impl DriftWm {
             return false;
         };
         let target = self.minimal_pan_camera(&output, element, frame, camera, zoom, pan);
-        (target.x - camera.x).abs().max((target.y - camera.y).abs()) * zoom > IN_VIEW_NOISE
+        (target.x - camera.x).abs() * zoom > in_view_noise(camera.x, zoom)
+            || (target.y - camera.y).abs() * zoom > in_view_noise(camera.y, zoom)
     }
 
     /// Where `output`'s camera goes from `camera` at `zoom` when it pans the
@@ -388,8 +397,8 @@ impl DriftWm {
                 );
                 let window_center = self.window_visual_center(window).unwrap_or_else(|| {
                     Point::from((
-                        window_loc.x as f64 + window_size.w as f64 / 2.0,
-                        window_loc.y as f64 + window_size.h as f64 / 2.0,
+                        window_loc.x() + window_size.w as f64 / 2.0,
+                        window_loc.y() + window_size.h as f64 / 2.0,
                     ))
                 });
                 let align = self.align_point_on(output, chrome, window_size, target_zoom);
@@ -418,7 +427,7 @@ impl DriftWm {
         // takes input: below it a pick would re-pick instead of reaching it.
         let shown = Size::from((content.w, content.h + chrome.bar));
         zoom_to_fit(
-            Rectangle::from_size(shown),
+            Rectangle::from_size(shown.to_f64()),
             self.usable_area_on(output).size,
             0.0,
         )
@@ -561,18 +570,24 @@ impl DriftWm {
     /// output's current zoom — no stored flag. Strict `<`, so the `0.0` sentinel
     /// (feature off) is handled by the `t > 0.0` guard.
     pub(crate) fn pick_mode(&self) -> bool {
-        let t = self.config.zoom_interact_min;
-        t > 0.0 && self.zoom() < t
+        self.pick_mode_at(self.zoom())
     }
 
-    /// Arm a pick-mode left click for `target` at press time (canvas coords).
-    /// Fired on release by `resolve_pick` if the pointer barely moved and we're
-    /// still below the threshold; cancelled by `maybe_promote_pick` on a drag.
+    /// [`Self::pick_mode`] on an output at `zoom`.
+    pub(crate) fn pick_mode_at(&self, zoom: f64) -> bool {
+        let t = self.config.zoom_interact_min;
+        t > 0.0 && zoom < t
+    }
+
+    /// Arm a pick-mode left or middle click for `target` at press time (canvas
+    /// coords), `edge` the band it landed on if any. Fired by `resolve_pick`,
+    /// cancelled by `maybe_promote_pick`.
     pub(crate) fn arm_pick(
         &mut self,
         target: PickTarget,
         press_pos: Point<f64, Logical>,
         button: u32,
+        edge: Option<ResizeEdge>,
     ) {
         let Some(output) = self.active_output() else {
             return;
@@ -583,14 +598,16 @@ impl DriftWm {
             press_screen_pos,
             button,
             output,
+            edge,
         });
     }
 
-    /// Resolve a pick armed by `arm_pick` at button release: center the target
-    /// (resetting zoom, carrying the viewport back above the threshold, so a
-    /// pick is a one-shot navigation, not a mode). A drag already cancelled the
-    /// pick via `maybe_promote_pick`, so a surviving pending means the click
-    /// stayed within slop.
+    /// Resolve a pick armed by `arm_pick` at button release: a left click
+    /// centers the target (resetting zoom, carrying the viewport back above the
+    /// threshold, so a pick is a one-shot navigation, not a mode), a middle
+    /// click closes it. A drag already cancelled the pick via
+    /// `maybe_promote_pick`, so a surviving pending means the click stayed
+    /// within slop.
     ///
     /// A pick is by definition below `zoom_interact_min`, so it always re-frames
     /// from zoomed out — which is exactly when a filled window needs its own
@@ -622,6 +639,20 @@ impl DriftWm {
         // Zoomed above the threshold while holding — respect that deliberate
         // zoom rather than stomping it back to 1.0.
         if !self.pick_mode() {
+            return;
+        }
+        // The close button's way: a plain request, not marked as a real
+        // close, so `suspend_on_close` and an app's own "save changes?" act
+        // as usual.
+        if pending.button == driftwm::config::BTN_MIDDLE {
+            match pending.target {
+                PickTarget::Client(window) => {
+                    if window.alive() {
+                        window.send_close();
+                    }
+                }
+                PickTarget::Suspended(id) => self.dismiss_suspended(id),
+            }
             return;
         }
         match pending.target {
@@ -766,9 +797,13 @@ impl DriftWm {
         Some(super::StageWindow::Client(window))
     }
 
-    /// Dynamic minimum zoom based on the current window layout.
-    /// Allows zooming out far enough to see all windows.
+    /// Lowest zoom input reaches: a fixed `[zoom] min`, or by default a dynamic
+    /// floor based on the current window layout that allows zooming out far
+    /// enough to see all windows.
     pub fn min_zoom(&self) -> f64 {
+        if let Some(floor) = self.config.zoom_min.fixed_floor() {
+            return floor;
+        }
         let viewport = self.get_usable_area().size;
         driftwm::canvas::dynamic_min_zoom(
             self.stage
@@ -797,6 +832,18 @@ impl DriftWm {
             && self.enters_focus_history(&window)
         {
             self.stage.push_focus(&window);
+        }
+    }
+
+    /// Add `window` to the focus cycle at its far end, for one that is placed
+    /// without being focused. Written to the history directly because that is a
+    /// back insertion rather than a promotion — but on the normal writer's
+    /// terms: its eligibility filter, and its freeze while a cycle is walking
+    /// the list. One already in the cycle keeps its place.
+    pub(super) fn join_focus_history_last(&mut self, window: &StageWindow) {
+        if self.enters_focus_history(window) && self.stage.cycle_state().is_none() {
+            let back = self.stage.focus_history().len();
+            self.stage.restore_focus_history_at(window, back);
         }
     }
 
@@ -855,10 +902,11 @@ impl DriftWm {
         let screen_x_high = (rect.x_high - camera.x) * zoom;
         let screen_y_high = (rect.y_high - camera.y) * zoom;
 
-        let u_x_low = usable.loc.x as f64 - IN_VIEW_NOISE;
-        let u_y_low = usable.loc.y as f64 - IN_VIEW_NOISE;
-        let u_x_high = (usable.loc.x + usable.size.w) as f64 + IN_VIEW_NOISE;
-        let u_y_high = (usable.loc.y + usable.size.h) as f64 + IN_VIEW_NOISE;
+        let (noise_x, noise_y) = (in_view_noise(camera.x, zoom), in_view_noise(camera.y, zoom));
+        let u_x_low = usable.loc.x as f64 - noise_x;
+        let u_y_low = usable.loc.y as f64 - noise_y;
+        let u_x_high = (usable.loc.x + usable.size.w) as f64 + noise_x;
+        let u_y_high = (usable.loc.y + usable.size.h) as f64 + noise_y;
 
         screen_x_low >= u_x_low
             && screen_y_low >= u_y_low
@@ -879,8 +927,8 @@ impl DriftWm {
             return false;
         };
         let reveal = minimal_reveal_camera(&frame, camera, zoom, self.get_usable_area(), 0.0);
-        (reveal.x - camera.x).abs() * zoom <= IN_VIEW_NOISE
-            && (reveal.y - camera.y).abs() * zoom <= IN_VIEW_NOISE
+        (reveal.x - camera.x).abs() * zoom <= in_view_noise(camera.x, zoom)
+            && (reveal.y - camera.y).abs() * zoom <= in_view_noise(camera.y, zoom)
     }
 
     /// Does the window's snap rect intersect `output`'s usable area at that
@@ -1113,5 +1161,30 @@ impl DriftWm {
             && !self.is_pinned(window)
             && !self.is_window_fullscreen(window)
             && !self.hidden_by_deferred_adopt(window)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IN_VIEW_NOISE, in_view_noise};
+
+    #[test]
+    fn in_view_noise_is_the_floor_anywhere_in_range() {
+        for camera in [0.0, -12345.678, 1.05e9, -1.05e9, 2.1e9] {
+            for zoom in [1.0, 0.5, 0.001] {
+                assert_eq!(
+                    in_view_noise(camera, zoom),
+                    IN_VIEW_NOISE,
+                    "{camera} at {zoom}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn in_view_noise_far_out_is_a_few_grid_steps_on_screen() {
+        // The grid is 16 canvas px between 2^56 and 2^57.
+        assert_eq!(in_view_noise(1e17, 1.0), 64.0);
+        assert_eq!(in_view_noise(-1e17, 0.5), 32.0);
     }
 }

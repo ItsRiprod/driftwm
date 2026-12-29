@@ -10,11 +10,8 @@ fn window_far_away(f: &mut Fixture, app_id: &str, size: (u16, u16)) -> Window {
     map_window(f, id, app_id, size);
     let window = window_by_app_id(f, app_id).unwrap();
     give_ssd(f, &window);
-    f.state().map_window(
-        StageWindow::Client(window.clone()),
-        Point::from((4000, 3000)),
-        false,
-    );
+    f.state()
+        .map_window(StageWindow::Client(window.clone()), (4000, 3000), false);
     window
 }
 

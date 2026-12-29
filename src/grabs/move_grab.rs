@@ -16,14 +16,14 @@ use smithay::{
 use crate::state::{
     ClusterMember, DriftWm, StageWindow, edge_pan_velocity, output_logical_size, output_state,
 };
-use driftwm::canvas::{CanvasPos, ScreenPos, canvas_to_screen, screen_to_canvas};
+use driftwm::canvas::{CanvasLoc, CanvasPos, ScreenPos, canvas_to_screen, screen_to_canvas};
 use driftwm::layout::snap::SnapState;
 
 /// Convert a drag snapshot's `StageWindow` members into the `Send`-safe handles
 /// a grab holds across ticks.
 fn to_cluster_members(
-    members: Vec<(StageWindow, Point<i32, Logical>)>,
-) -> Vec<(ClusterMember, Point<i32, Logical>)> {
+    members: Vec<(StageWindow, Point<f64, Logical>)>,
+) -> Vec<(ClusterMember, Point<f64, Logical>)> {
     members
         .into_iter()
         .map(|(w, offset)| (ClusterMember::from_element(&w), offset))
@@ -58,7 +58,7 @@ pub struct MoveGrab {
     /// / adopted by its relaunched app mid-drag) degrades the drag to a
     /// pass-through (see `motion`).
     target: ClusterMember,
-    initial_window_location: Point<i32, Logical>,
+    initial_window_location: CanvasLoc,
     snap: SnapState,
     /// Output this grab is pinned to (uses its camera/zoom throughout).
     output: Output,
@@ -69,13 +69,13 @@ pub struct MoveGrab {
     /// motion, snap, and cross-output teleport. Members may be suspended
     /// stand-ins; each is resolved to a live `StageWindow` per tick (a member
     /// closed mid-drag stops resolving and is skipped).
-    cluster_members: Vec<(ClusterMember, Point<i32, Logical>)>,
+    cluster_members: Vec<(ClusterMember, Point<f64, Logical>)>,
     /// Last integer canvas position the primary window was mapped to. Used to
     /// throttle blur cache invalidation: libinput delivers many motion events
     /// per render frame and most of them resolve to the same integer position
     /// (especially during snap holds), so bumping the blur generation
     /// unconditionally re-runs Kawase blur on every blurred window for nothing.
-    last_mapped_loc: Option<Point<i32, Logical>>,
+    last_mapped_loc: Option<CanvasLoc>,
     /// `Some` ⟹ this drag moves a screen-pinned window. The value is the
     /// fixed screen-space offset from the cursor to the window's top-left,
     /// captured at grab start. The window tracks `cursor_screen + offset`,
@@ -88,9 +88,9 @@ impl MoveGrab {
     pub fn new(
         start_data: GrabStartData<DriftWm>,
         target: impl Into<ClusterMember>,
-        initial_window_location: Point<i32, Logical>,
+        initial_window_location: CanvasLoc,
         output: Output,
-        cluster_members: Vec<(StageWindow, Point<i32, Logical>)>,
+        cluster_members: Vec<(StageWindow, Point<f64, Logical>)>,
     ) -> Self {
         Self {
             start_canvas: start_data.location,
@@ -108,55 +108,13 @@ impl MoveGrab {
         }
     }
 
-    /// Touch-initiated move. `slots` is the number of fingers already down at
-    /// grab start. Cluster members may be supplied for a hold-extended cluster
-    /// move (the touch analogue of `Shift`-drag); pass an empty
-    /// `cluster_members` for a single-window move. For a pin, use
-    /// [`Self::new_pinned_touch`].
-    pub fn new_touch(
-        touch_start: TouchGrabStartData<DriftWm>,
-        target: impl Into<ClusterMember>,
-        initial_window_location: Point<i32, Logical>,
-        output: Output,
-        slots: usize,
-        cluster_members: Vec<(StageWindow, Point<i32, Logical>)>,
-    ) -> Self {
-        let start_data = GrabStartData {
-            focus: None,
-            button: 0,
-            location: touch_start.location,
-        };
+    /// The same move driven by a finger. `slots` is the number of fingers
+    /// already down at grab start.
+    pub fn on_touch(self, touch_start: TouchGrabStartData<DriftWm>, slots: usize) -> Self {
         Self {
             touch_start: Some(touch_start),
             touch_slots: slots,
-            ..Self::new(
-                start_data,
-                target,
-                initial_window_location,
-                output,
-                cluster_members,
-            )
-        }
-    }
-
-    /// Touch move grab for a screen-pinned window (see [`Self::new_pinned`]).
-    pub fn new_pinned_touch(
-        touch_start: TouchGrabStartData<DriftWm>,
-        target: impl Into<ClusterMember>,
-        output: Output,
-        grab_offset: Point<f64, Logical>,
-        slots: usize,
-    ) -> Self {
-        Self {
-            pinned_grab_offset: Some(grab_offset),
-            ..Self::new_touch(
-                touch_start,
-                target,
-                Point::from((0, 0)),
-                output,
-                slots,
-                Vec::new(),
-            )
+            ..self
         }
     }
 
@@ -170,7 +128,7 @@ impl MoveGrab {
     ) -> Self {
         Self {
             pinned_grab_offset: Some(grab_offset),
-            ..Self::new(start_data, target, Point::from((0, 0)), output, Vec::new())
+            ..Self::new(start_data, target, CanvasLoc::default(), output, Vec::new())
         }
     }
 
@@ -319,10 +277,7 @@ impl PointerGrab<DriftWm> for MoveGrab {
             // event.location is already in the new output's canvas space.
             // Canvas-space offset between cursor and window corner is
             // zoom-independent — canvas coords are the source of truth.
-            let canvas_offset: Point<f64, Logical> = Point::from((
-                self.initial_window_location.x as f64 - self.start_canvas.x,
-                self.initial_window_location.y as f64 - self.start_canvas.y,
-            ));
+            let canvas_offset = self.initial_window_location.to_f64() - self.start_canvas;
 
             let entry_edge = Self::entry_edge(&self.output, &new_output);
 
@@ -330,10 +285,7 @@ impl PointerGrab<DriftWm> for MoveGrab {
             data.clear_edge_pan(&self.output);
 
             self.start_canvas = event.location;
-            self.initial_window_location = Point::from((
-                (event.location.x + canvas_offset.x) as i32,
-                (event.location.y + canvas_offset.y) as i32,
-            ));
+            self.initial_window_location = CanvasLoc::truncated(event.location + canvas_offset);
             self.output = new_output;
             self.snap = SnapState::default();
             self.inhibited_edge = Some(entry_edge);
@@ -342,26 +294,30 @@ impl PointerGrab<DriftWm> for MoveGrab {
             // members first so the primary's `map_window` below lands last
             // in its z-bucket and stays on top of its own cluster.
             // Offsets are canvas-global, so no recomputation — each member
-            // simply re-applies at new_primary_pos + offset.
-            for (member, offset) in self.resolved_members(data) {
-                let member_pos = self.initial_window_location + offset;
+            // simply re-applies at new_primary_pos + offset. Only the mapped
+            // spot is fenced: the start the drag measures from stays under the
+            // cursor, so the window catches up with it once back inside.
+            let members = self.resolved_members(data);
+            let mapped = data.fenced_drag(&element, &members, self.initial_window_location);
+            for (member, offset) in members {
+                let member_pos = mapped.moved_by(offset);
                 crate::grabs::drag_map_window(data, member, member_pos);
             }
-            crate::grabs::drag_map_window(data, element.clone(), self.initial_window_location);
+            crate::grabs::drag_map_window(data, element.clone(), mapped);
 
             // Output crossing always invalidates blur (different camera/zoom,
             // different background sample region).
             data.render.blur_geometry_generation += 1;
-            self.last_mapped_loc = Some(self.initial_window_location);
+            self.last_mapped_loc = Some(mapped);
 
             handle.motion(data, None, event);
             return;
         }
 
         // Normal case — event.location is in self.output's canvas space.
-        self.apply_move(data, &element, event.location);
+        let edge_panning = self.update_edge_pan(data, event.location);
+        self.apply_move(data, &element, event.location, edge_panning);
         handle.motion(data, None, event);
-        self.update_edge_pan(data, event.location);
     }
 
     fn button(
@@ -373,28 +329,13 @@ impl PointerGrab<DriftWm> for MoveGrab {
         handle.button(data, event);
         if handle.current_pressed().is_empty() {
             data.clear_edge_pan(&self.output);
-            // Refresh the primary's and every resolved member's stable snap rect
-            // so a later close can reconstruct the cluster. No-op for a stand-in
-            // primary/member (`refresh_stable_snap_rect` early-returns without a
-            // surface to key), so this stays one shared path across both arms.
-            if let Some(element) = self.target.resolve(&data.stage) {
-                data.refresh_stable_snap_rect(&element);
-            }
-            for (member, _) in self.resolved_members(data) {
-                data.refresh_stable_snap_rect(&member);
-            }
             handle.unset_grab(self, data, event.serial, event.time, true);
         }
     }
 
     fn unset(&mut self, data: &mut DriftWm) {
         data.clear_edge_pan(&self.output);
-        // Both arms armed `interactive_move` at grab install (guarding relaunch
-        // adoption and animation starts); balance it here.
-        data.disarm_interactive_move(&self.target);
-        // A settled position (including a cross-output teleport) is durable —
-        // persist it on the session-store debounce, live or stand-in alike.
-        data.session_store_mark_dirty();
+        self.finish(data);
         // A pick-mode promote is the only move that sets grab_cursor (title-bar
         // / alt+drag / gesture / pinned moves never do, and resize grabs can't
         // be concurrent), so this restores only that case. A plain clear rather
@@ -408,6 +349,24 @@ impl PointerGrab<DriftWm> for MoveGrab {
 }
 
 impl MoveGrab {
+    /// The move is over, however it ended: cache the snap rects of the window
+    /// and its members where it left them, so a later close can reconstruct the
+    /// cluster.
+    fn finish(&self, data: &mut DriftWm) {
+        if let Some(element) = self.target.resolve(&data.stage) {
+            data.cache_moved_snap_rect(&element);
+        }
+        for (member, _) in self.resolved_members(data) {
+            data.cache_moved_snap_rect(&member);
+        }
+        // Armed at grab install (guarding relaunch adoption and animation
+        // starts); balance it here.
+        data.disarm_interactive_move(&self.target);
+        // A settled position (including a cross-output teleport) is durable —
+        // persist it on the session-store debounce, live or stand-in alike.
+        data.session_store_mark_dirty();
+    }
+
     /// Screen-pinned move: track the cursor/finger at canvas-space `location`
     /// with a fixed screen-space offset onto `output`. No snap / cluster /
     /// edge-pan. The pointer path passes the cursor's output (free
@@ -454,9 +413,9 @@ impl MoveGrab {
                 },
             );
         }
-        let canvas = screen_to_canvas(ScreenPos(new_screen_pos.to_f64()), camera, zoom)
-            .0
-            .to_i32_round();
+        let canvas = CanvasLoc::rounded(
+            screen_to_canvas(ScreenPos(new_screen_pos.to_f64()), camera, zoom).0,
+        );
         data.map_window(element.clone(), canvas, false);
         if self.last_mapped_loc != Some(canvas) {
             data.render.blur_geometry_generation += 1;
@@ -466,7 +425,7 @@ impl MoveGrab {
 
     /// Live `(StageWindow, offset)` pairs for the cluster members that still
     /// resolve — members closed mid-drag drop out.
-    fn resolved_members(&self, data: &DriftWm) -> Vec<(StageWindow, Point<i32, Logical>)> {
+    fn resolved_members(&self, data: &DriftWm) -> Vec<(StageWindow, Point<f64, Logical>)> {
         self.cluster_members
             .iter()
             .filter_map(|(m, off)| m.resolve(&data.stage).map(|sw| (sw, *off)))
@@ -474,26 +433,30 @@ impl MoveGrab {
     }
 
     /// Reposition the primary `element` (and any cluster members) to follow the
-    /// cursor/finger at canvas-space `location`, applying magnetic snap. Shared
-    /// by the pointer and touch move paths; the caller passes the element
-    /// resolved for this tick.
+    /// cursor/finger at canvas-space `location`, applying magnetic snap unless
+    /// `edge_panning`. Shared by the pointer and touch move paths; the caller
+    /// passes the element resolved for this tick.
     fn apply_move(
         &mut self,
         data: &mut DriftWm,
         element: &StageWindow,
         location: Point<f64, Logical>,
+        edge_panning: bool,
     ) {
         let delta = location - self.start_canvas;
-        let natural = Point::from((
-            self.initial_window_location.x as f64 + delta.x,
-            self.initial_window_location.y as f64 + delta.y,
-        ));
+        let natural = self.initial_window_location.to_f64() + delta;
 
         // Resolve members to live elements once (mid-drag closes drop out), and
         // exclude them from the primary's snap targets so it doesn't snap onto
         // its own cluster.
         let members = self.resolved_members(data);
-        let snapped = if data.config.snap_enabled {
+        let snapped = if edge_panning {
+            // Windows slide past the held one while the view pans; a snap would
+            // tear it from under the pointer. Reset so snapping resumes cleanly
+            // on leaving the zone.
+            self.snap = SnapState::default();
+            natural
+        } else if data.config.snap_enabled {
             #[allow(clippy::mutable_key_type)]
             let excludes: HashSet<StageWindow> = members.iter().map(|(w, _)| w.clone()).collect();
             let zoom = output_state(&self.output).zoom;
@@ -503,8 +466,10 @@ impl MoveGrab {
         };
 
         // Truncate, not round, so a client and a stand-in drag — which share
-        // `snap_move_location` — land on the same integer pixel.
-        let new_loc = Point::from((snapped.x as i32, snapped.y as i32));
+        // `snap_move_location` — land on the same integer pixel. The fence comes
+        // last: a snap stays engaged until the pointer breaks it, so fencing the
+        // natural position would leave the snapped one unbounded.
+        let new_loc = data.fenced_drag(element, &members, CanvasLoc::truncated(snapped));
 
         // The stage re-inserts a mapped element at the end of its z-index bucket
         // even with `activate: false`. Map members FIRST so the primary's
@@ -513,7 +478,7 @@ impl MoveGrab {
         // today they keep their original z relative to everything else,
         // which may surprise users whose members get hidden by outsiders.
         for (member, offset) in members {
-            let member_pos = new_loc + offset;
+            let member_pos = new_loc.moved_by(offset);
             crate::grabs::drag_map_window(data, member, member_pos);
         }
         crate::grabs::drag_map_window(data, element.clone(), new_loc);
@@ -529,43 +494,43 @@ impl MoveGrab {
     }
 
     /// Update edge auto-pan velocity from the cursor/finger screen position.
-    fn update_edge_pan(&mut self, data: &mut DriftWm, location: Point<f64, Logical>) {
+    /// Returns whether it armed a velocity that is not zero.
+    fn update_edge_pan(&mut self, data: &mut DriftWm, location: Point<f64, Logical>) -> bool {
         let (camera, zoom) = {
             let os = output_state(&self.output);
             (os.camera, os.zoom)
         };
         let screen_pos = canvas_to_screen(CanvasPos(location), camera, zoom).0;
-        let output_size = Some(output_logical_size(&self.output));
+        let size = output_logical_size(&self.output);
 
-        if let Some(size) = output_size {
-            let cfg = &data.config;
-            let velocity = edge_pan_velocity(
+        let cfg = &data.config;
+        let velocity = edge_pan_velocity(
+            screen_pos,
+            Rectangle::from_size(size.to_f64()),
+            cfg.edge_zone,
+            cfg.edge_pan_min,
+            cfg.edge_pan_max,
+        );
+
+        let effective_velocity = if let Some(edge) = self.inhibited_edge {
+            if Self::should_clear_inhibition(
+                edge,
                 screen_pos,
-                Rectangle::from_size(size.to_f64()),
+                size.w as f64,
+                size.h as f64,
                 cfg.edge_zone,
-                cfg.edge_pan_min,
-                cfg.edge_pan_max,
-            );
-
-            let effective_velocity = if let Some(edge) = self.inhibited_edge {
-                if Self::should_clear_inhibition(
-                    edge,
-                    screen_pos,
-                    size.w as f64,
-                    size.h as f64,
-                    cfg.edge_zone,
-                ) {
-                    self.inhibited_edge = None;
-                    velocity
-                } else {
-                    Self::suppress_inhibited_edge(edge, velocity)
-                }
-            } else {
+            ) {
+                self.inhibited_edge = None;
                 velocity
-            };
+            } else {
+                Self::suppress_inhibited_edge(edge, velocity)
+            }
+        } else {
+            velocity
+        };
 
-            data.update_edge_pan_request(&self.output, effective_velocity, screen_pos);
-        }
+        data.update_edge_pan_request(&self.output, effective_velocity, screen_pos);
+        effective_velocity.is_some_and(|v| v.x != 0.0 || v.y != 0.0)
     }
 }
 
@@ -597,12 +562,6 @@ impl TouchGrab<DriftWm> for MoveGrab {
             // Stop edge-panning now that the controlling finger lifted.
             data.clear_edge_pan(&self.output);
             data.touch_state.edge_pan = None;
-            if let Some(element) = self.target.resolve(&data.stage) {
-                data.refresh_stable_snap_rect(&element);
-            }
-            for (member, _) in self.resolved_members(data) {
-                data.refresh_stable_snap_rect(&member);
-            }
         }
         if self.touch_slots == 0 {
             handle.unset_grab(self, data);
@@ -635,12 +594,12 @@ impl TouchGrab<DriftWm> for MoveGrab {
             handle.motion(data, None, event);
             return;
         }
-        self.apply_move(data, &element, event.location);
-        handle.motion(data, None, event);
         // Drag the window to a screen edge and the canvas scrolls under it. The
         // animation loop re-drives this grab from the recorded finger position
         // as the camera pans (there's no pointer to warp on touch).
-        self.update_edge_pan(data, event.location);
+        let edge_panning = self.update_edge_pan(data, event.location);
+        self.apply_move(data, &element, event.location, edge_panning);
+        handle.motion(data, None, event);
         let (camera, zoom) = {
             let os = output_state(&self.output);
             (os.camera, os.zoom)
@@ -692,8 +651,6 @@ impl TouchGrab<DriftWm> for MoveGrab {
     fn unset(&mut self, data: &mut DriftWm) {
         data.clear_edge_pan(&self.output);
         data.touch_state.edge_pan = None;
-        data.disarm_interactive_move(&self.target);
-        // A settled touch move is durable exactly like a pointer one.
-        data.session_store_mark_dirty();
+        self.finish(data);
     }
 }

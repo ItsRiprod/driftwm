@@ -27,7 +27,9 @@ use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size};
 
 use super::bridge::GlesBridge;
 use super::elements::PixelSnapRescaleElement;
-use super::{DriftRenderer, OutputRenderElements, WindowRenderAnimation, WindowTransformElement};
+use super::{
+    DriftRenderer, Nudged, OutputRenderElements, WindowRenderAnimation, WindowTransformElement,
+};
 use crate::driftly::annotations::editor::{Fit, Look, TextKind, Texts, Typeset, dimmed};
 use crate::driftly::annotations::menu::{MENU_ID, MenuState};
 use crate::driftly::annotations::text::Labels;
@@ -281,7 +283,7 @@ impl<R: DriftRenderer> Painter<'_, R> {
         ));
         self.target.push(match placement.animation {
             Some(animation) => OutputRenderElements::AnimatedChrome(WindowTransformElement::new(
-                element,
+                Nudged::new(element),
                 animation.origin,
                 animation.offset,
                 animation.scale,

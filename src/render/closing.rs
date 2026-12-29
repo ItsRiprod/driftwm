@@ -18,6 +18,7 @@ use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 use smithay::wayland::compositor::{TraversalAction, with_surface_tree_downward};
 
+use driftwm::canvas::{CanvasLoc, round_loc_and_size};
 use driftwm::stage::ElementId;
 
 use crate::state::SuspendedWindow;
@@ -311,6 +312,13 @@ pub(crate) struct ResizeCrossfade {
     progress: f64,
 }
 
+#[cfg(test)]
+impl ResizeCrossfade {
+    pub(crate) fn texels(&self) -> Size<i32, Physical> {
+        self.texels
+    }
+}
+
 impl ResizeCrossfade {
     pub fn tick(&mut self, frame_factor: f64) {
         self.progress += (1.0 - self.progress) * frame_factor;
@@ -386,7 +394,10 @@ pub(crate) fn resize_crossfade(
         // Nothing to clip: `flatten`'s second pass would copy the first at full
         // size for no effect, so bake straight into the geometry rect instead and
         // spare a 4K-sized offscreen (a bare fullscreen bake is the common case).
-        None => bake_content(renderer, pixels, geometry, flatten_scale)?,
+        None => {
+            let max = max_texture_size(renderer).unwrap_or(i32::MAX);
+            bake_content(renderer, pixels, geometry, flatten_scale, max)?
+        }
         Some(clip) => {
             let chrome = CloseChrome {
                 geometry,
@@ -399,8 +410,14 @@ pub(crate) fn resize_crossfade(
                 shadow_shader: None,
                 bar: None,
             };
-            let (buffer, _bounds, texels) =
-                flatten(renderer, pixels, flatten_scale, Some(&chrome))?;
+            // Drawn stretched over the geometry rect, so baked from its corner.
+            let (buffer, _bounds, texels) = flatten(
+                renderer,
+                pixels,
+                Point::default() - geometry.loc,
+                flatten_scale,
+                Some(&chrome),
+            )?;
             (buffer, texels)
         }
     };
@@ -425,7 +442,7 @@ pub(crate) struct ClosingSnapshot {
     canvas_rect: Rectangle<f64, Logical>,
     /// `Some((output, screen_rect))` for pinned/fullscreen closes, which render
     /// only on their home output under zoom 1.
-    pinned: Option<(String, Rectangle<i32, Logical>)>,
+    pinned: Option<(String, Rectangle<f64, Logical>)>,
     /// Fade in place at scale 1 (the close→stand-in conversion crossfade).
     alpha_only: bool,
     /// Shrink amplitude for a normal close (`effects.animation_scale`).
@@ -471,21 +488,23 @@ pub(crate) struct CloseChrome<'a> {
     pub border_color: [u8; 4],
     pub focused: bool,
     pub shadow_shader: Option<&'a GlesPixelProgram>,
-    /// The still-alive SSD title-bar buffer and its surface-local rect.
-    pub bar: Option<(&'a MemoryRenderBuffer, Rectangle<f64, Logical>)>,
+    /// The still-alive SSD title-bar buffer and the bar's height, its band
+    /// ending at the geometry's top.
+    pub bar: Option<(&'a MemoryRenderBuffer, i32)>,
 }
 
-/// Draw one element into the offscreen currently bound to `frame`, clipped to
-/// `phys_size`. Damage is the element's own rect, element-local.
+/// Draw one element into the offscreen currently bound to `frame`, which covers
+/// `target` of the element's px. Damage is the element's own rect, element-local.
 fn bake_draw(
     frame: &mut smithay::backend::renderer::gles::GlesFrame<'_, '_>,
     element: &dyn RenderElement<GlesRenderer>,
     scale: Scale<f64>,
-    phys_size: Size<i32, Physical>,
+    target: Rectangle<i32, Physical>,
 ) {
     let src = element.src();
-    let dst = element.geometry(scale);
-    let Some(mut local) = Rectangle::from_size(phys_size).intersection(dst) else {
+    let mut dst = element.geometry(scale);
+    dst.loc -= target.loc;
+    let Some(mut local) = Rectangle::from_size(target.size).intersection(dst) else {
         return;
     };
     local.loc -= dst.loc;
@@ -509,16 +528,48 @@ fn phys_size_of(bounds: Rectangle<f64, Logical>, flatten_scale: f64) -> Size<i32
     ))
 }
 
+/// The widest texture side the renderer allocates. smithay has no accessor for
+/// it, and an offscreen past it is created without complaint and only fails at
+/// bind, which would drop the bake. `None` when the query fails.
+pub(crate) fn max_texture_size(renderer: &mut GlesRenderer) -> Option<i32> {
+    use smithay::backend::renderer::gles::ffi;
+    renderer
+        .with_context(|gl| unsafe {
+            let mut size = 0;
+            gl.GetIntegerv(ffi::MAX_TEXTURE_SIZE, &mut size);
+            size
+        })
+        .ok()
+        .filter(|&size| size > 0)
+}
+
+/// `flatten_scale`, lowered just enough that `size` baked at it fits a texture
+/// of `max` texels a side: a softer picture beats a bake that cannot allocate.
+fn fitting_scale(size: Size<f64, Logical>, flatten_scale: f64, max: i32) -> f64 {
+    let side = size.w.max(size.h);
+    let max = f64::from(max);
+    if (side * flatten_scale).ceil() <= max {
+        return flatten_scale;
+    }
+    let mut fitted = max / side;
+    while (side * fitted).ceil() > max {
+        fitted = fitted.next_down();
+    }
+    fitted
+}
+
 /// Rasterize the captured content textures into one offscreen covering exactly
-/// `bounds` (surface-origin-local). Surfaces overhanging `bounds` are cropped by
-/// the framebuffer, which is how the live corner clip discards a CSD client's
-/// own shadow outside geometry.
+/// `bounds` (surface-origin-local), at most `max_texture` texels a side.
+/// Surfaces overhanging `bounds` are cropped by the framebuffer, which is how
+/// the live corner clip discards a CSD client's own shadow outside geometry.
 fn bake_content(
     renderer: &mut GlesRenderer,
     pixels: &ClosePixels,
     bounds: Rectangle<f64, Logical>,
     flatten_scale: f64,
+    max_texture: i32,
 ) -> Option<(TextureBuffer<GlesTexture>, Size<i32, Physical>)> {
+    let flatten_scale = fitting_scale(bounds.size, flatten_scale, max_texture);
     let scale = Scale::from(flatten_scale);
     let phys_size = phys_size_of(bounds, flatten_scale);
     if phys_size.w <= 0 || phys_size.h <= 0 {
@@ -545,7 +596,7 @@ fn bake_content(
                 Some(surface.dst),
                 Kind::Unspecified,
             );
-            bake_draw(&mut frame, &element, scale, phys_size);
+            bake_draw(&mut frame, &element, scale, Rectangle::from_size(phys_size));
         }
         if let Err(e) = frame.finish() {
             tracing::debug!("close snapshot dropped: baking its content failed: {e:?}");
@@ -559,60 +610,90 @@ fn bake_content(
 /// Rasterize the whole closing picture — shadow, border, corner-clipped content,
 /// SSD bar — into one offscreen texture. Returns the texture and its extent in
 /// surface-origin-local logical coords. Without `chrome` (fullscreen) this is
-/// just the content, matching the live bare pass-through.
+/// just the content, matching the live bare pass-through. `origin` is where the
+/// surface origin stands in the space the snapshot is drawn in.
 fn flatten(
     renderer: &mut GlesRenderer,
     pixels: &ClosePixels,
+    origin: Point<f64, Logical>,
     flatten_scale: f64,
     chrome: Option<&CloseChrome<'_>>,
 ) -> Option<Baked> {
-    let scale = Scale::from(flatten_scale);
+    let max = max_texture_size(renderer).unwrap_or(i32::MAX);
     let Some(chrome) = chrome else {
-        let (buffer, texels) = bake_content(renderer, pixels, pixels.bounds, flatten_scale)?;
+        let (buffer, texels) = bake_content(renderer, pixels, pixels.bounds, flatten_scale, max)?;
         return Some((buffer, pixels.bounds, texels));
     };
 
-    // Pass 1: content into a texture covering exactly the geometry rect, so the
-    // clip shader's buffer-UV → geometry mapping is the identity below.
-    let content_rect = chrome.geometry;
-    let (content_buffer, content_phys) =
-        bake_content(renderer, pixels, content_rect, flatten_scale)?;
-
-    // The body that casts the shadow and wears the border: content plus the SSD
-    // bar strip above it, exactly as the live path composes it.
-    let body = match chrome.bar {
-        Some((_, bar_rect)) => content_rect.merge(bar_rect),
-        None => content_rect,
+    // Every piece is built where the live frame drew it, rounded at the flatten
+    // scale: on the live frame's px when that is its output's scale. The
+    // offscreen starts on the px the snapshot's corner rounds to.
+    let content_rect = Rectangle::new(origin + chrome.geometry.loc, chrome.geometry.size);
+    let content_size = content_rect.size.to_i32_round();
+    let chrome_at = |scale: Scale<f64>| {
+        // The body that casts the shadow and wears the border: content plus the
+        // SSD bar strip above it, exactly as the live path composes it.
+        let body = match chrome.bar {
+            Some((_, bar_height)) => {
+                super::chrome::barred_inner(content_rect.loc, content_size, bar_height, scale)
+            }
+            None => content_rect,
+        };
+        let shadow_element = chrome.shadow_shader.map(|shader| {
+            shaders::bake_shadow_element(
+                shader,
+                body,
+                chrome.border_width,
+                chrome.corner_radius[2],
+                scale,
+            )
+        });
+        let border_element = chrome.border_shader.and_then(|shader| {
+            shaders::bake_border_element(
+                shader,
+                body,
+                chrome.corner_radius[2],
+                chrome.border_width,
+                chrome.border_color,
+                chrome.focused,
+                scale,
+            )
+        });
+        // Pass 2 bounds: everything the picture covers, out to the whole
+        // logical px the snapshot is drawn at.
+        let mut bounds = body;
+        if let Some((_, area)) = shadow_element {
+            bounds = bounds.merge(area.to_f64());
+        }
+        if let Some((_, area)) = border_element {
+            bounds = bounds.merge(area.to_f64());
+        }
+        (
+            shadow_element,
+            border_element,
+            bounds.to_i32_up::<i32>().to_f64(),
+        )
     };
-    let shadow_element = chrome.shadow_shader.map(|shader| {
-        shaders::bake_shadow_element(
-            shader,
-            body,
-            shaders::outer_corner_radius(chrome.corner_radius[2], chrome.border_width as f32),
-            scale,
-        )
-    });
-    let border_element = chrome.border_shader.and_then(|shader| {
-        shaders::bake_border_element(
-            shader,
-            body,
-            chrome.corner_radius[2],
-            chrome.border_width,
-            chrome.border_color,
-            chrome.focused,
-            scale,
-        )
-    });
+    // The border's reach grows a little as the scale drops, so fitting the
+    // bounds can take another round at the lowered scale.
+    let mut flatten_scale = flatten_scale;
+    let (shadow_element, border_element, bounds) = loop {
+        let parts = chrome_at(Scale::from(flatten_scale));
+        let fitted = fitting_scale(parts.2.size, flatten_scale, max);
+        if fitted == flatten_scale {
+            break parts;
+        }
+        flatten_scale = fitted;
+    };
+    let scale = Scale::from(flatten_scale);
 
-    // Pass 2 bounds: everything the picture covers.
-    let mut bounds = body;
-    if let Some((_, area)) = shadow_element {
-        bounds = bounds.merge(area.to_f64());
-    }
-    if let Some((_, area)) = border_element {
-        bounds = bounds.merge(area.to_f64());
-    }
-    let phys_size = phys_size_of(bounds, flatten_scale);
+    // Pass 1: content into a texture of the geometry rect's whole px. It lies
+    // inside `bounds`, so it fits at this scale too.
+    let (content_buffer, content_phys) =
+        bake_content(renderer, pixels, chrome.geometry, flatten_scale, max)?;
+
+    let bake_rect = super::elements::corner_round_rect(bounds.to_physical(scale), Scale::from(1.0));
+    let phys_size = bake_rect.size;
     if phys_size.w <= 0 || phys_size.h <= 0 {
         return None;
     }
@@ -621,76 +702,81 @@ fn flatten(
         Offscreen::<GlesTexture>::create_buffer(renderer, Fourcc::Abgr8888, buffer_size).ok()?;
 
     // Elements needing `renderer` are built before the frame borrows it. The
-    // content element is placed so its full extent lands on the geometry rect.
-    let content_offset = content_rect.loc - bounds.loc;
-    let content_element = TextureRenderElement::from_texture_buffer(
-        Point::<f64, Physical>::from((
-            content_offset.x * flatten_scale,
-            content_offset.y * flatten_scale,
-        )),
-        &content_buffer,
-        None,
-        Some(super::texel_src(content_phys)),
-        Some(content_phys.to_f64().to_logical(scale).to_i32_round()),
-        Kind::Unspecified,
+    // content is drawn one texel per px from its rounded corner, the px the clip
+    // below assumes, not where its own logical size would round to.
+    let content_dst = Rectangle::new(
+        content_rect.loc.to_physical_precise_round(scale),
+        content_phys,
     );
-    let bar_element = chrome.bar.and_then(|(buf, bar_rect)| {
-        let loc = bar_rect.loc - bounds.loc;
+    let content_element = TrimmedElement::from_element(
+        TextureRenderElement::from_texture_buffer(
+            content_dst.loc.to_f64(),
+            &content_buffer,
+            None,
+            Some(super::texel_src(content_phys)),
+            None,
+            Kind::Unspecified,
+        ),
+        content_dst,
+    );
+    let bar_element = chrome.bar.and_then(|(buf, bar_height)| {
+        // Placed and trimmed as the live bar, so the baked ring keeps its inner
+        // stroke.
+        let dst = super::chrome::title_bar_dst(
+            content_rect.loc.to_physical_precise_round(scale),
+            content_size.w,
+            bar_height,
+            scale,
+        );
         let elem = MemoryRenderBufferRenderElement::from_buffer(
             renderer,
-            Point::<f64, Physical>::from((loc.x * flatten_scale, loc.y * flatten_scale)),
+            dst.loc.to_f64(),
             buf,
             None,
             None,
-            Some(bar_rect.size.to_i32_round()),
+            None,
             Kind::Unspecified,
         )
         .ok()?;
-        // Same trim as the live bar, so the baked ring keeps its inner stroke.
-        let mut dst = painted_rect(Rectangle::new(loc, bar_rect.size), scale);
-        // The bar's bottom is the content's top, not a ring edge; smithay's own
-        // rounding of both lands on the same row.
-        dst.size.h = elem.geometry(scale).size.h;
         Some(TrimmedElement::from_element(elem, dst))
     });
     // Clamp radii like the live clip so a tiny window can't get corners wider
     // than half its side.
     let max_r = ((content_rect.size.w.min(content_rect.size.h) as f32) * 0.5).max(0.0);
     let clamped = chrome.corner_radius.map(|r| r.clamp(0.0, max_r));
-    let painted = painted_rect(Rectangle::from_size(content_rect.size), scale);
+    // The content texture covers the rounded-up extent, so the painted rect
+    // leaves the tie column outside the clip, as the live clip does.
+    let texels = content_phys.to_logical(1).to_buffer(1, Transform::Normal);
+    let clip = super::elements::clip_uniforms(
+        Rectangle::from_size(content_phys),
+        painted_rect(Rectangle::from_size(content_rect.size), scale),
+        1.0,
+        content_element.src(),
+        texels,
+        texels,
+        false,
+    );
     let clip_uniforms = vec![
         Uniform::new("aa_scale", flatten_scale as f32),
         Uniform::new(
             "geo_size",
             (
-                painted.size.w as f32 / flatten_scale as f32,
-                painted.size.h as f32 / flatten_scale as f32,
+                clip.clip.size.w as f32 / flatten_scale as f32,
+                clip.clip.size.h as f32 / flatten_scale as f32,
             ),
         ),
         Uniform::new(
             "corner_radius",
             (clamped[0], clamped[1], clamped[2], clamped[3]),
         ),
-        // A scale, not the identity: the content texture covers the rounded-up
-        // extent, so mapping the painted rect onto [0,1] leaves the tie column
-        // past 1.0 where the shader discards it, as the live clip does.
         Uniform::new(
             "input_to_geo",
             UniformValue::Matrix3x3 {
-                matrices: vec![[
-                    content_phys.w as f32 / painted.size.w.max(1) as f32,
-                    0.0,
-                    0.0,
-                    0.0,
-                    content_phys.h as f32 / painted.size.h.max(1) as f32,
-                    0.0,
-                    0.0,
-                    0.0,
-                    1.0,
-                ]],
+                matrices: vec![clip.input_to_geo],
                 transpose: false,
             },
         ),
+        Uniform::new("sample_bounds", clip.sample_bounds),
     ];
     {
         let mut target = renderer.bind(&mut texture).ok()?;
@@ -701,21 +787,21 @@ fn flatten(
         // Painter's order: shadow, border, content, bar (the reverse of the live
         // front-to-back element vec).
         if let Some((ref element, _)) = shadow_element {
-            bake_draw(&mut frame, element, scale, phys_size);
+            bake_draw(&mut frame, element, scale, bake_rect);
         }
         if let Some((ref element, _)) = border_element {
-            bake_draw(&mut frame, element, scale, phys_size);
+            bake_draw(&mut frame, element, scale, bake_rect);
         }
         match chrome.corner_clip {
             Some(clip) => {
                 frame.override_default_tex_program(clip.clone(), clip_uniforms);
-                bake_draw(&mut frame, &content_element, scale, phys_size);
+                bake_draw(&mut frame, &content_element, scale, bake_rect);
                 frame.clear_tex_program_override();
             }
-            None => bake_draw(&mut frame, &content_element, scale, phys_size),
+            None => bake_draw(&mut frame, &content_element, scale, bake_rect),
         }
         if let Some(ref element) = bar_element {
-            bake_draw(&mut frame, element, scale, phys_size);
+            bake_draw(&mut frame, element, scale, bake_rect);
         }
         if let Err(e) = frame.finish() {
             tracing::debug!("close snapshot dropped: flattening it failed: {e:?}");
@@ -723,21 +809,38 @@ fn flatten(
         }
     }
     let buffer = TextureBuffer::from_texture(renderer, texture, 1, Transform::Normal, None);
-    Some((buffer, bounds, phys_size))
+    // The bake's own px rect: worked out again from these logical values, its
+    // edges land next to whole px, never on a tie the draw could round away.
+    let baked = bake_rect.to_f64().to_logical(scale);
+    Some((
+        buffer,
+        Rectangle::new(baked.loc - origin, baked.size),
+        phys_size,
+    ))
 }
 
 /// Build a closing snapshot for a normal (canvas) window from captured pixels.
+/// `camera` is the view the window was last drawn under: the bake builds its
+/// pieces where that frame drew them, on its px when `flatten_scale` is that
+/// output's scale.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn snapshot_canvas(
     renderer: &mut GlesRenderer,
     pixels: &ClosePixels,
     window_origin: Point<f64, Logical>,
+    camera: Point<f64, Logical>,
     flatten_scale: f64,
     scale_amplitude: f64,
     alpha_only: bool,
     chrome: Option<&CloseChrome<'_>>,
 ) -> Option<ClosingSnapshot> {
-    let (buffer, bounds, texels) = flatten(renderer, pixels, flatten_scale.max(1.0), chrome)?;
+    let (buffer, bounds, texels) = flatten(
+        renderer,
+        pixels,
+        window_origin - camera,
+        flatten_scale.max(1.0),
+        chrome,
+    )?;
     let canvas_rect = Rectangle::new(window_origin + bounds.loc, bounds.size);
     Some(ClosingSnapshot {
         buffer,
@@ -763,12 +866,14 @@ pub(crate) fn snapshot_screen(
     alpha_only: bool,
     chrome: Option<&CloseChrome<'_>>,
 ) -> Option<ClosingSnapshot> {
-    let (buffer, bounds, texels) = flatten(renderer, pixels, flatten_scale.max(1.0), chrome)?;
-    let loc = Point::from((
-        screen_origin.x + bounds.loc.x.round() as i32,
-        screen_origin.y + bounds.loc.y.round() as i32,
-    ));
-    let screen_rect = Rectangle::new(loc, bounds.size.to_i32_round());
+    let (buffer, bounds, texels) = flatten(
+        renderer,
+        pixels,
+        screen_origin.to_f64(),
+        flatten_scale.max(1.0),
+        chrome,
+    )?;
+    let screen_rect = Rectangle::new(screen_origin.to_f64() + bounds.loc, bounds.size);
     Some(ClosingSnapshot {
         buffer,
         texels,
@@ -802,7 +907,7 @@ impl ClosingSnapshot {
                 if pin_output != output_name {
                     return None;
                 }
-                (screen_rect.loc.to_f64(), screen_rect.size.to_f64())
+                (screen_rect.loc, screen_rect.size)
             } else {
                 (
                     Point::from((
@@ -832,9 +937,15 @@ impl ClosingSnapshot {
             Some(screen_size.to_i32_round()),
             Kind::Unspecified,
         );
-        Some(OutputRenderElements::ClosingWindow(
+        // Placed by its edges rather than its corner and a whole logical size,
+        // so drawn where it was baked it covers exactly the bake's px.
+        let dst = super::elements::corner_round_rect(
+            Rectangle::new(loc_phys, size_phys),
+            Scale::from(1.0),
+        );
+        Some(OutputRenderElements::ClosingSnapshot(
             WindowTransformElement::new(
-                GlesBridge(texture),
+                TrimmedElement::from_element(GlesBridge(texture), dst),
                 center,
                 Point::default(),
                 Scale::from(close_scale),
@@ -847,7 +958,7 @@ impl ClosingSnapshot {
 pub(crate) fn render_snapshots_for_output<R: DriftRenderer>(
     snapshots: &[ClosingSnapshot],
     output_name: &str,
-    visible: Rectangle<i32, Logical>,
+    visible: Rectangle<f64, Logical>,
     camera: Point<f64, Logical>,
     zoom: f64,
     output_scale: f64,
@@ -856,7 +967,7 @@ pub(crate) fn render_snapshots_for_output<R: DriftRenderer>(
         .iter()
         .filter(|s| {
             s.pinned.as_ref().map_or_else(
-                || visible.overlaps(s.canvas_rect.to_i32_round()),
+                || visible.overlaps(round_loc_and_size(s.canvas_rect)),
                 |(o, _)| o == output_name,
             )
         })
@@ -869,7 +980,7 @@ pub(crate) fn render_snapshots_for_output<R: DriftRenderer>(
 /// `push_suspended_element` with a decreasing alpha, plus a shrink for a dismiss.
 pub(crate) struct StandInFade {
     pub suspended: Rc<SuspendedWindow>,
-    pub loc: Point<i32, Logical>,
+    pub loc: CanvasLoc,
     /// The stand-in's launching and focused states as displayed when the fade
     /// was created. Frozen because adoption ends the pending relaunch and moves
     /// focus off the stand-in: both feed the chrome cache keys, so resolving
@@ -1039,7 +1150,7 @@ mod standin_fade_tests {
                 driftwm::session::Origin::Explicit,
                 false,
             )),
-            loc: Point::from((0, 0)),
+            loc: CanvasLoc::from((0, 0)),
             launching: false,
             focused: false,
             shrink,
@@ -1072,5 +1183,44 @@ mod standin_fade_tests {
         assert_eq!(fade(0.95, 0.0).alpha(), 1.0);
         assert_eq!(fade(0.95, 1.0).alpha(), 0.0);
         assert!((fade(0.95, 0.3).alpha() - 0.91).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod fitting_scale_tests {
+    use super::*;
+
+    const MAX: i32 = 16384;
+
+    fn size(w: f64, h: f64) -> Size<f64, Logical> {
+        Size::from((w, h))
+    }
+
+    /// A bake that fits keeps its scale exactly, up to a side of exactly the
+    /// limit.
+    #[test]
+    fn a_bake_that_fits_keeps_its_scale() {
+        assert_eq!(fitting_scale(size(1000.0, 500.0), 2.0, MAX), 2.0);
+        assert_eq!(fitting_scale(size(500.0, 8192.0), 2.0, MAX), 2.0);
+        assert_eq!(fitting_scale(size(0.0, 0.0), 2.0, MAX), 2.0);
+    }
+
+    /// Past the limit on either side, the scale drops just enough to fit,
+    /// however the side divides.
+    #[test]
+    fn a_bake_past_the_limit_drops_its_scale_just_enough_to_fit() {
+        for side in [8193.0, 10_000.0, 12_345.678, 1e6] {
+            for (w, h) in [(side, 100.0), (100.0, side)] {
+                let scale = fitting_scale(size(w, h), 2.0, MAX);
+                assert!(
+                    (side * scale).ceil() <= f64::from(MAX),
+                    "{w}x{h}: {scale} fits"
+                );
+                assert!(
+                    side * scale > f64::from(MAX) * (1.0 - 1e-12),
+                    "{w}x{h}: {scale} fills the limit"
+                );
+            }
+        }
     }
 }

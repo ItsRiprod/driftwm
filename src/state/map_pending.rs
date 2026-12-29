@@ -10,7 +10,7 @@ use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, SERIAL_COUNTER, Size};
+use smithay::utils::{Logical, Point, SERIAL_COUNTER, Size};
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::shell::xdg::ToplevelSurface;
@@ -22,11 +22,15 @@ use driftwm::window_ext::{
 };
 
 use crate::decorations::{DecorationKey, WindowDecoration};
+use crate::grabs::SizeConstraints;
 use crate::state::{
-    AdoptOrigin, DriftWm, FocusTarget, NavZoom, StageWindow, SuspendedId, clamp_pin_frame,
-    output_logical_size, output_state,
+    AdoptOrigin, DriftWm, FocusIntent, FocusTarget, NavZoom, StageWindow, SuspendedId,
+    clamp_pin_frame, frame_loc_for_center, output_logical_size, output_state,
 };
 use crate::surface_tree::focus_belongs_to_toplevel;
+
+use super::fence::frame_of;
+use super::relaunch::RelaunchMatch;
 
 /// What a toplevel gathers before its placement pass. `pending_fit` /
 /// `pending_fullscreen` stay outside it: they keep queueing while a deferred
@@ -34,17 +38,22 @@ use crate::surface_tree::focus_belongs_to_toplevel;
 #[derive(Debug, Default)]
 pub struct MapPending {
     /// The focus at `new_toplevel` time — the live window or stand-in the user
-    /// was working with — which auto placement docks beside and
-    /// behind-fullscreen placement takes its output from. `None` when nothing
+    /// was working with — which auto placement docks beside. `None` when nothing
     /// was focused (e.g. empty canvas was clicked) or once the anchor's surface
-    /// has died.
+    /// has died, unless it was a young window leading its app, which leaves its
+    /// own anchor here instead.
     pub anchor: Option<StageWindow>,
     /// A `size` rule has configured its size, so the follow-up pass doesn't
     /// force it again.
     size_forced: bool,
     /// The suspended window this surface's relaunch token named, presented
-    /// before placement; consumed by the first sized pass.
+    /// before placement; consumed by the first sized pass. A pass that finds
+    /// the window opens in front of one names it here again for the next.
     pub adoption: Option<SuspendedId>,
+    /// Its minimum size was its maximum at some commit so far. Checked on every
+    /// commit: an X11 splash may say so at the first and take it back before
+    /// its first buffer.
+    fixed: bool,
 }
 
 impl MapPending {
@@ -71,7 +80,7 @@ enum Placement {
 /// Where the canvas arm spawns a window, and how it got there.
 struct CanvasSpawn {
     /// Content top-left.
-    pos: (i32, i32),
+    pos: driftwm::canvas::CanvasLoc,
     /// The cursor picked the spot.
     at_cursor: bool,
     /// Tucked beside a fullscreen window's saved home, off its viewport.
@@ -91,16 +100,28 @@ impl DriftWm {
         let is_fullscreen = self.stage.is_fullscreen(window);
         let is_fit = self.stage.is_fit(window);
 
+        let limits = SizeConstraints::for_window(window);
+        pending.fixed |= limits.min == limits.max && limits.min.w > 0 && limits.min.h > 0;
+
         // Asymmetric on purpose: a deferred adopt's `None` lets the arm chain
         // place the window, while `hidden_for_adopt` below keeps the arms that
         // establish a *membership* off — pinning it or sending it fullscreen for
         // the duration is exactly what the flush's carve-outs would then dismiss
         // the stand-in for.
-        let adopted_sid = if has_size {
-            self.claim_adoption_target(window, root, pending.adoption.take())
+        let relaunch = if has_size {
+            let fixed_at = pending.fixed.then_some(geo.size);
+            self.claim_adoption_target(window, root, pending.adoption.take(), fixed_at)
         } else {
             None
         };
+        let (adopted_sid, in_front_of) = match relaunch {
+            Some(RelaunchMatch::Adopt(sid)) => (Some(sid), None),
+            Some(RelaunchMatch::InFront(sid)) => (None, Some(sid)),
+            None => (None, None),
+        };
+        if in_front_of.is_some() {
+            pending.adoption = in_front_of;
+        }
         // Read off the deferral stash (`deferred_adoptions`) rather
         // than off the adoption above: a rule that forces a size
         // configures and runs this whole pass again on the follow-up
@@ -151,8 +172,8 @@ impl DriftWm {
             .and_then(|a| a.size)
             .filter(|_| !pending.size_forced);
 
-        // Capture preferred size once; later updated only on
-        // user resize-grab completion. Adoption sets its own
+        // Capture preferred size once; later updated only by
+        // resizes and fills. Adoption sets its own
         // restore size (the body rect). A size the rule forces this
         // pass replaces the one committed here, so the follow-up
         // commit at the rule size is the one captured.
@@ -166,11 +187,15 @@ impl DriftWm {
         let effective = self.mapping_decoration_mode(window, applied.as_ref());
         let chrome = self.mapping_chrome(root, &effective);
 
-        let may_focus = may_focus_on_map(applied.as_ref());
+        // In front of a stand-in it takes the keyboard only if the stand-in has
+        // it, as an adopting window does, whatever the rules say.
+        let mut may_focus = match in_front_of {
+            Some(sid) => self.window_focus == Some(FocusIntent::Suspended(sid)),
+            None => self.may_focus_on_map(window, applied.as_ref()),
+        };
+        let mut ended_fullscreen: Option<Output> = None;
 
         let placement = if let Some(sid) = adopted_sid {
-            // The body-size configure rides `send_map_configure` below.
-            self.adopt_relaunched(window, root, sid);
             // An adopted window keeps the stand-in's canvas rect;
             // drop any fullscreen/fit intent the client queued
             // before its first commit so it can't apply against the
@@ -178,6 +203,10 @@ impl DriftWm {
             // skipped for the adopted case too).
             self.pending_fullscreen.remove(root);
             self.pending_fit.remove(root);
+            // Its youth starts here, for the adopt to keep the slot in.
+            self.record_young_window(window, root, None, true);
+            // The body-size configure rides `send_map_configure` below.
+            self.adopt_relaunched(window, root, sid);
             Placement::Adopted
         } else if let Some((w, h)) = forced_size {
             // One-shot: when a rule forces a size, first commit
@@ -216,13 +245,36 @@ impl DriftWm {
             // Fullscreen / fit windows already sit at their final
             // location — skip positioning so bar-shifted
             // centering doesn't override that.
+
+            // Ended before the map: the exit maps its window, which would
+            // stack it over the dialog.
+            if !hidden_for_adopt
+                && applied
+                    .as_ref()
+                    .is_none_or(|a| a.position.is_none() && !a.is_widget())
+                && let Some((output, on_chain)) = self.fullscreen_hiding_dialog(window)
+            {
+                // A dialog of a hidden dialog: the keyboard on the app counts
+                // as on its parent.
+                may_focus |= on_chain && Self::rule_allows_focus_on_map(applied.as_ref());
+                self.end_fullscreen_for_dialog(&output, may_focus);
+                ended_fullscreen = Some(output);
+            }
+            let redirect = self.redirected_anchor(window, pending.anchor.as_ref());
             let spawn = self.canvas_spawn(
                 window,
                 applied.as_ref(),
+                in_front_of,
                 pending.anchor.as_ref(),
+                redirect.as_ref(),
                 geo.size,
                 chrome,
             );
+            // Its youth records the anchor it was redirected to: if it leads
+            // too, its app's next windows land the same way.
+            if let Some((anchor, _)) = redirect {
+                pending.anchor = Some(anchor);
+            }
             // Background-placed windows never activate: keep the
             // fullscreen window focused and on top. Activation rides
             // the batched configure below instead of a standalone hint.
@@ -230,7 +282,7 @@ impl DriftWm {
             // hint at its reveal instead — same shape as
             // `focus_on_open = false`.
             let activate = may_focus && !spawn.behind_fullscreen && !hidden_for_adopt;
-            self.map_window(window.clone(), spawn.pos.into(), false);
+            self.map_window(window.clone(), spawn.pos, false);
             if activate {
                 self.activate_riding_batch(window);
             }
@@ -287,7 +339,10 @@ impl DriftWm {
                 self.decorations
                     .insert(DecorationKey::Surface(root.id()), deco);
             }
-            if !matches!(placement, Placement::Adopted)
+            if in_front_of.is_some() && !may_focus {
+                self.pending_fullscreen.remove(root);
+                self.pending_fit.remove(root);
+            } else if !matches!(placement, Placement::Adopted)
                 && !hidden_for_adopt
                 && applied.as_ref().is_some_and(|a| a.fullscreen == Some(true))
             {
@@ -319,10 +374,18 @@ impl DriftWm {
                 // zoomed out and asked for reset).
                 let cursor_overview_rescue = at_cursor && reset && self.zoom() < 1.0 - 1e-9;
                 // Pinned windows have no canvas position to navigate the
-                // camera to.
-                if self.stage.is_pinned(window) || at_cursor && !cursor_overview_rescue || tiled {
+                // camera to; one in front of a stand-in leaves it alone, as an
+                // adoption does.
+                if self.stage.is_pinned(window)
+                    || in_front_of.is_some()
+                    || at_cursor && !cursor_overview_rescue
+                    || tiled
+                {
                     let serial = SERIAL_COUNTER.next_serial();
                     self.raise_and_focus(window, serial);
+                } else if let Some(output) = &ended_fullscreen {
+                    // Not always the active output.
+                    self.navigate_to_window_on(window, output, NavZoom::from_reset(reset));
                 } else {
                     self.navigate_to_window(window, NavZoom::from_reset(reset));
                 }
@@ -353,14 +416,28 @@ impl DriftWm {
 
                 self.apply_queued_geometry_request(root);
             }
+            if matches!(placement, Placement::Canvas(_)) {
+                self.record_young_window(window, root, pending.anchor.take(), false);
+            }
+            if let Some(sid) = in_front_of {
+                if !may_focus {
+                    self.stack_on_standin(window, sid);
+                }
+                self.open_front_window(window, sid);
+            } else if !matches!(placement, Placement::Adopted) && !hidden_for_adopt {
+                // One hidden for a deferred adopt may yet take a slot; its
+                // reveal tells.
+                self.window_placed_fresh(window);
+            }
         } else {
             self.map_pending.insert(root.clone(), pending);
         }
     }
 
     /// The stand-in a relaunched app's first sized commit adopts now, taking its
-    /// slot instead of being placed fresh. `stashed` is the token stash, which
-    /// the caller spends on that pass.
+    /// slot instead of being placed fresh, or opens in front of. `stashed` is
+    /// the token stash, which the caller spends on that pass; `fixed_at` the
+    /// size of a window that can't be resized.
     ///
     /// When a live grab drives the window or the stand-in, it queues a deferral
     /// instead and returns `None`: taking a stand-in the user is dragging would
@@ -372,13 +449,16 @@ impl DriftWm {
         window: &Window,
         root: &WlSurface,
         stashed: Option<SuspendedId>,
-    ) -> Option<SuspendedId> {
-        let sid = self.adoption_target(stashed, window)?;
-        if self.adopt_fights_a_grab(window, sid) {
+        fixed_at: Option<Size<i32, Logical>>,
+    ) -> Option<RelaunchMatch> {
+        let found = self.adoption_target(stashed, window, fixed_at)?;
+        if let RelaunchMatch::Adopt(sid) = found
+            && self.adopt_fights_a_grab(window, sid)
+        {
             self.defer_adoption(root, sid, AdoptOrigin::FirstCommit);
             return None;
         }
-        Some(sid)
+        Some(found)
     }
 
     /// Resolve `window`'s rules and store a match on its `root` surface. Also
@@ -418,7 +498,7 @@ impl DriftWm {
         &mut self,
         window: &Window,
         output: &Output,
-        rule_position: Option<(i32, i32)>,
+        rule_position: Option<(i64, i64)>,
         size: Size<i32, Logical>,
         chrome: Chrome,
         activate: bool,
@@ -441,13 +521,14 @@ impl DriftWm {
             let os = output_state(output);
             (os.camera, os.zoom)
         };
-        let canvas = driftwm::canvas::screen_to_canvas(
-            driftwm::canvas::ScreenPos(screen_pos.to_f64()),
-            camera,
-            zoom,
-        )
-        .0
-        .to_i32_round();
+        let canvas = driftwm::canvas::CanvasLoc::rounded(
+            driftwm::canvas::screen_to_canvas(
+                driftwm::canvas::ScreenPos(screen_pos.to_f64()),
+                camera,
+                zoom,
+            )
+            .0,
+        );
         self.map_window(window.clone(), canvas, false);
         if activate {
             self.activate_riding_batch(window);
@@ -462,39 +543,71 @@ impl DriftWm {
     }
 
     /// Where the canvas arm spawns a window: its rule `position`, else centered
-    /// on its parent, else beside a fullscreen window it would land on, else at
-    /// the cursor, auto-placed, or the center seed (per `window_placement`) —
-    /// only these last three cascaded off any window already there.
+    /// on its parent or on the stand-in it opens `in_front_of`, else beside a
+    /// fullscreen window it would land on, else at the cursor, auto-placed, or
+    /// the center seed (per `window_placement`) — only these last three cascaded
+    /// off any window already there. Auto placement tries the `redirect` anchor
+    /// first, past the young windows it carries, and falls back to `anchor`.
+    #[allow(clippy::too_many_arguments)]
     fn canvas_spawn(
         &self,
         window: &Window,
         rule: Option<&AppliedWindowRule>,
+        in_front_of: Option<SuspendedId>,
         anchor: Option<&StageWindow>,
+        redirect: Option<&(StageWindow, Vec<Window>)>,
         size: Size<i32, Logical>,
         chrome: Chrome,
     ) -> CanvasSpawn {
         let mut at_cursor = false;
         let mut behind_fullscreen = false;
+        let frame = frame_of(chrome, size);
         let pos = if let Some(rule) = rule
             && let Some((x, y)) = rule.position
         {
-            let p = driftwm::canvas::rule_to_content(x, y, size, chrome);
-            (p.x, p.y)
+            driftwm::canvas::rule_to_content(x, y, size, chrome)
         } else if let Some(parent_surface) = window.parent_surface()
             && let Some(parent_win) = self.window_for_surface(&parent_surface)
             && let Some(parent_loc) = self.stage.position_of(&parent_win)
         {
-            let parent_size = parent_win.geometry().size;
-            (
-                parent_loc.x + parent_size.w / 2 - size.w / 2,
-                parent_loc.y + parent_size.h / 2 - size.h / 2,
-            )
+            // A parent leaving fullscreen still commits the fullscreen size;
+            // the size it was sent is where it is going.
+            let parent_size = if self.pending_recenter.contains_key(&parent_surface.id())
+                || super::owes_a_configured_size(&parent_win)
+            {
+                super::configured_window_size(&parent_win)
+            } else {
+                parent_win.geometry().size
+            };
+            let pos = parent_loc
+                + Point::from((
+                    parent_size.w / 2 - size.w / 2,
+                    parent_size.h / 2 - size.h / 2,
+                ));
+            // A dialog opens on its window, even one left outside the canvas.
+            let parent_frame = frame_of(self.element_chrome(&parent_win), parent_size);
+            if self.frame_fits(parent_loc, parent_frame) {
+                self.fenced_new(pos, frame)
+            } else {
+                pos
+            }
+        } else if let Some(s) = in_front_of.and_then(|sid| self.find_suspended(sid)) {
+            let standin = StageWindow::Suspended(s);
+            let pos = frame_loc_for_center(self.nav_center(&standin), size, chrome.bar);
+            // Like a dialog, it follows a stand-in left outside the canvas.
+            let standin_loc = self.stage.position_of(&standin).unwrap_or_default();
+            let standin_frame = self.element_frame(&standin, standin.geometry().size);
+            if self.frame_fits(standin_loc, standin_frame) {
+                self.fenced_new(pos, frame)
+            } else {
+                pos
+            }
         } else {
             // Fullscreen takes precedence over the auto/cursor/
             // center placement handled here: a new window must
             // never land on top of a fullscreen window on its own
             // output.
-            let bg_pos = self.fullscreen_background_pos(window, anchor, size, chrome);
+            let bg_pos = self.fullscreen_background_pos(window, size, chrome);
             behind_fullscreen = bg_pos.is_some();
             let cursor_pos = if bg_pos.is_none()
                 && matches!(self.config.window_placement, WindowPlacement::Cursor)
@@ -509,7 +622,11 @@ impl DriftWm {
                 && cursor_pos.is_none()
                 && matches!(self.config.window_placement, WindowPlacement::Auto)
             {
-                self.auto_placement_pos(window, anchor, size, chrome)
+                redirect
+                    .and_then(|(to, young)| {
+                        self.place_adjacent_past(to, window, size, chrome, young)
+                    })
+                    .or_else(|| self.auto_placement_pos(window, anchor, size, chrome))
             } else {
                 None
             };
@@ -517,12 +634,16 @@ impl DriftWm {
                 .or(cursor_pos)
                 .or(auto_pos)
                 .unwrap_or_else(|| self.center_placement_pos(size, chrome));
+            // Inside before the cascade, which walks only through spots inside:
+            // fenced after it instead, a seed far out would land on the window
+            // the last one like it was pulled in onto.
+            let placed = self.fenced_new(placed, frame);
             if behind_fullscreen {
                 // Already anchored to the fullscreen window's
                 // saved home; cascade would only fight that.
                 placed
             } else {
-                self.cascade_position(placed, window)
+                self.cascade_position(placed, window, frame)
             }
         };
         CanvasSpawn {
@@ -577,12 +698,49 @@ fn send_map_configure(
     toplevel.send_configure();
 }
 
-/// Whether the rules let a window's map hand it the focus (its activation, the
-/// raise or camera flight onto it, the reveal of a deferred adopt); callers add
-/// vetoes of their own. A `focus_on_open = false` window still takes focus
-/// later through normal interaction (hover with focus-follows-mouse, or a
-/// click). A queued fullscreen or maximize, and an adopt into a focused
-/// stand-in's slot, take the focus regardless.
-pub(super) fn may_focus_on_map(rule: Option<&AppliedWindowRule>) -> bool {
-    rule.is_none_or(|r| !r.is_widget() && r.focus_on_open != Some(false))
+impl DriftWm {
+    /// Whether a window's map hands it the focus (its activation, the raise or
+    /// camera flight onto it, the reveal of a deferred adopt); callers add
+    /// vetoes of their own. Unfocused are: a widget, a `focus_on_open = false`
+    /// window, and a dialog whose parent is not the window the focus intent
+    /// names, so a dialog opened from a window nobody is working in doesn't pull
+    /// the keyboard away.
+    /// A queued fullscreen or maximize, and an adopt into a focused stand-in's
+    /// slot, take the focus regardless.
+    pub(super) fn may_focus_on_map(
+        &self,
+        window: &Window,
+        rule: Option<&AppliedWindowRule>,
+    ) -> bool {
+        Self::rule_allows_focus_on_map(rule) && !self.opens_beside_unfocused_parent(window)
+    }
+
+    /// The window rule's part of `may_focus_on_map`: a relaunch adoption is not
+    /// a dialog opening, so its reveal asks only this.
+    pub(super) fn rule_allows_focus_on_map(rule: Option<&AppliedWindowRule>) -> bool {
+        rule.is_none_or(|r| !r.is_widget() && r.focus_on_open != Some(false))
+    }
+
+    /// Only the direct parent counts, and one that no longer resolves to a
+    /// window leaves an ordinary window behind. Reads the focus intent so a
+    /// launcher holding the keyboard doesn't make the parent look unfocused.
+    /// A window the intent already names (a modal dialog raised through its
+    /// parent before it mapped) is not beside an unfocused parent.
+    fn opens_beside_unfocused_parent(&self, window: &Window) -> bool {
+        let Some(parent) = window
+            .parent_surface()
+            .filter(|p| self.window_for_surface(p).is_some())
+        else {
+            return false;
+        };
+        let intent = self.window_focus_surface();
+        if let Some(own) = window.toplevel().map(|t| t.wl_surface())
+            && intent.is_some_and(|t| focus_belongs_to_toplevel(&t.0, own))
+        {
+            return false;
+        }
+        !self
+            .window_focus_surface()
+            .is_some_and(|t| focus_belongs_to_toplevel(&t.0, &parent))
+    }
 }

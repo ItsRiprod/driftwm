@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::render::renderer::DriftRenderer;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::memory::{
@@ -16,15 +15,17 @@ use smithay::backend::renderer::element::memory::{
 };
 use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
+use driftwm::canvas::{CanvasLoc, CanvasRect};
 use driftwm::config::DecorationConfig;
 
-use crate::decorations::{DecorationKey, WindowDecoration};
+use crate::decorations::{DecorationKey, WindowDecoration, bounded_scale};
 use crate::render::PixelSnapRescaleElement;
 use crate::render::chrome::{
     DrawnChrome, WindowChrome, barred_inner, push_border_and_shadow, push_chrome, push_fill,
     push_title_bar,
 };
 use crate::render::elements::OutputRenderElements;
+use crate::render::renderer::DriftRenderer;
 use crate::state::{RenderCache, SuspendedWindow};
 
 /// Points → logical pixels (96 dpi), matching the title bar's font sizing.
@@ -35,6 +36,11 @@ const LABEL_SIDE_PAD: i32 = 24;
 /// smaller and quieter, so the name still reads first.
 const RELAUNCH_LINE_SIZE: f32 = 0.75;
 const RELAUNCH_LINE_ALPHA: f32 = 0.6;
+
+/// The name of a stand-in whose app is starting.
+pub(crate) fn launching_label(name: &str) -> String {
+    format!("{name} launching…")
+}
 
 /// What the relaunch line under the name says: the command's label, else its
 /// words. `None` when a click relaunches the bare `.desktop` entry.
@@ -96,14 +102,26 @@ fn text_line(
 /// `chrome` cell. `fonts_ready` is part of the key so a label built before the
 /// background font scan completes re-rasters with text once it lands, rather
 /// than keeping its empty launch-time text forever.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ensure_label(
     s: &SuspendedWindow,
     body: Size<i32, Logical>,
     scale: i32,
+    floor: i32,
+    texture_limit: i32,
     launching: bool,
     fonts_ready: bool,
     config: &DecorationConfig,
 ) {
+    // The label spans at most the padded body, in logical px, so it is bounded
+    // like a bar; worked out before the key so a bounded label is not redrawn
+    // each frame.
+    let scale = bounded_scale(
+        (body.w - 2 * LABEL_SIDE_PAD).max(1),
+        scale,
+        floor,
+        texture_limit,
+    );
     let key = (body.w, body.h, scale, launching, fonts_ready);
     let line_text = relaunch_line_text(s);
     {
@@ -114,7 +132,7 @@ pub(crate) fn ensure_label(
     }
 
     let text = if launching {
-        format!("{} launching…", s.identity.display_name)
+        launching_label(&s.identity.display_name)
     } else {
         s.identity.display_name.clone()
     };
@@ -187,46 +205,50 @@ pub(crate) fn ensure_label(
 pub(super) fn cull_rect(
     config: &DecorationConfig,
     s: &SuspendedWindow,
-    loc: Point<i32, Logical>,
-) -> Rectangle<i32, Logical> {
+    loc: CanvasLoc,
+) -> Rectangle<f64, Logical> {
     let reach = DrawnChrome {
         shadow: true,
         ..WindowChrome::stand_in(config, s.id).frame()
     };
-    reach.reach_around(Rectangle::new(loc, s.size.get()), config.title_bar_height)
+    reach.reach_around(
+        CanvasRect::new(loc, s.size.get()).to_f64(),
+        config.title_bar_height,
+    )
 }
 
 /// Emit the render elements for a suspended window into `target` (the
 /// non-widget canvas bucket). Takes the decorations and render caches as
 /// borrows disjoint from the stage, so the caller can keep its stage iterator
-/// alive.
+/// alive. Its label and bar are drawn at `canvas_scale`, lowered to fit
+/// `texture_limit` but never below `plain_scale`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_suspended_element<R: DriftRenderer>(
     renderer: &mut R,
     s: &Rc<SuspendedWindow>,
-    loc: Point<i32, Logical>,
+    render_loc: Point<f64, Logical>,
     focused: bool,
     launching: bool,
     alpha: f32,
     animation: Option<super::WindowRenderAnimation>,
     config: &DecorationConfig,
-    decoration_scale: i32,
+    canvas_scale: i32,
+    plain_scale: i32,
+    texture_limit: i32,
     decorations: &mut HashMap<DecorationKey, WindowDecoration>,
     render: &mut RenderCache,
-    camera: Point<f64, Logical>,
     zoom: f64,
     scale: Scale<f64>,
     target: &mut Vec<OutputRenderElements<R>>,
 ) {
+    let start = target.len();
     let size = s.size.get();
     // Every stand-in draws the same bar; a CSD-origin one already shrank its
     // body under it, so the outer footprint matches the window it replaced.
     let stand_in = WindowChrome::stand_in(config, s.id);
 
-    // Pre-zoom, output-relative logical origin (geometry loc is 0 for a
-    // suspended window, and they're never pinned/fullscreen).
-    let render_loc: Point<f64, Logical> =
-        Point::from((loc.x as f64 - camera.x, loc.y as f64 - camera.y));
+    // `render_loc` is the pre-zoom, output-relative logical origin (geometry
+    // loc is 0 for a suspended window, and they're never pinned/fullscreen).
     let loc_phys: Point<i32, Physical> = render_loc.to_physical_precise_round(scale);
     // `None` keeps the opaque fast path when fully drawn; the adoption crossfade
     // passes alpha < 1 so the departing stand-in fades over the live window.
@@ -238,7 +260,9 @@ pub(super) fn push_suspended_element<R: DriftRenderer>(
     ensure_label(
         s,
         size,
-        decoration_scale,
+        canvas_scale,
+        plain_scale,
+        texture_limit,
         launching,
         driftwm::text::fonts_ready(),
         config,
@@ -308,7 +332,9 @@ pub(super) fn push_suspended_element<R: DriftRenderer>(
         size.w,
         focused,
         false,
-        decoration_scale,
+        canvas_scale,
+        plain_scale,
+        texture_limit,
         "",
         stand_in.drawn().corner_radius,
         config,
@@ -336,5 +362,9 @@ pub(super) fn push_suspended_element<R: DriftRenderer>(
         scale,
         zoom,
         animation,
+    );
+    super::nudge_run(
+        &mut target[start..],
+        super::zoom_pixel_offset(render_loc, scale, zoom),
     );
 }

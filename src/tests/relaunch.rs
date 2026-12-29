@@ -10,7 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use driftwm::config::{Action, Config};
+use driftwm::config::{Action, BTN_LEFT, Config};
 use driftwm::desktop_entry::DesktopEntryCache;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::utils::{Point, Size};
@@ -22,11 +22,12 @@ use crate::ipc::protocol::{RelaunchCommandInfo, Reply, Request, Response, Window
 use crate::state::{ClusterResizeSnapshot, NavZoom, RelaunchCommand, StageWindow, SuspendedId};
 
 use super::client::ClientId;
+use super::input_backend::{FakeDevice, click, pointer_to};
 use super::real::TempDir;
 use super::{
-    Fixture, adopt_last_configure, client_sees_maximized, config, end_grab,
-    install_client_resize_grab, is_activated, keyboard_focus, map_window, motion, server_surface,
-    window_by_app_id,
+    Fixture, PositionOfI32, adopt_last_configure, client_sees_maximized, config, end_grab,
+    install_client_resize_grab, is_activated, keyboard_focus, map_window, motion, park_view,
+    pointer_focus, server_surface, window_by_app_id,
 };
 
 /// The live client window with `app_id`, if any. Unlike `window_by_app_id`, it
@@ -65,7 +66,7 @@ fn insert_suspended(
     size: (i32, i32),
 ) -> SuspendedId {
     f.state()
-        .insert_suspended_for_test(id, Point::from(pos), Size::from(size), app_id, app_id)
+        .insert_suspended_for_test(id, pos, Size::from(size), app_id, app_id)
 }
 
 /// First half of a client toplevel's map: create + set app_id + commit (no
@@ -200,7 +201,7 @@ fn token_adopt_pre_first_commit_preserves_slot_id_and_geometry() {
         "z-slot preserved"
     );
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((500, 500))),
         "seated at the suspended position"
     );
@@ -234,6 +235,7 @@ fn token_adopt_pre_first_commit_preserves_slot_id_and_geometry() {
         "z-slot survived the settle, not just the adopt"
     );
 
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
     client_close(&mut f, bg, &bg_surface);
 }
@@ -254,7 +256,7 @@ fn token_adopt_of_csd_stand_in_reassembles_full_geometry() {
     // A CSD-origin stand-in: body (600,400) at (500,500).
     let sid = f.state().insert_suspended_csd_for_test(
         1,
-        Point::from((500, 500)),
+        (500, 500),
         Size::from((600, 400)),
         "myapp",
         "myapp",
@@ -270,7 +272,7 @@ fn token_adopt_of_csd_stand_in_reassembles_full_geometry() {
     let adopted = window_by_app_id(&mut f, "myapp").expect("relaunched window adopted the slot");
     // Positioned a bar above the body; sized to the full window (body + bar).
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((500, 500 - bar))),
         "adopt seats the CSD window a bar above the stand-in body"
     );
@@ -283,6 +285,7 @@ fn token_adopt_of_csd_stand_in_reassembles_full_geometry() {
         "configured to the reassembled full size (body + bar)"
     );
 
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
 }
 
@@ -302,7 +305,7 @@ fn token_adopt_of_csd_stand_in_uses_bar_height_at_adopt_time() {
     // A CSD-origin stand-in: body (600,400) at (500,500).
     let sid = f.state().insert_suspended_csd_for_test(
         1,
-        Point::from((500, 500)),
+        (500, 500),
         Size::from((600, 400)),
         "myapp",
         "myapp",
@@ -321,7 +324,7 @@ fn token_adopt_of_csd_stand_in_uses_bar_height_at_adopt_time() {
     let adopted = window_by_app_id(&mut f, "myapp").expect("relaunched window adopted the slot");
     // Positioned/sized using the CURRENT bar (40), not the default (25).
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((500, 500 - 40))),
         "adopt used the bar height at adopt time"
     );
@@ -334,6 +337,7 @@ fn token_adopt_of_csd_stand_in_uses_bar_height_at_adopt_time() {
         "configured to body + the current bar height, not the default"
     );
 
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
 }
 
@@ -366,7 +370,7 @@ fn adopt_seeds_the_stable_rect_when_the_client_settles() {
     let neighbor = window_by_app_id(&mut f, "nb").unwrap();
     f.state().map_window(
         StageWindow::Client(neighbor.clone()),
-        Point::from((standin_rect.x_high as i32 + gap, 500)),
+        (standin_rect.x_high as i32 + gap, 500),
         true,
     );
     let nb_elem = StageWindow::Client(neighbor.clone());
@@ -425,6 +429,7 @@ fn adopt_seeds_the_stable_rect_when_the_client_settles() {
         "the adopted live window stayed in the cluster"
     );
 
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
 }
 
@@ -456,7 +461,7 @@ fn adopt_early_ack_straggler_keeps_the_slot_beside_a_neighbor() {
     let neighbor = window_by_app_id(&mut f, "nb").unwrap();
     f.state().map_window(
         StageWindow::Client(neighbor),
-        Point::from((standin_rect.x_high as i32 + gap, 500)),
+        (standin_rect.x_high as i32 + gap, 500),
         true,
     );
 
@@ -471,7 +476,7 @@ fn adopt_early_ack_straggler_keeps_the_slot_beside_a_neighbor() {
 
     let adopted = mapped_client(&mut f, "myapp").expect("adopted");
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((500, 500))),
         "precondition: the adopt seated the window in the stand-in's slot"
     );
@@ -487,7 +492,7 @@ fn adopt_early_ack_straggler_keeps_the_slot_beside_a_neighbor() {
     f.double_roundtrip(cid);
 
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((500, 500))),
         "a stale pre-adopt frame must not reflow the window out of the slot"
     );
@@ -501,7 +506,7 @@ fn adopt_early_ack_straggler_keeps_the_slot_beside_a_neighbor() {
     f.double_roundtrip(cid);
 
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((500, 500))),
         "the settled window keeps the slot"
     );
@@ -515,6 +520,7 @@ fn adopt_early_ack_straggler_keeps_the_slot_beside_a_neighbor() {
         "and paid it off with a rect the client has actually drawn"
     );
 
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
 }
 
@@ -548,7 +554,7 @@ fn adopt_early_ack_straggler_keeps_the_slot_without_a_neighbor() {
     f.double_roundtrip(cid);
 
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((500, 500))),
         "a lone adopted window rides out the straggler in its slot"
     );
@@ -560,7 +566,7 @@ fn adopt_early_ack_straggler_keeps_the_slot_without_a_neighbor() {
     f.double_roundtrip(cid);
 
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((500, 500))),
         "and settles there"
     );
@@ -574,6 +580,7 @@ fn adopt_early_ack_straggler_keeps_the_slot_without_a_neighbor() {
         "and paid it off with a rect the client has actually drawn"
     );
 
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
 }
 
@@ -605,6 +612,7 @@ fn an_adopt_that_never_settles_drops_its_owed_rect_on_close() {
         "precondition: the adopt left a rect owed"
     );
 
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
     assert_eq!(
         f.state().debug_counters()["pending_adopt_settle"],
@@ -647,7 +655,7 @@ fn an_adopted_window_that_jumps_size_without_settling_keeps_the_slot() {
     let neighbor = window_by_app_id(&mut f, "nb").unwrap();
     f.state().map_window(
         StageWindow::Client(neighbor),
-        Point::from((placed.x_high as i32 + gap, placed.y_low as i32)),
+        (placed.x_high as i32 + gap, placed.y_low as i32),
         true,
     );
 
@@ -659,7 +667,7 @@ fn an_adopted_window_that_jumps_size_without_settling_keeps_the_slot() {
     let below_win = window_by_app_id(&mut f, "below").unwrap();
     f.state().map_window(
         StageWindow::Client(below_win),
-        Point::from((slot_x + 100, slot_y + 450)),
+        (slot_x + 100, slot_y + 450),
         true,
     );
 
@@ -669,7 +677,7 @@ fn an_adopted_window_that_jumps_size_without_settling_keeps_the_slot() {
     let token = f.state().pending_relaunch_token_for_test(sid).unwrap();
     present_token(&mut f, cid, &existing, token);
     assert_eq!(
-        f.state().stage.position_of(&win),
+        f.state().stage.position_of_i32(&win),
         Some(Point::from((slot_x, slot_y))),
         "precondition: the token adopted the open window into the stand-in's slot"
     );
@@ -682,7 +690,7 @@ fn an_adopted_window_that_jumps_size_without_settling_keeps_the_slot() {
     f.double_roundtrip(cid);
 
     assert_eq!(
-        f.state().stage.position_of(&win),
+        f.state().stage.position_of_i32(&win),
         Some(Point::from((slot_x, slot_y))),
         "the jump must not drag the window back beside its pre-adopt neighbor"
     );
@@ -693,6 +701,7 @@ fn an_adopted_window_that_jumps_size_without_settling_keeps_the_slot() {
         "a size that isn't the adopt's leaves the rect owed"
     );
 
+    f.touch_all_windows();
     client_close(&mut f, cid, &existing);
 }
 
@@ -775,7 +784,7 @@ fn token_adopt_post_first_commit_focuses_adopted_window() {
         "ElementId preserved"
     );
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((700, 300))),
         "relocated onto the suspended rect"
     );
@@ -790,6 +799,7 @@ fn token_adopt_post_first_commit_focuses_adopted_window() {
     assert_eq!(token_count(&mut f), 0);
 
     settle_resize(&mut f, cid, &surface, (500, 350));
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
 }
 
@@ -834,7 +844,7 @@ fn already_open_same_app_window_is_adopted() {
         "took the stand-in's ElementId"
     );
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((800, 500))),
         "relocated onto the stand-in rect"
     );
@@ -887,6 +897,7 @@ fn already_open_same_app_window_is_adopted() {
         "seeded at the stand-in's slot, not the window's pre-adopt footprint"
     );
 
+    f.touch_all_windows();
     client_close(&mut f, cid, &existing);
 }
 
@@ -926,6 +937,7 @@ fn already_open_adopt_focuses_and_activates_the_window() {
     );
 
     settle_resize(&mut f, cid, &existing, (400, 300));
+    f.touch_all_windows();
     client_close(&mut f, cid, &existing);
 }
 
@@ -934,7 +946,7 @@ fn already_open_adopt_focuses_and_activates_the_window() {
 /// adopt configure must clear the client's `Maximized`, or its restore button
 /// is left permanently dead: the adopted window inherits the stand-in's
 /// fit-less stage entry, so the `unmaximize_request` that button dispatches
-/// finds `unfit_window` early-returning at a `None` `fit_saved_size`. Same bug
+/// finds `unfit_window` early-returning at a `None` `fit_saved`. Same bug
 /// class as the four resize arms in `resize_parity.rs` / `gesture_resize.rs`;
 /// this is the fifth arm.
 #[test]
@@ -967,7 +979,7 @@ fn adopt_of_an_already_fit_window_clears_the_client_maximized_state() {
 
     let adopted = window_by_app_id(&mut f, "myapp").expect("adopted");
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((800, 500))),
         "precondition: adopt seated the window at the stand-in's slot"
     );
@@ -977,6 +989,7 @@ fn adopt_of_an_already_fit_window_clears_the_client_maximized_state() {
     );
 
     settle_resize(&mut f, cid, &existing, (400, 300));
+    f.touch_all_windows();
     client_close(&mut f, cid, &existing);
 }
 
@@ -1038,7 +1051,7 @@ fn adopt_drops_an_owed_fit_exit_recenter_so_it_cannot_pull_the_window_out_of_the
 
     let adopted = window_by_app_id(&mut f, "myapp").expect("adopted");
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((1400, 900))),
         "precondition: adopt seated the window at the stand-in's slot"
     );
@@ -1049,11 +1062,12 @@ fn adopt_drops_an_owed_fit_exit_recenter_so_it_cannot_pull_the_window_out_of_the
     settle_resize(&mut f, cid, &surface, (400, 300));
 
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((1400, 900))),
         "the adopt configure's own settle must not re-map the window out of the stand-in's slot"
     );
 
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
 }
 
@@ -1100,7 +1114,7 @@ fn later_token_rehomes_an_already_adopted_window() {
         "took stand-in #2's ElementId"
     );
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((900, 600))),
         "rehomed onto stand-in #2's rect"
     );
@@ -1117,6 +1131,7 @@ fn later_token_rehomes_an_already_adopted_window() {
     assert_eq!(token_count(&mut f), 0, "both tokens were deregistered");
 
     settle_resize(&mut f, cid, &surface, (500, 350));
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
 }
 
@@ -1148,7 +1163,7 @@ fn identity_fallback_adopts_fifo_within_window() {
     let w1 = f.state().stage.window_by_id(e1).unwrap().clone();
     assert!(w1.client().is_some(), "sid1's slot now holds a live window");
     assert_eq!(
-        f.state().stage.position_of(&w1),
+        f.state().stage.position_of_i32(&w1),
         Some(Point::from((100, 100)))
     );
 
@@ -1157,7 +1172,7 @@ fn identity_fallback_adopts_fifo_within_window() {
     let w2 = f.state().stage.window_by_id(e2).unwrap().clone();
     assert!(w2.client().is_some(), "sid2's slot now holds a live window");
     assert_eq!(
-        f.state().stage.position_of(&w2),
+        f.state().stage.position_of_i32(&w2),
         Some(Point::from((900, 600)))
     );
 
@@ -1167,6 +1182,7 @@ fn identity_fallback_adopts_fifo_within_window() {
 
     settle_resize(&mut f, cid, &s1, (400, 300));
     settle_resize(&mut f, cid, &s2, (500, 350));
+    f.touch_all_windows();
     client_close(&mut f, cid, &s1);
     client_close(&mut f, cid, &s2);
 }
@@ -1190,7 +1206,7 @@ fn identity_fallback_expiry_yields_normal_placement() {
     let surface = map_window(&mut f, cid, "myapp", (300, 200));
     let mapped = mapped_client(&mut f, "myapp").expect("the window mapped");
     assert_ne!(
-        f.state().stage.position_of(&mapped),
+        f.state().stage.position_of_i32(&mapped),
         Some(Point::from((200, 200))),
         "the expired fallback did not capture the window"
     );
@@ -1296,7 +1312,7 @@ fn late_token_does_not_adopt_a_widget_window() {
     let cid = f.add_client();
     let widget = map_window(&mut f, cid, "myapp", (300, 200));
     let widget_win = window_by_app_id(&mut f, "myapp").unwrap();
-    let pos_before = f.state().stage.position_of(&widget_win);
+    let pos_before = f.state().stage.position_of_i32(&widget_win);
 
     // A suspended stand-in of the same app is relaunched.
     let sid = insert_suspended(&mut f, 1, "myapp", (800, 500), (400, 300));
@@ -1307,7 +1323,7 @@ fn late_token_does_not_adopt_a_widget_window() {
     present_token(&mut f, cid, &widget, token);
 
     assert_eq!(
-        f.state().stage.position_of(&widget_win),
+        f.state().stage.position_of_i32(&widget_win),
         pos_before,
         "the widget was not relocated"
     );
@@ -1355,7 +1371,7 @@ fn late_token_does_not_adopt_a_dialog() {
     dwin.ack_last_and_commit();
     f.double_roundtrip(cid);
     let dialog_win = window_by_app_id(&mut f, "dialog").unwrap();
-    let pos_before = f.state().stage.position_of(&dialog_win);
+    let pos_before = f.state().stage.position_of_i32(&dialog_win);
 
     // A suspended stand-in of the app is relaunched; the dialog forwards the token.
     let sid = insert_suspended(&mut f, 1, "myapp", (800, 500), (400, 300));
@@ -1364,7 +1380,7 @@ fn late_token_does_not_adopt_a_dialog() {
     present_token(&mut f, cid, &dsurface, token);
 
     assert_eq!(
-        f.state().stage.position_of(&dialog_win),
+        f.state().stage.position_of_i32(&dialog_win),
         pos_before,
         "the dialog was not relocated"
     );
@@ -1481,6 +1497,7 @@ fn adopt_of_unfocused_window_keeps_focus_history() {
     );
 
     settle_resize(&mut f, cid, &a, (400, 300));
+    f.touch_all_windows();
     client_close(&mut f, cid, &a);
     client_close(&mut f, bid, &b);
 }
@@ -1502,7 +1519,7 @@ fn mid_move_grab_defers_adoption_then_adopts_when_it_ends() {
     let cid = f.add_client();
     let existing = map_window(&mut f, cid, "myapp", (300, 200));
     let win = window_by_app_id(&mut f, "myapp").unwrap();
-    let pos_before = f.state().stage.position_of(&win);
+    let pos_before = f.state().stage.position_of_i32(&win);
 
     let sid = insert_suspended(&mut f, 1, "myapp", (800, 500), (400, 300));
     let susp = StageWindow::Suspended(f.state().find_suspended(sid).unwrap());
@@ -1517,7 +1534,7 @@ fn mid_move_grab_defers_adoption_then_adopts_when_it_ends() {
 
     // Defer, not adopt: the window stayed put, the stand-in and pending survive.
     assert_eq!(
-        f.state().stage.position_of(&win),
+        f.state().stage.position_of_i32(&win),
         pos_before,
         "the window was not teleported out from under its grab"
     );
@@ -1548,7 +1565,7 @@ fn mid_move_grab_defers_adoption_then_adopts_when_it_ends() {
         "took the stand-in's ElementId"
     );
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((800, 500))),
         "relocated onto the stand-in rect after the grab cleared"
     );
@@ -1558,6 +1575,7 @@ fn mid_move_grab_defers_adoption_then_adopts_when_it_ends() {
     );
 
     settle_resize(&mut f, cid, &existing, (400, 300));
+    f.touch_all_windows();
     client_close(&mut f, cid, &existing);
 }
 
@@ -1629,7 +1647,7 @@ fn first_commit_adopt_defers_under_a_stand_in_drag_then_lands_on_release() {
         "took the stand-in's ElementId"
     );
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((800, 500))),
         "relocated onto the stand-in rect after the grab cleared"
     );
@@ -1653,6 +1671,7 @@ fn first_commit_adopt_defers_under_a_stand_in_drag_then_lands_on_release() {
     );
 
     settle_resize(&mut f, cid, &surface, (400, 300));
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
 }
 
@@ -1672,7 +1691,7 @@ fn token_adopt_defers_under_a_stand_in_drag_then_lands_on_release() {
     let cid = f.add_client();
     let existing = map_window(&mut f, cid, "myapp", (300, 200));
     let win = window_by_app_id(&mut f, "myapp").unwrap();
-    let pos_before = f.state().stage.position_of(&win);
+    let pos_before = f.state().stage.position_of_i32(&win);
 
     let sid = insert_suspended(&mut f, 1, "myapp", (800, 500), (400, 300));
     let susp = StageWindow::Suspended(f.state().find_suspended(sid).unwrap());
@@ -1685,7 +1704,7 @@ fn token_adopt_defers_under_a_stand_in_drag_then_lands_on_release() {
     present_token(&mut f, cid, &existing, token);
 
     assert_eq!(
-        f.state().stage.position_of(&win),
+        f.state().stage.position_of_i32(&win),
         pos_before,
         "the window was not teleported into the dragged slot"
     );
@@ -1715,7 +1734,7 @@ fn token_adopt_defers_under_a_stand_in_drag_then_lands_on_release() {
         "took the stand-in's ElementId"
     );
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((800, 500))),
         "relocated onto the stand-in rect after the grab cleared"
     );
@@ -1725,6 +1744,7 @@ fn token_adopt_defers_under_a_stand_in_drag_then_lands_on_release() {
     );
 
     settle_resize(&mut f, cid, &existing, (400, 300));
+    f.touch_all_windows();
     client_close(&mut f, cid, &existing);
 }
 
@@ -1801,7 +1821,7 @@ fn a_token_re_presented_under_the_grab_stays_one_deferred_adopt() {
     let cid = f.add_client();
     let existing = map_window(&mut f, cid, "myapp", (300, 200));
     let win = window_by_app_id(&mut f, "myapp").unwrap();
-    let pos_before = f.state().stage.position_of(&win);
+    let pos_before = f.state().stage.position_of_i32(&win);
 
     let sid = insert_suspended(&mut f, 1, "myapp", (800, 500), (400, 300));
     let susp = StageWindow::Suspended(f.state().find_suspended(sid).unwrap());
@@ -1819,7 +1839,7 @@ fn a_token_re_presented_under_the_grab_stays_one_deferred_adopt() {
         "the re-presented token replaced the stash rather than stacking a second entry"
     );
     assert_eq!(
-        f.state().stage.position_of(&win),
+        f.state().stage.position_of_i32(&win),
         pos_before,
         "neither presentation teleported the window out from under its grab"
     );
@@ -1843,6 +1863,7 @@ fn a_token_re_presented_under_the_grab_stays_one_deferred_adopt() {
     assert!(!suspended_present(&mut f));
 
     settle_resize(&mut f, cid, &existing, (400, 300));
+    f.touch_all_windows();
     client_close(&mut f, cid, &existing);
 }
 
@@ -1949,7 +1970,7 @@ fn assert_a_deferred_first_commit_adopt_wins(case: DeferredAdoptCase) {
         "took the stand-in's slot — nothing dismissed it at the flush"
     );
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((800, 500))),
         "relocated onto the stand-in rect the user dragged it to"
     );
@@ -1959,6 +1980,7 @@ fn assert_a_deferred_first_commit_adopt_wins(case: DeferredAdoptCase) {
     );
 
     settle_resize(&mut f, cid, &surface, (400, 300));
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
 }
 
@@ -1997,6 +2019,46 @@ widget = true
         widget: true,
         ..Default::default()
     });
+}
+
+/// The flush lands a deferred adopt in the stand-in's slot among the windows,
+/// as the immediate route does, so a widget has to leave that slot there too.
+#[test]
+fn a_widget_whose_first_commit_adopt_was_deferred_stacks_below_every_window() {
+    let tmp = TempDir::new();
+    let mut f = Fixture::with_config(config(
+        r#"
+[[window_rules]]
+app_id = "myapp"
+widget = true
+"#,
+    ));
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &tmp, &["myapp"]);
+    origin_view(&mut f);
+
+    let below_id = f.add_client();
+    map_window(&mut f, below_id, "below", (400, 300));
+    let sid = insert_suspended(&mut f, 1, "myapp", (800, 500), (400, 300));
+    let standin = StageWindow::Suspended(f.state().find_suspended(sid).unwrap());
+    let slot = f.state().stage.id_of(&standin);
+    assert!(
+        stage_index(&mut f, "myapp") > stage_index(&mut f, "below"),
+        "setup: the stand-in sits above `below`, so its slot is one a widget must leave"
+    );
+
+    let cid = f.add_client();
+    hide_under_a_stand_in_drag(&mut f, cid, sid);
+    f.state().disarm_interactive_move(&sid);
+    f.pump(1);
+
+    let adopted = mapped_client(&mut f, "myapp").expect("the relaunched window mapped");
+    assert_eq!(
+        (adopted.is_widget(), f.state().stage.id_of(&adopted)),
+        (true, slot),
+        "setup: (is a widget, stage slot) of the relaunched window"
+    );
+    assert_every_widget_stacks_below_every_window(&mut f);
 }
 
 /// A title-matched rule starts applying only once the app names its window,
@@ -2168,11 +2230,8 @@ fn an_adopt_deferred_by_a_client_resize_lands_when_the_resize_settles() {
     let cid = f.add_client();
     let existing = map_window(&mut f, cid, "myapp", (400, 300));
     let win = window_by_app_id(&mut f, "myapp").unwrap();
-    f.state().map_window(
-        StageWindow::Client(win.clone()),
-        Point::from((400, 300)),
-        true,
-    );
+    f.state()
+        .map_window(StageWindow::Client(win.clone()), (400, 300), true);
 
     let sid = insert_suspended(&mut f, 1, "myapp", (800, 500), (400, 300));
     let susp = StageWindow::Suspended(f.state().find_suspended(sid).unwrap());
@@ -2222,7 +2281,7 @@ fn an_adopt_deferred_by_a_client_resize_lands_when_the_resize_settles() {
         "took the stand-in's ElementId once the resize settled"
     );
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((800, 500))),
         "relocated onto the stand-in rect"
     );
@@ -2230,6 +2289,7 @@ fn an_adopt_deferred_by_a_client_resize_lands_when_the_resize_settles() {
     assert_eq!(f.state().debug_counters()["deferred_adoptions"], 0);
 
     settle_resize(&mut f, cid, &existing, (400, 300));
+    f.touch_all_windows();
     client_close(&mut f, cid, &existing);
 }
 
@@ -2308,6 +2368,31 @@ fn relaunch_while_pending_is_noop() {
         1,
         "the app was spawned exactly once"
     );
+
+    f.state().dismiss_suspended(sid);
+}
+
+/// A relaunched app is told it runs in this session, like any other child.
+#[test]
+fn a_relaunch_carries_the_session_environment() {
+    let tmp = TempDir::new();
+    let mut f = Fixture::with_config(Config::default());
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &tmp, &["myapp"]);
+    origin_view(&mut f);
+    f.state().set_session_env("wayland-7");
+
+    let sid = insert_suspended(&mut f, 1, "myapp", (300, 300), (400, 300));
+    f.state().take_relaunch_spawns_for_test();
+    f.state().relaunch_suspended(sid);
+
+    let spawns = f.state().take_relaunch_spawns_for_test();
+    let env = &spawns[0].1;
+    assert_eq!(env["WAYLAND_DISPLAY"], "wayland-7");
+    assert_eq!(env["XDG_CURRENT_DESKTOP"], "driftly");
+    assert_eq!(env["XDG_SESSION_TYPE"], "wayland");
+    assert_eq!(env["XDG_SESSION_CLASS"], "user");
+    assert_eq!(env["XDG_SESSION_DESKTOP"], "driftly");
 
     f.state().dismiss_suspended(sid);
 }
@@ -2464,9 +2549,13 @@ fn hide_under_a_stand_in_drag(f: &mut Fixture, cid: ClientId, sid: SuspendedId) 
 
 /// Move a hidden window somewhere the scenario can aim at, without disturbing
 /// the stash.
-fn seat_at(f: &mut Fixture, window: &smithay::desktop::Window, pos: (i32, i32)) {
+fn seat_at(
+    f: &mut Fixture,
+    window: &smithay::desktop::Window,
+    pos: impl Into<driftwm::canvas::CanvasLoc>,
+) {
     f.state()
-        .map_window(StageWindow::Client(window.clone()), Point::from(pos), false);
+        .map_window(StageWindow::Client(window.clone()), pos, false);
 }
 
 /// Release the drag onto nothing: dismissing the stand-in first leaves the
@@ -2589,6 +2678,7 @@ fn a_hidden_adopt_takes_no_focus_or_history_until_it_is_revealed() {
     );
 
     settle_resize(&mut f, cid, &surface, (400, 300));
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
     client_close(&mut f, other, &other_surface);
 }
@@ -2623,6 +2713,7 @@ fn a_hidden_adopt_is_not_activated_until_it_is_revealed() {
     );
 
     settle_resize(&mut f, cid, &surface, (400, 300));
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
 }
 
@@ -2776,6 +2867,7 @@ fn center_window_never_flies_the_camera_to_a_hidden_adopt() {
     f.state().disarm_interactive_move(&sid);
     f.pump(1);
     settle_resize(&mut f, cid, &surface, (400, 300));
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
 }
 
@@ -2957,7 +3049,7 @@ fn the_loser_of_a_two_window_race_is_revealed_where_it_stands() {
         "the token holder took the stand-in's slot"
     );
     assert_eq!(
-        f.state().stage.position_of(&loser),
+        f.state().stage.position_of_i32(&loser),
         Some(Point::from((2000, 2000))),
         "the orphan kept the placement it was given"
     );
@@ -2975,6 +3067,7 @@ fn the_loser_of_a_two_window_race_is_revealed_where_it_stands() {
     );
 
     settle_resize(&mut f, winner_cid, &winner_surface, (400, 300));
+    f.touch_all_windows();
     client_close(&mut f, winner_cid, &winner_surface);
     client_close(&mut f, loser_cid, &loser_surface);
 }
@@ -3025,7 +3118,10 @@ fn a_hidden_adopt_cannot_fullscreen_before_it_is_revealed() {
         .map(|fs| (fs.saved_location, fs.saved_size));
     assert_eq!(
         restores,
-        Some((Point::from((800, 500)), Size::from((400, 300)))),
+        Some((
+            driftwm::canvas::CanvasLoc::from((800, 500)),
+            Size::from((400, 300))
+        )),
         "and the rect its exit restores is the stand-in's — a fullscreen \
          entered ahead of the adopt saves the holding placement instead, and \
          then reads as policy's own, so the adopt drops the stand-in rather \
@@ -3126,6 +3222,7 @@ fn a_second_token_on_a_hidden_window_leaves_it_hidden() {
     );
 
     settle_resize(&mut f, cid, &surface, (400, 300));
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
     client_close(&mut f, under, &under_surface);
 }
@@ -3401,6 +3498,7 @@ fn a_hidden_adopt_that_unfullscreens_is_revealed_windowed() {
     );
 
     settle_resize(&mut f, cid, &surface, (400, 300));
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
 }
 
@@ -3511,7 +3609,7 @@ fn a_reveal_does_not_unhide_the_entry_still_waiting_behind_it() {
 
     let adopted = mapped_client(&mut f, "one").expect("the released adopt landed");
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((800, 500))),
         "precondition: the release drained its own entry into the stand-in's slot"
     );
@@ -3532,6 +3630,7 @@ fn a_reveal_does_not_unhide_the_entry_still_waiting_behind_it() {
     );
 
     settle_resize(&mut f, released_cid, &released_surface, (400, 300));
+    f.touch_all_windows();
     client_close(&mut f, released_cid, &released_surface);
     f.state().disarm_interactive_move(&held);
     f.pump(1);
@@ -3764,7 +3863,7 @@ fn queued_fit_frames_the_adopted_slot(snapped: bool) {
 
     let tmp = TempDir::new();
     let mut f = Fixture::with_config(config(&format!(
-        "[mouse]\ndecoration_fit_snapped = {snapped}\n"
+        "[mouse]\ndecoration_maximize_snapped = {snapped}\n"
     )));
     f.add_output(1, (1920, 1080));
     inject_cache(&mut f, &tmp, &["myapp"]);
@@ -3880,6 +3979,9 @@ fn a_close_does_not_follow_into_a_hidden_adopt() {
     f.client(cid).window(&dialog).set_parent(Some(&parent));
     finish_window(&mut f, cid, &dialog, (200, 100));
     let dialog_win = window_by_app_id(&mut f, "myapp-dialog").unwrap();
+    // It opens unfocused, its parent not being the focused window.
+    f.state()
+        .raise_and_focus(&dialog_win, smithay::utils::SERIAL_COUNTER.next_serial());
     assert_eq!(
         f.state().focused_window(),
         Some(dialog_win),
@@ -3903,6 +4005,7 @@ fn a_close_does_not_follow_into_a_hidden_adopt() {
 
     f.state().disarm_interactive_move(&sid);
     f.pump(1);
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
     client_close(&mut f, other, &other_surface);
 }
@@ -4018,7 +4121,7 @@ fn an_adopt_that_beats_the_flush_ends_the_hiding_itself() {
         "the adopt dropped the entry that was hiding its own window"
     );
     assert_eq!(
-        f.state().stage.position_of(&hidden),
+        f.state().stage.position_of_i32(&hidden),
         Some(Point::from((5000, 5000))),
         "precondition: it took the stand-in's slot"
     );
@@ -4039,6 +4142,7 @@ fn an_adopt_that_beats_the_flush_ends_the_hiding_itself() {
     );
 
     settle_resize(&mut f, cid, &surface, (400, 300));
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
     client_close(&mut f, other, &other_surface);
 }
@@ -4089,7 +4193,7 @@ fn assert_an_immediate_adopt_drops_the_request(
     assert!(!f.state().is_window_fullscreen(&adopted));
     assert!(!f.state().stage.is_fit(&adopted));
     assert_eq!(
-        f.state().stage.position_of(&adopted),
+        f.state().stage.position_of_i32(&adopted),
         Some(Point::from((500, 500))),
         "kept the stand-in's rect"
     );
@@ -4100,6 +4204,7 @@ fn assert_an_immediate_adopt_drops_the_request(
         "nothing is left queued to apply against the adopted slot later"
     );
 
+    f.touch_all_windows();
     client_close(&mut f, cid, &surface);
 }
 
@@ -4176,6 +4281,56 @@ app_id = "myapp"
 widget = true
 "#,
     );
+}
+
+/// A relaunch adoption is not a dialog opening: a parented window that waited
+/// out a drag is revealed with the focus and its place in the cycle whoever
+/// holds the keyboard.
+#[test]
+fn a_reveal_of_a_parented_window_takes_focus_and_joins_the_history() {
+    let tmp = TempDir::new();
+    let mut f = Fixture::with_config(Config::default());
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &tmp, &["myapp"]);
+    origin_view(&mut f);
+
+    let cid = f.add_client();
+    let parent_surface = map_window(&mut f, cid, "parent", (400, 300));
+    let parent_toplevel = f.client(cid).window(&parent_surface).xdg_toplevel.clone();
+    let other = f.add_client();
+    map_window(&mut f, other, "other", (200, 200));
+    let other_window = window_by_app_id(&mut f, "other").unwrap();
+    assert_eq!(
+        keyboard_focus(&mut f),
+        Some(server_surface(&other_window)),
+        "precondition: the parent is not the focused window"
+    );
+
+    let sid = insert_suspended(&mut f, 1, "myapp", (800, 500), (400, 300));
+    f.state().relaunch_suspended(sid);
+    let token = f.state().pending_relaunch_token_for_test(sid).unwrap();
+    f.state().arm_interactive_move(&sid);
+    let surface = begin_window(&mut f, cid, "myapp");
+    f.client(cid)
+        .window(&surface)
+        .set_parent(Some(&parent_toplevel));
+    present_token(&mut f, cid, &surface, token);
+    finish_window(&mut f, cid, &surface, (300, 200));
+    assert_eq!(f.state().debug_counters()["deferred_adoptions"], 1);
+
+    release_onto_a_dismissed_stand_in(&mut f, sid);
+
+    let revealed = mapped_client(&mut f, "myapp").unwrap();
+    assert_eq!(keyboard_focus(&mut f), Some(server_surface(&revealed)));
+    assert!(
+        f.state()
+            .stage
+            .focus_history()
+            .contains(&StageWindow::Client(revealed))
+    );
+
+    client_close(&mut f, cid, &surface);
+    client_close(&mut f, cid, &parent_surface);
 }
 
 fn argv(words: &[&str]) -> Vec<String> {
@@ -4315,6 +4470,7 @@ fn relaunch_command_survives_suspend_and_flows_back_onto_the_adopting_window() {
 
     let adopted = mapped_client(&mut f, "myapp").expect("relaunched window adopted the slot");
     assert_eq!(RelaunchCommand::get(&adopted), Some(command));
+    f.touch_all_windows();
     client_close(&mut f, cid2, &surface);
 }
 
@@ -4395,6 +4551,7 @@ fn relaunch_command_set_over_ipc_survives_suspend_session_relaunch_and_adoption(
         Some(info(command, Some("notes"))),
         "the adopting window inherits the command and label"
     );
+    f.touch_all_windows();
     client_close(&mut f, cid2, &surface);
 }
 
@@ -4688,5 +4845,245 @@ fn a_window_that_cannot_adopt_keeps_its_own_relaunch_command() {
     assert_eq!(
         command_after_a_relaunch_skips_the_adopt(Some(own.clone())),
         Some(own)
+    );
+}
+
+/// Where the keyboard is when the stand-in in [`relaunch_over_a_window`] is
+/// relaunched: the adopt hands a focused stand-in's focus to the window taking
+/// its slot, and leaves any other focus where it is.
+#[derive(Clone, Copy)]
+enum FocusAtRelaunch {
+    /// On a third window, clear of the other two.
+    Elsewhere,
+    StandIn,
+}
+
+/// Inside both the window below and the slot the relaunched window takes.
+const OVERLAP: (f64, f64) = (400.0, 300.0);
+
+struct AdoptOverAWindow {
+    f: Fixture,
+    below_id: ClientId,
+    below: smithay::desktop::Window,
+    /// Holds the desktop entry the relaunch resolved.
+    _tmp: TempDir,
+}
+
+/// A stand-in of app "x" over window `below`, overlapping it around
+/// [`OVERLAP`], is relaunched and adopted. With `widget` a rule makes "x" a
+/// widget, which a stand-in is never made from: the window was normal when
+/// suspended and a rule matches it on its way back.
+fn relaunch_over_a_window(widget: bool, focus: FocusAtRelaunch) -> AdoptOverAWindow {
+    let tmp = TempDir::new();
+    let rules = if widget {
+        "[[window_rules]]\napp_id = \"x\"\nwidget = true\n"
+    } else {
+        ""
+    };
+    let mut f = Fixture::with_config(config(rules));
+    f.add_output(1, (1920, 1080));
+    inject_cache(&mut f, &tmp, &["x"]);
+
+    let below_id = f.add_client();
+    map_window(&mut f, below_id, "below", (400, 300));
+    let below = window_by_app_id(&mut f, "below").unwrap();
+    seat_at(&mut f, &below, (100, 100));
+    let elsewhere_id = f.add_client();
+    map_window(&mut f, elsewhere_id, "elsewhere", (200, 200));
+    let elsewhere = window_by_app_id(&mut f, "elsewhere").unwrap();
+    seat_at(&mut f, &elsewhere, (1500, 700));
+
+    let sid = insert_suspended(&mut f, 1, "x", (300, 200), (400, 300));
+    match focus {
+        FocusAtRelaunch::Elsewhere => f
+            .state()
+            .raise_and_focus(&elsewhere, smithay::utils::SERIAL_COUNTER.next_serial()),
+        FocusAtRelaunch::StandIn => f.state().focus_and_raise_suspended(sid),
+    }
+    let standin = StageWindow::Suspended(f.state().find_suspended(sid).unwrap());
+    let slot = f.state().stage.id_of(&standin);
+    assert!(
+        stage_index(&mut f, "x") > stage_index(&mut f, "below"),
+        "setup: the stand-in sits above `below`, so its slot is one a widget must leave"
+    );
+
+    f.state().relaunch_suspended(sid);
+    let token = f.state().pending_relaunch_token_for_test(sid).unwrap();
+    let cid = f.add_client();
+    let surface = begin_window(&mut f, cid, "x");
+    present_token(&mut f, cid, &surface, token);
+    finish_window(&mut f, cid, &surface, (300, 200));
+
+    let adopted = mapped_client(&mut f, "x").expect("the relaunched window mapped");
+    assert_eq!(
+        (
+            adopted.is_widget(),
+            f.state().stage.id_of(&adopted),
+            f.state().stage.position_of_i32(&adopted),
+        ),
+        (widget, slot, Some(Point::from((300, 200)))),
+        "setup: (is a widget, stage slot, position) of the relaunched window"
+    );
+    assert!(
+        stage_index(&mut f, "below") < stage_index(&mut f, "elsewhere"),
+        "setup: nothing raised `below` after it was seated"
+    );
+    park_view(&mut f, Point::from((0.0, 0.0)), 1.0);
+    AdoptOverAWindow {
+        f,
+        below_id,
+        below,
+        _tmp: tmp,
+    }
+}
+
+/// Where the window of `app_id` sits in the stage, 0 at the bottom.
+fn stage_index(f: &mut Fixture, app_id: &str) -> Option<usize> {
+    f.state()
+        .stage
+        .windows()
+        .position(|w| w.app_id_or_class().as_deref() == Some(app_id))
+}
+
+/// The apps in the stage, bottom to top.
+fn stage_apps(f: &mut Fixture) -> Vec<String> {
+    f.state()
+        .stage
+        .windows()
+        .map(|w| w.app_id_or_class().unwrap_or_default())
+        .collect()
+}
+
+fn keyboard_app(f: &mut Fixture) -> Option<String> {
+    f.state().focused_window()?.app_id_or_class()
+}
+
+fn pointer_app(f: &mut Fixture) -> Option<String> {
+    let surface = pointer_focus(f)?;
+    f.state().window_for_surface(&surface)?.app_id_or_class()
+}
+
+fn top_of_stage_app(f: &mut Fixture) -> Option<String> {
+    f.state().stage.windows().last()?.app_id_or_class()
+}
+
+/// A widget is painted beneath every window, so where it overlaps `below` the
+/// click is `below`'s.
+fn assert_a_click_on_the_overlap_raises_and_focuses_below(focus: FocusAtRelaunch) {
+    let AdoptOverAWindow {
+        mut f,
+        below_id,
+        below,
+        ..
+    } = relaunch_over_a_window(true, focus);
+
+    click(&mut f, &FakeDevice::mouse(), Point::from(OVERLAP), BTN_LEFT);
+    f.double_roundtrip(below_id);
+
+    assert_eq!(
+        (
+            keyboard_app(&mut f),
+            is_activated(&below),
+            top_of_stage_app(&mut f),
+            f.client(below_id).state.pointer_buttons.clone(),
+        ),
+        (
+            Some("below".to_string()),
+            true,
+            Some("below".to_string()),
+            vec![(BTN_LEFT, 1), (BTN_LEFT, 0)],
+        ),
+        "(keyboard focus, below activated, top of the stage, below's buttons)"
+    );
+}
+
+#[test]
+fn a_click_on_a_window_over_a_widget_adopted_while_focus_was_elsewhere_raises_and_focuses_it() {
+    assert_a_click_on_the_overlap_raises_and_focuses_below(FocusAtRelaunch::Elsewhere);
+}
+
+#[test]
+fn a_click_on_a_window_over_a_widget_adopted_from_a_focused_stand_in_raises_and_focuses_it() {
+    assert_a_click_on_the_overlap_raises_and_focuses_below(FocusAtRelaunch::StandIn);
+}
+
+fn assert_hover_on_the_overlap_enters_below(focus: FocusAtRelaunch) {
+    let AdoptOverAWindow { mut f, .. } = relaunch_over_a_window(true, focus);
+
+    pointer_to(&mut f, &FakeDevice::mouse(), Point::from(OVERLAP));
+
+    assert_eq!(pointer_app(&mut f), Some("below".to_string()));
+}
+
+#[test]
+fn hover_on_a_window_over_a_widget_adopted_while_focus_was_elsewhere_enters_the_window() {
+    assert_hover_on_the_overlap_enters_below(FocusAtRelaunch::Elsewhere);
+}
+
+#[test]
+fn hover_on_a_window_over_a_widget_adopted_from_a_focused_stand_in_enters_the_window() {
+    assert_hover_on_the_overlap_enters_below(FocusAtRelaunch::StandIn);
+}
+
+/// The hit tests walk the stage top down, so it has to keep the picture's
+/// order: every widget beneath every window.
+fn assert_every_widget_stacks_below_every_window(f: &mut Fixture) {
+    let stacking: Vec<(String, bool)> = f
+        .state()
+        .stage
+        .windows()
+        .map(|w| (w.app_id_or_class().unwrap_or_default(), w.is_widget()))
+        .collect();
+    let mut widgets_first = stacking.clone();
+    widgets_first.sort_by_key(|(_, widget)| !widget);
+
+    assert_eq!(
+        stacking, widgets_first,
+        "the stage bottom to top, as (app, is a widget)"
+    );
+}
+
+fn assert_the_adopted_widget_stacks_below_every_window(focus: FocusAtRelaunch) {
+    let AdoptOverAWindow { mut f, .. } = relaunch_over_a_window(true, focus);
+
+    assert_every_widget_stacks_below_every_window(&mut f);
+}
+
+#[test]
+fn a_widget_adopted_while_focus_was_elsewhere_stacks_below_every_window() {
+    assert_the_adopted_widget_stacks_below_every_window(FocusAtRelaunch::Elsewhere);
+}
+
+#[test]
+fn a_widget_adopted_from_a_focused_stand_in_stacks_below_every_window() {
+    assert_the_adopted_widget_stacks_below_every_window(FocusAtRelaunch::StandIn);
+}
+
+/// Without a widget rule the relaunched window is the stand-in come back, and
+/// keeps exactly the stand-in's place in the stage.
+fn assert_the_adopted_window_keeps_the_stand_ins_place(
+    focus: FocusAtRelaunch,
+    bottom_to_top: [&str; 3],
+) {
+    let AdoptOverAWindow { mut f, .. } = relaunch_over_a_window(false, focus);
+
+    assert_eq!(stage_apps(&mut f), bottom_to_top, "the stage bottom to top");
+}
+
+#[test]
+fn a_window_adopted_while_focus_was_elsewhere_stays_above_the_window_under_its_slot() {
+    // The stand-in went in on top, then the focus raised `elsewhere` past it.
+    assert_the_adopted_window_keeps_the_stand_ins_place(
+        FocusAtRelaunch::Elsewhere,
+        ["below", "x", "elsewhere"],
+    );
+}
+
+#[test]
+fn a_window_adopted_from_a_focused_stand_in_stays_above_the_window_under_its_slot() {
+    // The stand-in went in on top, and focusing it kept it there.
+    assert_the_adopted_window_keeps_the_stand_ins_place(
+        FocusAtRelaunch::StandIn,
+        ["below", "elsewhere", "x"],
     );
 }

@@ -147,11 +147,13 @@ pub(crate) fn layer_awaits_initial_commit(layer: &smithay::desktop::LayerSurface
 pub struct CanvasLayer {
     pub surface: smithay::desktop::LayerSurface,
     /// Rule position (Y-up, window-centered) — converted to canvas coords after first commit.
-    pub rule_position: (i32, i32),
+    pub rule_position: (i64, i64),
     /// Internal canvas position (Y-down, top-left). None until first commit reveals size.
-    pub position: Option<Point<i32, Logical>>,
+    pub position: Option<driftwm::canvas::CanvasLoc>,
     pub namespace: String,
-    /// Its logical size fills a dimension the client requests as 0.
+    /// The output it was created for, entered then unless it is a placeholder
+    /// (no monitor attached). Until the layer has a position it is told this
+    /// output's scale. Its logical size fills a dimension the client requests as 0.
     pub output: Output,
     /// Last size sent in a configure; a changed request re-configures.
     pub configured_size: Option<smithay::utils::Size<i32, Logical>>,

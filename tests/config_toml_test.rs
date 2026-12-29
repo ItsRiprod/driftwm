@@ -1,9 +1,12 @@
+use driftwm::canvas::{CAMERA_LIMIT, CanvasBounds, POSITION_LIMIT};
 use driftwm::config::{
-    Action, BTN_RIGHT, BackgroundKind, BindingContext, Config, ContinuousAction,
-    GestureConfigEntry, GestureTrigger, Modifiers, MouseAction, RestoreWindows, ThresholdAction,
+    Action, BTN_RIGHT, BackgroundKind, BindingContext, CanvasSize, Config, ContinuousAction,
+    GestureConfigEntry, GestureTrigger, Modifiers, MouseAction, OutputOutlineSettings,
+    RestoreWindows, ThresholdAction, ZoomMin,
 };
 use smithay::backend::input::AxisSource;
 use smithay::input::keyboard::{Keysym, ModifiersState, keysyms};
+use smithay::utils::Point;
 
 // ── Modifier helpers ─────────────────────────────────────────────────────
 
@@ -842,6 +845,121 @@ fn toml_zoom_interact_min_negative_clamps_to_zero_with_warning() {
     );
 }
 
+fn zoom_toml(body: &str) -> (Config, Vec<String>) {
+    Config::from_toml_collect(&format!("[zoom]\n{body}\n")).unwrap()
+}
+
+#[test]
+fn toml_zoom_max_defaults_to_native_without_warning() {
+    let (config, warnings) = Config::from_toml_collect("").unwrap();
+    assert_eq!(config.zoom_max, 1.0);
+    assert!(warnings.is_empty(), "got {warnings:?}");
+}
+
+#[test]
+fn toml_zoom_max_takes_integers_and_floats() {
+    for body in ["max = 4", "max = 4.0"] {
+        let (config, warnings) = zoom_toml(body);
+        assert_eq!(config.zoom_max, 4.0, "{body}");
+        assert!(warnings.is_empty(), "{body}: got {warnings:?}");
+    }
+}
+
+#[test]
+fn toml_zoom_max_outside_its_range_clamps_with_a_warning() {
+    for (body, expected) in [
+        ("max = 0.5", 1.0),
+        ("max = 1000", 100.0),
+        ("max = inf", 100.0),
+        ("max = nan", 1.0),
+    ] {
+        let (config, warnings) = zoom_toml(body);
+        assert_eq!(config.zoom_max, expected, "{body}");
+        assert!(
+            warnings.iter().any(|w| w.contains("zoom.max")),
+            "{body}: got {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn toml_zoom_min_defaults_to_fit_without_warning() {
+    let (config, warnings) = Config::from_toml_collect("").unwrap();
+    assert_eq!(config.zoom_min, ZoomMin::Fit);
+    assert!(warnings.is_empty(), "got {warnings:?}");
+}
+
+#[test]
+fn toml_zoom_min_names_fit_or_a_fixed_floor_without_warning() {
+    for (body, expected) in [
+        ("min = \"fit\"", ZoomMin::Fit),
+        ("min = 0.25", ZoomMin::Fixed(0.25)),
+        ("min = 0", ZoomMin::Fixed(0.0)),
+        ("min = 1", ZoomMin::Fixed(1.0)),
+    ] {
+        let (config, warnings) = zoom_toml(body);
+        assert_eq!(config.zoom_min, expected, "{body}");
+        assert!(warnings.is_empty(), "{body}: got {warnings:?}");
+    }
+}
+
+#[test]
+fn toml_zoom_min_outside_its_range_clamps_with_a_warning() {
+    for (body, expected) in [("min = 1.5", 1.0), ("min = -1", 0.0)] {
+        let (config, warnings) = zoom_toml(body);
+        assert_eq!(config.zoom_min, ZoomMin::Fixed(expected), "{body}");
+        assert!(
+            warnings.iter().any(|w| w.contains("zoom.min")),
+            "{body}: got {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn toml_zoom_min_unknown_name_or_nan_falls_back_to_fit_with_a_warning() {
+    for body in ["min = \"foo\"", "min = nan"] {
+        let (config, warnings) = zoom_toml(body);
+        assert_eq!(config.zoom_min, ZoomMin::Fit, "{body}");
+        assert!(
+            warnings.iter().any(|w| w.contains("zoom.min")),
+            "{body}: got {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn toml_zoom_min_of_another_type_fails_the_parse() {
+    assert!(Config::from_toml_collect("[zoom]\nmin = true\n").is_err());
+}
+
+#[test]
+fn toml_zoom_interact_min_a_fixed_floor_cannot_go_below_warns() {
+    for body in [
+        "interact_min = 0.3\nmin = 0.5",
+        "interact_min = 0.5\nmin = 0.5",
+    ] {
+        let (config, warnings) = zoom_toml(body);
+        assert!(
+            warnings.iter().any(|w| w.contains("never reached")),
+            "{body}: got {warnings:?}"
+        );
+        assert_eq!(config.zoom_min, ZoomMin::Fixed(0.5), "the floor is kept");
+    }
+}
+
+#[test]
+fn toml_zoom_interact_min_reachable_or_off_does_not_warn() {
+    for body in [
+        "min = 0.6",
+        "interact_min = 0\nmin = 0.5",
+        "interact_min = 0.3\nmin = \"fit\"",
+        "interact_min = 0.5\nmin = 0.25",
+    ] {
+        let (_, warnings) = zoom_toml(body);
+        assert!(warnings.is_empty(), "{body}: got {warnings:?}");
+    }
+}
+
 #[test]
 fn toml_auto_navigate_on_close_defaults_true() {
     let config = Config::from_toml("").unwrap();
@@ -872,6 +990,282 @@ fn toml_auto_navigate_on_click_can_be_enabled() {
     "#;
     let config = Config::from_toml(toml).unwrap();
     assert!(config.auto_navigate_on_click);
+}
+
+fn home_toml(value: &str) -> Result<(Config, Vec<String>), toml::de::Error> {
+    Config::from_toml_collect(&format!("[navigation]\nhome = {value}\nnudge_step = 42\n"))
+}
+
+fn bookmark_toml(value: &str) -> Result<(Config, Vec<String>), toml::de::Error> {
+    Config::from_toml_collect(&format!("[navigation.bookmarks]\nb = {value}\n"))
+}
+
+#[test]
+fn toml_home_defaults_to_the_origin_without_warning() {
+    let (config, warnings) = Config::from_toml_collect("").unwrap();
+    assert_eq!(config.home, Point::from((0.0, 0.0)));
+    assert!(warnings.is_empty(), "got {warnings:?}");
+}
+
+/// Written Y-up, as bookmarks and anchors are; the camera limit itself loads.
+#[test]
+fn toml_home_takes_a_y_up_canvas_point() {
+    let cam = CAMERA_LIMIT;
+    for (value, expected) in [
+        ("[3000, -2000]".to_string(), (3000.0, 2000.0)),
+        ("[-1.5, 2.5]".to_string(), (-1.5, -2.5)),
+        (format!("[{cam:?}, {:?}]", -cam), (cam, cam)),
+    ] {
+        let (config, warnings) = home_toml(&value).unwrap();
+        assert_eq!(config.home, Point::from(expected), "{value}");
+        assert!(warnings.is_empty(), "{value}: got {warnings:?}");
+    }
+}
+
+/// What a bookmark does with the same value: a warning, and the value is not
+/// used. Home stays the origin and the rest of the section loads.
+#[test]
+fn toml_home_non_finite_or_past_the_camera_limit_warns_and_stays_the_origin() {
+    let past = CAMERA_LIMIT + 1.0;
+    for (value, why) in [
+        ("[nan, 0.0]".to_string(), "non-finite"),
+        ("[0.0, inf]".to_string(), "non-finite"),
+        (format!("[{past:?}, 0.0]"), "must be within"),
+        (format!("[0.0, {:?}]", -past), "must be within"),
+    ] {
+        let (config, warnings) = home_toml(&value).unwrap();
+        assert_eq!(config.home, Point::from((0.0, 0.0)), "{value}");
+        assert_eq!(config.nudge_step, 42, "{value}: the section still loads");
+        assert!(
+            warnings.len() == 1 && warnings[0].contains("home") && warnings[0].contains(why),
+            "{value}: got {warnings:?}"
+        );
+
+        let (config, warnings) = bookmark_toml(&value).unwrap();
+        assert!(config.navigation_bookmarks.is_empty(), "bookmark {value}");
+        assert!(
+            warnings.len() == 1 && warnings[0].contains(why),
+            "bookmark {value}: got {warnings:?}"
+        );
+    }
+}
+
+/// One number, or anything but numbers, fails the parse, for home as for a
+/// bookmark. Three numbers load as their first two, as a bookmark's do: the
+/// TOML reader stops after the two it was asked for.
+#[test]
+fn toml_home_of_another_shape_parses_as_a_bookmark_does() {
+    for value in ["[1]", "[\"a\", \"b\"]", "\"origin\"", "true"] {
+        assert!(home_toml(value).is_err(), "{value}");
+        assert!(bookmark_toml(value).is_err(), "bookmark {value}");
+    }
+
+    let (config, warnings) = home_toml("[1, 2, 3]").unwrap();
+    assert_eq!(config.home, Point::from((1.0, -2.0)));
+    assert!(warnings.is_empty(), "got {warnings:?}");
+    let (config, warnings) = bookmark_toml("[1, 2, 3]").unwrap();
+    assert_eq!(config.navigation_bookmarks["b"], [1.0, 2.0]);
+    assert!(warnings.is_empty(), "bookmark: got {warnings:?}");
+}
+
+fn canvas_toml(size: &str) -> Result<(Config, Vec<String>), toml::de::Error> {
+    Config::from_toml_collect(&format!("[canvas]\nsize = {size}\n"))
+}
+
+fn fixed(w: f64, h: f64) -> CanvasSize {
+    CanvasSize::Fixed(CanvasBounds::fixed(w, h))
+}
+
+#[test]
+fn toml_canvas_size_defaults_to_infinite_without_warning() {
+    let (config, warnings) = Config::from_toml_collect("").unwrap();
+    assert_eq!(config.canvas_size, CanvasSize::Infinite);
+    assert!(warnings.is_empty(), "got {warnings:?}");
+}
+
+#[test]
+fn toml_canvas_size_takes_its_three_shapes_without_warning() {
+    let limit = POSITION_LIMIT as f64;
+    let around_the_origin = CanvasSize::Fixed(CanvasBounds {
+        left: -2000.0,
+        top: -1500.0,
+        right: 2000.0,
+        bottom: 1500.0,
+    });
+    for (value, expected) in [
+        ("\"infinite\"".to_string(), CanvasSize::Infinite),
+        ("\"windows\"".to_string(), CanvasSize::Windows),
+        ("[4000, 3000]".to_string(), around_the_origin),
+        ("[4000.0, 3000.0]".to_string(), around_the_origin),
+        ("[1, 1]".to_string(), fixed(1.0, 1.0)),
+        (format!("[{limit:?}, 5]"), fixed(limit, 5.0)),
+    ] {
+        let (config, warnings) = canvas_toml(&value).unwrap();
+        assert_eq!(config.canvas_size, expected, "{value}");
+        assert!(warnings.is_empty(), "{value}: got {warnings:?}");
+    }
+}
+
+#[test]
+fn toml_canvas_size_rounds_a_fraction_and_holds_the_limit_each_with_a_notice() {
+    let limit = POSITION_LIMIT as f64;
+    for (value, expected, why) in [
+        ("[4000.4, 3000]", fixed(4000.0, 3000.0), "whole"),
+        ("[4000, 2999.5]", fixed(4000.0, 3000.0), "whole"),
+        ("[1.4, 7]", fixed(1.0, 7.0), "whole"),
+        ("[1e20, 7]", fixed(limit, 7.0), "maximum"),
+    ] {
+        let (config, warnings) = canvas_toml(value).unwrap();
+        assert_eq!(config.canvas_size, expected, "{value}");
+        assert!(
+            warnings.len() == 1 && warnings[0].contains("canvas.size") && warnings[0].contains(why),
+            "{value}: got {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn toml_canvas_size_zero_negative_non_finite_or_unknown_warns_and_stays_infinite() {
+    for value in [
+        "[0, 3000]",
+        "[4000, -1]",
+        "[0.5, 3000]",
+        "[nan, 3000]",
+        "[4000, inf]",
+        "\"huge\"",
+        "\"\"",
+    ] {
+        let (config, warnings) = canvas_toml(value).unwrap();
+        assert_eq!(config.canvas_size, CanvasSize::Infinite, "{value}");
+        assert!(
+            warnings.len() == 1 && warnings[0].contains("canvas.size"),
+            "{value}: got {warnings:?}"
+        );
+    }
+}
+
+/// As for `[zoom] min`, three numbers included.
+#[test]
+fn toml_canvas_size_of_another_type_fails_the_parse() {
+    for value in [
+        "true",
+        "4000",
+        "[4000]",
+        "[1, 2, 3]",
+        "[\"a\", \"b\"]",
+        "{ w = 1, h = 2 }",
+    ] {
+        assert!(canvas_toml(value).is_err(), "{value}");
+    }
+}
+
+fn home_and_canvas_toml(home: &str, size: &str) -> (Config, Vec<String>) {
+    Config::from_toml_collect(&format!(
+        "[navigation]\nhome = {home}\n[canvas]\nsize = {size}\n"
+    ))
+    .unwrap()
+}
+
+/// Kept as written: navigation is never held to the canvas. A canvas of
+/// 5 x 3 reaches x -2 to 3 and, Y-up, y -2 to 1: its odd row lies below.
+#[test]
+fn toml_home_outside_a_fixed_canvas_is_kept_with_one_notice() {
+    for (home, size, expected) in [
+        ("[3000, -2000]", "[4000, 3000]", (3000.0, 2000.0)),
+        ("[3, 2]", "[5, 3]", (3.0, -2.0)),
+        ("[0, -3]", "[5, 3]", (0.0, 3.0)),
+    ] {
+        let (config, warnings) = home_and_canvas_toml(home, size);
+        assert_eq!(config.home, Point::from(expected), "{home} in {size}");
+        assert!(
+            warnings.len() == 1 && warnings[0].contains("home"),
+            "{home} in {size}: got {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn toml_home_inside_or_on_the_edge_of_a_canvas_or_with_no_fixed_size_says_nothing() {
+    for (home, size) in [
+        ("[2000, -1500]", "[4000, 3000]"),
+        ("[-2000, 1500]", "[4000, 3000]"),
+        ("[3, -2]", "[5, 3]"),
+        ("[-2, 1]", "[5, 3]"),
+        ("[3000, -2000]", "\"windows\""),
+        ("[3000, -2000]", "\"infinite\""),
+    ] {
+        let (_, warnings) = home_and_canvas_toml(home, size);
+        assert!(warnings.is_empty(), "{home} in {size}: got {warnings:?}");
+    }
+}
+
+#[test]
+fn toml_canvas_void_and_outline_default_to_black_and_a_gray_line() {
+    let (config, warnings) = Config::from_toml_collect("").unwrap();
+    assert!(config.canvas_void);
+    assert_eq!(
+        config.canvas_outline,
+        OutputOutlineSettings {
+            color: [0x77, 0x76, 0x7B, 0xFF],
+            thickness: 1,
+            opacity: 1.0,
+        }
+    );
+    assert!(warnings.is_empty(), "got {warnings:?}");
+}
+
+/// Read whatever the size, and dormant without a warning while it is infinite.
+#[test]
+fn toml_canvas_void_and_outline_keys_are_read_without_warning() {
+    for size in ["", "size = \"infinite\"\n", "size = [4000, 3000]\n"] {
+        let (config, warnings) = Config::from_toml_collect(&format!(
+            "[canvas]\n{size}void = false\n\n[canvas.outline]\ncolor = \"#ff000080\"\n\
+             thickness = 3\nopacity = 0.25\n"
+        ))
+        .unwrap();
+        assert!(!config.canvas_void, "{size}");
+        assert_eq!(
+            config.canvas_outline,
+            OutputOutlineSettings {
+                color: [0xFF, 0x00, 0x00, 0x80],
+                thickness: 3,
+                opacity: 0.25,
+            },
+            "{size}"
+        );
+        assert!(warnings.is_empty(), "{size}: got {warnings:?}");
+    }
+}
+
+/// The two tables share a parser, and each warning names the table it came
+/// from.
+#[test]
+fn toml_outline_warnings_name_their_own_table() {
+    for (section, other) in [
+        ("canvas.outline", "output.outline"),
+        ("output.outline", "canvas.outline"),
+    ] {
+        for (key, value) in [
+            ("color", "\"white\""),
+            ("thickness", "-1"),
+            ("opacity", "2.0"),
+        ] {
+            let (config, warnings) =
+                Config::from_toml_collect(&format!("[{section}]\n{key} = {value}\n")).unwrap();
+            assert!(
+                warnings.len() == 1
+                    && warnings[0].contains(section)
+                    && !warnings[0].contains(other),
+                "[{section}] {key} = {value}: got {warnings:?}"
+            );
+            let untouched = if other == "canvas.outline" {
+                &config.canvas_outline
+            } else {
+                &config.output_outline
+            };
+            assert_eq!(*untouched, OutputOutlineSettings::default(), "[{other}]");
+        }
+    }
 }
 
 #[test]
@@ -1244,4 +1638,186 @@ fn backend_gpu_selection_rejects_unknown_values_with_a_warning() {
     assert_eq!(config.backend.render_gpu, RenderGpu::Auto);
     assert_eq!(config.backend.gpus, GpuScope::All);
     assert_eq!(warnings.len(), 2, "{warnings:?}");
+}
+
+#[test]
+fn nested_with_no_mod_key_binds_alt() {
+    let (config, _) = Config::from_toml_collect_for("", true).unwrap();
+    assert!(matches!(
+        config.lookup(&alt(), Keysym::from(keysyms::KEY_q)),
+        Some(Action::CloseWindow)
+    ));
+    assert!(
+        config
+            .lookup(&logo(), Keysym::from(keysyms::KEY_q))
+            .is_none()
+    );
+}
+
+#[test]
+fn nested_with_mod_key_super_binds_super() {
+    let (config, _) = Config::from_toml_collect_for("mod_key = \"super\"", true).unwrap();
+    assert!(matches!(
+        config.lookup(&logo(), Keysym::from(keysyms::KEY_q)),
+        Some(Action::CloseWindow)
+    ));
+    assert!(
+        config
+            .lookup(&alt(), Keysym::from(keysyms::KEY_q))
+            .is_none()
+    );
+}
+
+#[test]
+fn nested_an_unknown_mod_key_falls_back_to_alt() {
+    let (config, warnings) = Config::from_toml_collect_for("mod_key = \"hyper\"", true).unwrap();
+    assert!(matches!(
+        config.lookup(&alt(), Keysym::from(keysyms::KEY_q)),
+        Some(Action::CloseWindow)
+    ));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+}
+
+const POWEROFF: &str = "[keybindings]\n\"mod+alt+shift+q\" = \"exec systemctl poweroff\"\n";
+
+fn alt_shift_q(config: &Config) -> Option<&Action> {
+    config.lookup(
+        &mods(true, false, true, false),
+        Keysym::from(keysyms::KEY_q),
+    )
+}
+
+#[test]
+fn nested_a_binding_naming_mod_and_alt_is_skipped_without_a_warning() {
+    let (config, warnings) = Config::from_toml_collect_for(POWEROFF, true).unwrap();
+    assert_eq!(alt_shift_q(&config), Some(&Action::SuspendWindow));
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn with_mod_key_alt_a_binding_naming_mod_and_alt_is_skipped_with_a_warning() {
+    let (config, warnings) =
+        Config::from_toml_collect(&format!("mod_key = \"alt\"\n{POWEROFF}")).unwrap();
+    assert_eq!(alt_shift_q(&config), Some(&Action::SuspendWindow));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("mod+alt+shift+q"), "{warnings:?}");
+}
+
+/// The error bar names the first warning, so a reload must not shuffle them.
+#[test]
+fn skipped_bindings_are_warned_about_once_each_and_in_one_order() {
+    let toml = r#"
+        mod_key = "alt"
+
+        [keybindings]
+        "mod+alt+up" = "send-to-output up"
+        "mod+alt+down" = "send-to-output down"
+        "mod+alt+left" = "send-to-output left"
+        "mod+alt+right" = "send-to-output right"
+
+        [[window_rules]]
+        app_id = "term"
+        pass_keys = ["mod+alt+up"]
+    "#;
+    for _ in 0..32 {
+        let (_, warnings) = Config::from_toml_collect(toml).unwrap();
+        let named: Vec<_> = warnings.iter().map(|w| w.split('\'').nth(1)).collect();
+        assert_eq!(
+            named,
+            ["down", "left", "right", "up"]
+                .map(|d| format!("mod+alt+{d}"))
+                .iter()
+                .map(|s| Some(s.as_str()))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn not_nested_a_binding_naming_mod_and_alt_binds_super_and_alt() {
+    let (config, warnings) = Config::from_toml_collect(POWEROFF).unwrap();
+    assert_eq!(
+        config.lookup(&mods(true, false, true, true), Keysym::from(keysyms::KEY_q)),
+        Some(&Action::Exec("systemctl poweroff".into()))
+    );
+    assert_eq!(alt_shift_q(&config), None);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn nested_a_combo_naming_mod_and_alt_changes_no_table() {
+    use driftwm::config::{BTN_MIDDLE, PassList};
+    let toml = r#"
+        [keybindings]
+        "mod+alt+q" = "none"
+        "mod+alt" = "zoom-out"
+
+        [mouse.on-window]
+        "mod+alt+middle" = "fill-window"
+
+        [gestures.anywhere]
+        "mod+alt+2-finger-pinch" = "none"
+
+        [[window_rules]]
+        app_id = "term"
+        pass_keys = ["mod+alt+q"]
+        pass_mouse = ["mod+alt+left"]
+    "#;
+    let (config, warnings) = Config::from_toml_collect_for(toml, true).unwrap();
+    let alt_only = Modifiers {
+        alt: true,
+        ..Modifiers::EMPTY
+    };
+    let pinch = GestureTrigger::Pinch { fingers: 2 };
+    assert_eq!(
+        (
+            config.lookup(&alt(), Keysym::from(keysyms::KEY_q)),
+            config.tap_lookup(&alt_only),
+            config.mouse_button_lookup_ctx(&alt(), BTN_MIDDLE, BindingContext::OnWindow),
+            config.gesture_lookup(&alt(), &pinch, BindingContext::OnCanvas),
+            &config.window_rules[0].pass_keys,
+            &config.window_rules[0].pass_mouse,
+        ),
+        (
+            Some(&Action::CloseWindow),
+            None,
+            Some(&MouseAction::Action(Action::FitWindowSnapped)),
+            Some(&GestureConfigEntry::Continuous(ContinuousAction::Zoom)),
+            &PassList::None,
+            &PassList::None,
+        )
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// The order a table's entries come out of the TOML differs from load to load.
+#[test]
+fn two_spellings_of_one_combo_resolve_the_same_way_on_every_load() {
+    use driftwm::config::BTN_MIDDLE;
+    let nested = r#"
+        [keybindings]
+        "mod+q" = "zoom-in"
+        "alt+q" = "zoom-out"
+
+        [mouse.on-window]
+        "mod+middle" = "fill-window"
+        "alt+middle" = "maximize-window"
+    "#;
+    let spelled_twice = "[keybindings]\n\"super+x\" = \"zoom-in\"\n\"logo+x\" = \"zoom-out\"\n";
+    for _ in 0..64 {
+        let (config, _) = Config::from_toml_collect_for(nested, true).unwrap();
+        assert_eq!(
+            config.lookup(&alt(), Keysym::from(keysyms::KEY_q)),
+            Some(&Action::ZoomOut)
+        );
+        assert_eq!(
+            config.mouse_button_lookup_ctx(&alt(), BTN_MIDDLE, BindingContext::OnWindow),
+            Some(&MouseAction::Action(Action::FitWindow))
+        );
+        let (config, _) = Config::from_toml_collect(spelled_twice).unwrap();
+        assert_eq!(
+            config.lookup(&logo(), Keysym::from(keysyms::KEY_x)),
+            Some(&Action::ZoomIn)
+        );
+    }
 }

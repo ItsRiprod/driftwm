@@ -2,9 +2,9 @@
 
 Open work that is not filed as an issue, grouped by area. Behaviour that reads
 like a bug but is settled — what input hit-tests, what a configured size means,
-the inert resize band — lives in [caveats.md](caveats.md); do not re-file it
-here. Line numbers drift; re-verify on pickup. Profiling tooling:
-[profiling.md](profiling.md).
+what the resize band and a drawn border take — lives in
+[caveats.md](caveats.md); do not re-file it here. Line numbers drift; re-verify
+on pickup. Profiling tooling: [profiling.md](profiling.md).
 
 ## Pointer focus
 
@@ -47,12 +47,19 @@ here. Line numbers drift; re-verify on pickup. Profiling tooling:
 
 ## Virtual keyboard
 
-The vendored protocol goes away once driftwm bumps past Smithay's virtual
-keyboard rework (upstream PR 2159, handler-based, routed through
-`process_input_event`): both vendoring reasons — the un-wrappable blanket
-dispatch, and compositor bindings from a virtual key — disappear. Port the
-seat-keymap swap and its layout/caps/num save-restore; keep the text dedup.
-Everything below is worth doing only if that bump is far off.
+Smithay's virtual keyboard is handler-based (`VirtualKeyboardHandler::
+process_virtual_keyboard_event`, events through the same input pipeline as a
+physical key), and its user data is not a blanket-dispatched generic, so
+neither vendoring reason — the un-wrappable blanket dispatch, and compositor
+bindings from a virtual key — holds against the pinned revision; the vendored
+copy stays until driftwm ports to it. Port the seat-keymap swap and its
+layout/caps/num save-restore; keep the text dedup. Everything below is worth
+doing only if that port is far off.
+
+- **Modifier order.** The vendored copy relays a client `modifiers` request at
+  arrival (before or after its `key`, as the client sent them); smithay's seat
+  path sends the `key` and then the `modifiers` it caused. A port inherits
+  smithay's order.
 
 - **A failed restore loses the record.** `restore_seat_keymap` takes
   `foreign_keymaps` before `KeymapFile::send` can fail, so a client whose
@@ -64,7 +71,8 @@ Everything below is worth doing only if that bump is far off.
   toolkits, but wrong; record the target `wl_keyboard` per forwarded key, or
   clear `forwarded` on focus change.
 - **No idle activity from virtual keys.** `notify_activity` runs only on the
-  physical path, so remote or scripted typing never resets the idle timer.
+  physical path and at unlock, so remote or scripted typing never resets the
+  idle timer.
 - **`virtual_key_binding` lacks the `layout_independent` fallback** the physical
   filter applies (`src/input/keyboard.rs`); an on-screen keyboard on a
   non-Latin layout misses Latin-named bindings.
@@ -72,26 +80,26 @@ Everything below is worth doing only if that bump is far off.
   neither, or as pressed.
 - **`KeymapFormat::NoKeymap` is rejected**, then the client is fatally errored
   on its first key. Accepting it as "keycodes are in the seat's keymap" is what
-  the upstream rework does.
+  the handler-based version does.
 - **Serials go backwards within one batch.** The key's serial is minted before
   `restore_seat_keymap` mints its own for the `modifiers` resync, so the client
-  sees `modifiers(N+k)` then `key(N)`. Nothing requires monotonicity; free to
-  fix by minting after the restore.
+  sees `modifiers(N+k)` then `key(N)`, against the serial rule in `caveats.md`.
+  Fix by minting after the restore.
 - **`held_keymap_count` filters dead weaks**, so the leak counter is blind to
   the one thing that accumulates — stale records for destroyed `wl_keyboard`s.
   Bounded in practice by the `retain` in `send_keymap`, but the diagnostic does
   not prove it.
 - **Upstream: `Keymap::new_from_fd` mmaps `size` bytes with no fstat or cap**, so
   a client-supplied `size` past the backing file SIGBUSes the compositor on the
-  first read. driftwm reads instead of mapping; worth an upstream issue since it
-  survives the rework.
+  first read. driftwm reads instead of mapping. Smithay/smithay#2262 (open) adds
+  a size check; its review says a client can still shrink the file afterwards.
 
 ## Touch and tablet
 
 - **A touch drag the compositor takes over never ends the app's touch point.**
   The xdg move request arrives after the hardware frame that settled the
   finger's `down`, and smithay's `cancel` skips settled slots, so
-  `cancel_unframed_touch` at the move-request sites has nothing to revoke: the
+  `cancel_unframed_touch` at the move-request site has nothing to revoke: the
   app keeps a live touch point until its slot is reused by a later `down`.
   Ending it properly means a synthetic `up` (or `cancel`) on that slot alone
   before the grab installs; smithay has no per-slot cancel, so the `up` is the
@@ -138,17 +146,35 @@ Everything below is worth doing only if that bump is far off.
 - **Upstream: a client binding tablet-v2 while the pen is already in proximity
   gets `proximity_in` and `frame` but no position** — smithay's late-bind path
   carries a literal TODO for axis, motion and button. The client knows it is in
-  proximity but not where until the next pen event. Relevant to issue 280 if
-  the app binds lazily on first contact.
+  proximity but not where until the next pen event. Matters for an app that
+  binds tablet-v2 lazily on first contact.
 
-## Next smithay bump
+## Smithay workarounds that duplicate upstream
 
-- **`remove_constraint` changes shape** (upstream `e3d461a0`): the handler takes
-  a `ConstraintRemove` enum and runs outside the constraint closure. The
-  signature at `src/handlers/mod.rs` breaks, and part of the rationale for the
-  snapshot lint in `src/input/constraint.rs` becomes moot.
-- **winit moves to `0.31.0-beta.3`** (upstream `73f2570c`); the beta.2 pin in
-  `Cargo.lock` and its note in `Cargo.toml` go with it.
+- **Layer and lock orphan-commit neutralisers.** Smithay's layer and lock
+  pre-commit hooks return early while their role object is destroyed, which
+  is what `LayerDestroyedMarker` (`src/handlers/layer_shell.rs`, set in
+  `layer_destroyed`, cleared in `new_layer_surface`), the layer branch of the
+  `new_surface` hook (`src/handlers/compositor.rs`) and
+  `neutralise_orphaned_lock_commit` (same file, with `LockRoleMarker` in
+  `src/handlers/mod.rs`) were added for. Removing them reopens one case: a
+  `wl_surface` with two live roles whose stale role is destroyed, after which
+  smithay's hook validates the live role against zeroed state and posts errors
+  on it. Decide whether that case, which needs a client protocol violation, is
+  worth keeping them for. Tests that lose their point: the
+  `an_orphaned_layer_commit_*` and `a_role_recreated_after_an_orphaned_*` pair
+  in `src/tests/configure_sequences.rs`, and the `an_orphaned_lock_commit_*`
+  family with `orphan_the_role` and the retake and declined-role tests in
+  `src/tests/session_lock.rs`; the "still errors" guards test smithay's own
+  checks and stay.
+- **`LibinputBatches` does not forward `before_sleep`.** Smithay's libinput
+  source wakes itself through that hook (`NEEDS_EXTRA_LIFECYCLE_EVENTS`)
+  when libinput has events queued. `take_startup_devices` drains by hand; the
+  resume path (`libinput.resume()` in the session handler) drains nothing and
+  leaves what suspend and resume queue until the fd next wakes. Forwarding the
+  inner hook would cover both. `take_startup_devices` also keeps only
+  `DeviceAdded` on purpose (lid and tablet-mode toggles and tool proximity are
+  dropped), which a forwarded wake-up would deliver whole.
 
 ## Performance
 

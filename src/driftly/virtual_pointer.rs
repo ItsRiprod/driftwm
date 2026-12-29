@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState, Device,
-    DeviceCapability, Event, InputBackend, InputEvent, PointerAxisEvent, PointerButtonEvent,
-    PointerMotionAbsoluteEvent, PointerMotionEvent, UnusedEvent,
+    DeviceCapability, Event, InputBackend, InputEvent, InputTime, PointerAxisEvent,
+    PointerButtonEvent, PointerMotionAbsoluteEvent, PointerMotionEvent, UnusedEvent,
 };
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols_wlr::virtual_pointer::v1::server::{
@@ -144,8 +144,8 @@ pub struct VirtualAxis {
 macro_rules! virtual_event {
     ($($event:ty),*) => {$(
         impl Event<VirtualPointerBackend> for $event {
-            fn time(&self) -> u64 {
-                u64::from(self.time) * 1000
+            fn time(&self) -> InputTime {
+                InputTime::from_millis(self.time)
             }
 
             fn device(&self) -> VirtualPointer {

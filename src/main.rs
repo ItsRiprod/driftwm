@@ -5,6 +5,7 @@ mod grabs;
 mod handlers;
 mod input;
 mod ipc;
+mod listener;
 mod region;
 mod render;
 mod signals;
@@ -15,14 +16,13 @@ mod tests;
 mod xwayland;
 
 use clap::Parser;
-use state::{ClientState, DriftWm};
-use std::sync::Arc;
+use state::DriftWm;
 
 /// A trackpad-first infinite canvas Wayland compositor.
 ///
-/// With no subcommand, starts the compositor, auto-detecting the backend (udev
-/// on a TTY, winit when nested). The `msg` subcommand instead talks to an
-/// already-running instance over its IPC socket.
+/// Without a subcommand it starts the compositor, with the udev backend on a TTY
+/// and the winit one in a window on another desktop. `msg` controls a running
+/// driftwm over its IPC socket.
 #[derive(Parser)]
 #[command(
     name = "driftwm",
@@ -30,17 +30,19 @@ use std::sync::Arc;
     after_help = concat!("Documentation & source: ", env!("CARGO_PKG_REPOSITORY"))
 )]
 struct Cli {
-    /// Backend to use (default: udev on a TTY, winit if nested)
+    /// Backend to use (default: udev on a TTY, winit in a window on another
+    /// desktop)
     #[arg(long, value_name = "udev|winit")]
     backend: Option<String>,
-    /// Use an alternate config file
+    /// Use this config file instead of the default one
     #[arg(long, value_name = "PATH")]
     config: Option<std::path::PathBuf>,
-    /// Validate the config and exit
+    /// Check the config and exit
     #[arg(long)]
     check_config: bool,
-    /// Durable session file path. Overrides the default; lets a nested winit
-    /// dev session opt into session restore (it skips it otherwise).
+    /// Use this session file instead of the default one. With it, driftwm in a
+    /// window on another desktop saves and restores the session too, which it
+    /// skips otherwise
     #[arg(long, value_name = "PATH")]
     session_file: Option<std::path::PathBuf>,
     #[command(subcommand)]
@@ -49,20 +51,22 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Sub {
-    /// Send a command to the running compositor over its IPC socket.
+    /// Send a command to the running driftwm over its IPC socket.
     ///
-    /// Auto-targets the instance named by `WAYLAND_DISPLAY` (override with
-    /// `DRIFTWM_SOCKET`).
+    /// Reaches the driftwm of the session it runs in (`WAYLAND_DISPLAY`).
+    /// `DRIFTWM_SOCKET` names another socket and wins.
     ///
-    /// A window command selects its target by `app_id` substring
-    /// (case-insensitive) or by `--id <n>`, the stable id `state` prints.
-    /// Widgets match no `app_id` search — reach one by `--id`.
+    /// Most window commands find their window by part of its `app_id` (upper
+    /// and lower case are the same) or by `--id <n>`, the number `state`
+    /// prints. `move`, `resize`, `opacity` and `pin` take `--id` only. With
+    /// neither, a command acts on the focused window, except
+    /// `relaunch-command`. An `app_id` never finds a widget: use `--id`.
     ///
-    /// Add `--json` for the raw JSON reply. A command that fails (bad value, no
-    /// match, no focused window) prints an error to stderr and exits non-zero,
-    /// so scripts can branch on it.
+    /// `--json` prints the JSON reply. A command that fails prints an error and
+    /// exits with a code other than 0. Without `--json` the error goes to
+    /// stderr, with `--json` the `{"Err":...}` reply goes to stdout.
     Msg {
-        /// Print the raw JSON reply
+        /// Print the JSON reply
         #[arg(long, global = true)]
         json: bool,
         #[command(subcommand)]
@@ -159,6 +163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "udev".to_string()
         }
     });
+    let nested = backend_name != "udev";
 
     let mut event_loop: smithay::reexports::calloop::EventLoop<DriftWm> =
         smithay::reexports::calloop::EventLoop::try_new()?;
@@ -173,6 +178,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         display.handle(),
         event_loop.handle(),
         event_loop.get_signal(),
+        nested,
     );
 
     // Scan the desktop-entry database off-thread so the first `suspend-window`
@@ -184,7 +190,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // before backend init so udev's connector scan can seed fresh-boot cameras.
     data.session_store.path = match &cli.session_file {
         Some(path) => Some(path.clone()),
-        None if backend_name == "udev" => driftwm::session::default_session_path(),
+        None if !nested => driftwm::session::default_session_path(),
         None => None,
     };
     data.state_file.dir = state::state_file_dir_for(
@@ -195,7 +201,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     data.load_session();
 
-    // Initialize backend BEFORE setting WAYLAND_DISPLAY.
+    // The nested backend reads the host's display from the process environment,
+    // which stays as the host left it.
     match backend_name.as_str() {
         "udev" => backend::udev::init_udev(&mut event_loop, &mut data)?,
         _ => backend::winit::init_winit(&mut event_loop, &mut data)?,
@@ -220,24 +227,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(smithay::reexports::calloop::PostAction::Continue)
         })?;
 
-    let listening_socket = smithay::wayland::socket::ListeningSocketSource::new_auto()?;
+    // From wayland-1 up: wayland-0 is where a client with no WAYLAND_DISPLAY
+    // looks, which may be another compositor's.
+    let listening_socket =
+        smithay::reexports::wayland_server::ListeningSocket::bind_auto("wayland", 1..33)?;
     let socket_name = listening_socket
         .socket_name()
+        .expect("a socket bound by name has one")
         .to_string_lossy()
         .into_owned();
     tracing::info!("Listening on WAYLAND_DISPLAY={socket_name}");
-    unsafe { std::env::set_var("WAYLAND_DISPLAY", &socket_name) };
-    unsafe { std::env::set_var("XDG_SESSION_TYPE", "wayland") };
-    unsafe { std::env::set_var("XDG_CURRENT_DESKTOP", driftly::DESKTOP) };
     // Toolkit env vars (MOZ_ENABLE_WAYLAND, QT_QPA_PLATFORM, ...) live in
     // Config::load() with user [env] overrides taking precedence.
-    unsafe { std::env::set_var("XDG_SESSION_CLASS", "user") };
-    unsafe { std::env::set_var("XDG_SESSION_DESKTOP", driftly::DESKTOP) };
-
-    // Add WAYLAND_DISPLAY to child_env for autostart commands
-    data.config
-        .child_env
-        .insert("WAYLAND_DISPLAY".to_string(), socket_name.clone());
+    data.set_session_env(&socket_name);
 
     // The IPC socket name derives from WAYLAND_DISPLAY, so start it now that the
     // wayland display is known — this lets `driftwm msg` auto-target this instance.
@@ -249,18 +251,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A nested instance is a window inside another session: exporting its
     // displays would point that session's services and D-Bus activations at
     // sockets that go away with the window.
-    let export_to_session = backend_name == "udev";
+    let export_to_session = !nested;
 
     // Export only session-level vars to systemd and D-Bus. Pass them through
     // Command::env() rather than relying on process env — the policy is "don't
     // touch process env at runtime", so the shell-out gets only what we hand it.
     if export_to_session {
         let session_vars = [
-            ("WAYLAND_DISPLAY", socket_name.as_str()),
-            ("XDG_CURRENT_DESKTOP", driftly::DESKTOP),
-            ("XDG_SESSION_TYPE", "wayland"),
-            ("XDG_SESSION_DESKTOP", driftly::DESKTOP),
-        ];
+            "WAYLAND_DISPLAY",
+            "XDG_CURRENT_DESKTOP",
+            "XDG_SESSION_TYPE",
+            "XDG_SESSION_DESKTOP",
+        ]
+        .map(|name| (name, data.session_env[name].as_str()));
         let names = session_vars
             .iter()
             .map(|(k, _)| *k)
@@ -292,19 +295,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!("Failed to send READY=1 to systemd: {e}");
     }
 
-    event_loop
-        .handle()
-        .insert_source(listening_socket, |stream, _, data: &mut DriftWm| {
-            tracing::info!("New client connected");
-            if let Err(e) = data
-                .display_handle
-                .insert_client(stream, Arc::new(ClientState::default()))
-            {
-                tracing::warn!("Failed to insert client: {e}");
-            }
-        })?;
+    listener::listen_wayland(&event_loop.handle(), listening_socket)?;
 
-    driftly::config_watch::install(&event_loop.handle());
+    data.watch_config(driftwm::config::config_path());
 
     // Drives the off-screen frame-callback heartbeat when no rendering is
     // happening (#141); see send_frame_callbacks_fallback. Must stay strictly
@@ -347,6 +340,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!("Starting event loop — launch apps with: WAYLAND_DISPLAY={socket_name} <app>");
     let run_result = event_loop.run(None, &mut data, |data| {
+        // Before the render: on an idle loop the outputs it marks dirty are
+        // drawn by this same pass. Before the settle too, which then sees a
+        // flight this arms.
+        data.keep_up_canvas_box();
+        // Ahead of the render, so a rest that redraws the bars at a new density
+        // is drawn in this turn: after it the loop may sleep until the next
+        // input or the one-second heartbeat. A flight this render lands is
+        // looked at in the turn its frame wakes, and counts as moving until
+        // then.
+        data.settle_sharp_zoom(std::time::Instant::now());
         backend::udev::render_if_needed(data);
         // Expire suspend / real-close marks a refused close left behind, and
         // garbage-collect pending relaunches past their deadline. The fixture

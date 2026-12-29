@@ -22,6 +22,12 @@ fn parse_modifiers(parts: &[&str], mod_key: ModKey) -> Result<Modifiers, String>
     Ok(mods)
 }
 
+pub(super) fn names_modifier(combo: &str, name: &str) -> bool {
+    combo
+        .split('+')
+        .any(|part| part.trim().eq_ignore_ascii_case(name))
+}
+
 /// True if every `+`-separated token names a modifier — a combo with no keysym,
 /// so it's a tap-modifier binding rather than a `parse_key_combo`. Modifier names
 /// are never valid keysym names, so this never shadows a real key binding.
@@ -111,6 +117,10 @@ pub fn parse_action(s: &str) -> Result<Action, String> {
             let cmd = arg.ok_or("spawn requires a command argument")?;
             Ok(Action::Spawn(cmd.to_string()))
         }
+        "spawn-locked" => {
+            let cmd = arg.ok_or("spawn-locked requires a command argument")?;
+            Ok(Action::SpawnLocked(cmd.to_string()))
+        }
         "exec-terminal" => Ok(Action::ExecTerminal),
         "exec-launcher" => Ok(Action::ExecLauncher),
         "close-window" => Ok(Action::CloseWindow),
@@ -194,8 +204,8 @@ pub fn parse_action(s: &str) -> Result<Action, String> {
         "zoom-to-fit" => Ok(Action::ZoomToFit),
         "zoom-to-fit-snapped" => Ok(Action::ZoomToFitSnapped),
         "toggle-fullscreen" => Ok(Action::ToggleFullscreen),
-        "fit-window" => Ok(Action::FitWindow),
-        "fit-window-snapped" => Ok(Action::FitWindowSnapped),
+        "maximize-window" | "fit-window" => Ok(Action::FitWindow),
+        "maximize-window-snapped" | "fit-window-snapped" => Ok(Action::FitWindowSnapped),
         "fill-window" => Ok(Action::FillWindow),
         "send-to-output" => {
             let dir = parse_direction(arg.ok_or("send-to-output requires a direction")?)?;
@@ -274,13 +284,13 @@ pub const ACTION_NAMES: &[(&str, &str)] = &[
     ("exec-launcher", "exec-launcher"),
     ("exec-terminal", "exec-terminal"),
     ("fill-window", "fill-window"),
-    ("fit-window", "fit-window"),
-    ("fit-window-snapped", "fit-window-snapped"),
     ("focus-center", "focus-center"),
     ("focus-nearest", "focus-nearest up"),
     ("go-to-bookmark", "go-to-bookmark 1"),
     ("grow-window", "grow-window up"),
     ("home-toggle", "home-toggle"),
+    ("maximize-window", "maximize-window"),
+    ("maximize-window-snapped", "maximize-window-snapped"),
     ("move-to-bookmark", "move-to-bookmark 1"),
     ("move-to-snap", "move-to-snap up"),
     ("nudge-window", "nudge-window up"),
@@ -294,6 +304,7 @@ pub const ACTION_NAMES: &[(&str, &str)] = &[
     ("set-trackpad", "set-trackpad toggle"),
     ("shrink-window", "shrink-window up"),
     ("spawn", "spawn foo"),
+    ("spawn-locked", "spawn-locked foo"),
     ("suspend-window", "suspend-window"),
     ("switch-layout", "switch-layout next"),
     ("toggle-cursor-pan", "toggle-cursor-pan"),
@@ -327,10 +338,49 @@ pub fn parse_mouse_action(s: &str) -> Result<MouseAction, String> {
         "center-nearest" => Ok(MouseAction::CenterNearest),
         "focus-nearest" => Ok(MouseAction::FocusNearest),
         other => {
+            if other.split_whitespace().next() == Some("adaptive-pan") {
+                return parse_adaptive_pan_action(other).map(MouseAction::AdaptivePan);
+            }
             let action = parse_action(other)?;
             Ok(MouseAction::Action(action))
         }
     }
+}
+
+/// Whether the pointer's dispatch of `trigger` runs `action`; the error says
+/// which triggers it needs. A button presses or drags, a wheel notch steps
+/// once, a scroll moves by how far it scrolled.
+pub fn mouse_action_fits(trigger: &MouseTrigger, action: &MouseAction) -> Result<(), String> {
+    let (button, notch, scroll) = match trigger {
+        MouseTrigger::Button(_) => (true, false, false),
+        MouseTrigger::WheelUp | MouseTrigger::WheelDown => (false, true, false),
+        MouseTrigger::TrackpadScroll | MouseTrigger::WheelScroll => (false, false, true),
+    };
+    let (fits, needs) = match action {
+        MouseAction::MoveWindow
+        | MouseAction::MoveSnappedWindows
+        | MouseAction::ResizeWindow
+        | MouseAction::ResizeWindowSnapped
+        | MouseAction::AdaptivePan(_) => (button, "a button"),
+        // With a direction it is a plain action, which a notch runs and a
+        // scroll does not.
+        MouseAction::CenterNearest | MouseAction::FocusNearest if notch => {
+            (button, "a button, or a direction after it")
+        }
+        MouseAction::CenterNearest | MouseAction::FocusNearest => (button, "a button"),
+        MouseAction::PanViewport => (
+            button || scroll,
+            "a button, trackpad-scroll or wheel-scroll",
+        ),
+        MouseAction::Zoom => (scroll, "trackpad-scroll or wheel-scroll"),
+        MouseAction::Action(_) => (button || notch, "a button, wheel-up or wheel-down"),
+    };
+    if fits {
+        return Ok(());
+    }
+    let action = action.to_string();
+    let name = action.split_whitespace().next().unwrap_or_default();
+    Err(format!("{name} needs {needs}"))
 }
 
 /// `parse_direction` for the actions with no diagonal reading.
@@ -423,6 +473,26 @@ pub fn parse_gesture_trigger(s: &str) -> Result<GestureTrigger, String> {
     }
 }
 
+/// Parse an adaptive-pan action string like "adaptive-pan center 500".
+pub fn parse_adaptive_pan_action(s: &str) -> Result<AdaptivePanAction, String> {
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() != 3 || parts[0] != "adaptive-pan" {
+        return Err("expected 'adaptive-pan <center|focus> <ms>'".to_string());
+    }
+    let pan_type = match parts[1] {
+        "center" => AdaptivePanType::Center,
+        "focus" => AdaptivePanType::Focus,
+        _ => return Err("expected 'center' or 'focus'".to_string()),
+    };
+    let threshold_ms = parts[2]
+        .parse::<u32>()
+        .map_err(|_| "threshold must be a number (ms)".to_string())?;
+    Ok(AdaptivePanAction {
+        pan_type,
+        threshold_ms,
+    })
+}
+
 /// Check if an action string names a continuous action.
 fn parse_continuous_action(s: &str) -> Option<ContinuousAction> {
     match s {
@@ -432,7 +502,13 @@ fn parse_continuous_action(s: &str) -> Option<ContinuousAction> {
         "move-snapped-windows" => Some(ContinuousAction::MoveSnappedWindows),
         "resize-window" => Some(ContinuousAction::ResizeWindow),
         "resize-window-snapped" => Some(ContinuousAction::ResizeWindowSnapped),
-        _ => None,
+        _ => {
+            // Try adaptive-pan parsing
+            if let Ok(action) = parse_adaptive_pan_action(s) {
+                return Some(ContinuousAction::AdaptivePan(action));
+            }
+            None
+        }
     }
 }
 
@@ -449,6 +525,11 @@ fn parse_threshold_action(s: &str) -> Result<Option<ThresholdAction>, String> {
     }
     if parse_continuous_action(s).is_some() {
         return Ok(None);
+    }
+    // A well-formed adaptive-pan is continuous, so one reaching here has bad
+    // arguments, which its own parser names.
+    if s.split_whitespace().next() == Some("adaptive-pan") {
+        return parse_adaptive_pan_action(s).map(|_| None);
     }
     match parse_action(s) {
         Ok(action) => Ok(Some(ThresholdAction::Fixed(action))),
@@ -659,6 +740,7 @@ mod tests {
             Action::ExecTerminal => "exec-terminal",
             Action::ExecLauncher => "exec-launcher",
             Action::Spawn(_) => "spawn",
+            Action::SpawnLocked(_) => "spawn-locked",
             Action::CloseWindow => "close-window",
             Action::SuspendWindow => "suspend-window",
             Action::NudgeWindow(_) => "nudge-window",
@@ -681,8 +763,8 @@ mod tests {
             Action::ZoomToFit => "zoom-to-fit",
             Action::ZoomToFitSnapped => "zoom-to-fit-snapped",
             Action::ToggleFullscreen => "toggle-fullscreen",
-            Action::FitWindow => "fit-window",
-            Action::FitWindowSnapped => "fit-window-snapped",
+            Action::FitWindow => "maximize-window",
+            Action::FitWindowSnapped => "maximize-window-snapped",
             Action::FillWindow => "fill-window",
             Action::SendToOutput(_) => "send-to-output",
             Action::SendCursorToOutput(_) => "send-cursor-to-output",

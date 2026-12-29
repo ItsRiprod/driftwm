@@ -12,7 +12,8 @@ use smithay::utils::{Logical, Point};
 use super::input_backend::{FakeDevice, click};
 use super::real::TempDir;
 use super::{
-    Fixture, TICK, adopt_last_configure, config, is_activated, map_window, settle, window_by_app_id,
+    Fixture, PositionOfI32, TICK, adopt_last_configure, config, is_activated, map_window, settle,
+    window_by_app_id,
 };
 use crate::ipc::dispatch;
 use crate::ipc::protocol::{Request, Response};
@@ -276,8 +277,7 @@ widget = "movable"
         os.camera_target = None;
         os.zoom_target = None;
     });
-    f.state()
-        .map_window(widget.clone(), Point::from((100, 100)), false);
+    f.state().map_window(widget.clone(), (100, 100), false);
     click(
         &mut f,
         &FakeDevice::mouse(),
@@ -348,10 +348,10 @@ fn move_to_bookmark_unset_name_is_a_no_op() {
     map_window(&mut f, id, "term", (400, 300));
     let window = window_by_app_id(&mut f, "term").unwrap();
 
-    let before = f.state().stage.position_of(&window).unwrap();
+    let before = f.state().stage.position_of_i32(&window).unwrap();
     f.state()
         .execute_action(&Action::MoveToBookmark("nope".into()));
-    let after = f.state().stage.position_of(&window).unwrap();
+    let after = f.state().stage.position_of_i32(&window).unwrap();
     assert_eq!(before, after);
 }
 

@@ -85,6 +85,33 @@ pub fn place_auto(
     viewport_center: (f64, f64),
     gap: f64,
 ) -> Option<(f64, f64)> {
+    place_auto_within(
+        windows,
+        focused_idx,
+        cluster_eligible,
+        new_w,
+        new_h,
+        viewport_center,
+        gap,
+        |_| true,
+    )
+}
+
+/// [`place_auto`] offering only a slot whose top-left `fits` accepts.
+#[allow(clippy::too_many_arguments)]
+pub fn place_auto_within(
+    windows: &[Rect],
+    focused_idx: usize,
+    cluster_eligible: &HashSet<usize>,
+    new_w: f64,
+    new_h: f64,
+    viewport_center: (f64, f64),
+    gap: f64,
+    fits: impl Fn((f64, f64)) -> bool,
+) -> Option<(f64, f64)> {
+    let place = |m: &Rect, m_idx, edge, mode| {
+        try_place(m, windows, m_idx, new_w, new_h, edge, mode, gap).filter(|&pos| fits(pos))
+    };
     if focused_idx >= windows.len() || !cluster_eligible.contains(&focused_idx) {
         return None;
     }
@@ -120,8 +147,7 @@ pub fn place_auto(
             for mode in [FitMode::Full, FitMode::Partial] {
                 let mut best: Option<(usize, (f64, f64))> = None;
                 for &edge in &edges {
-                    if let Some(pos) = try_place(&m, windows, m_idx, new_w, new_h, edge, mode, gap)
-                    {
+                    if let Some(pos) = place(&m, m_idx, edge, mode) {
                         let cand = Rect {
                             x: pos.0,
                             y: pos.1,
@@ -146,8 +172,7 @@ pub fn place_auto(
             // edge.
             for edge in edges {
                 for mode in [FitMode::Full, FitMode::Partial] {
-                    if let Some(pos) = try_place(&m, windows, m_idx, new_w, new_h, edge, mode, gap)
-                    {
+                    if let Some(pos) = place(&m, m_idx, edge, mode) {
                         return Some(pos);
                     }
                 }
@@ -425,8 +450,8 @@ fn try_place(
                     continue; // Full pass would have returned this.
                 }
                 // par_lo ∈ [a, b] AND positive overlap with M.
-                let lo = a.max(m_par_lo - new_par_len + 1e-9);
-                let hi = b.min(m_par_hi - 1e-9);
+                let lo = a.max(just_above(m_par_lo - new_par_len));
+                let hi = b.min(just_below(m_par_hi));
                 if hi < lo {
                     continue;
                 }
@@ -447,6 +472,18 @@ fn try_place(
         Edge::Bottom | Edge::Top => (new_par_lo, new_perp_lo),
     };
     Some(pos)
+}
+
+/// `v` plus a margin that keeps a bound strict: 1e-9, or one float step where
+/// that is more. Below 2^24 the two agree; from 2^24 up 1e-9 rounds away, and a
+/// window touching the anchor only at a corner would count as beside it.
+fn just_above(v: f64) -> f64 {
+    (v + 1e-9).max(v.next_up())
+}
+
+/// `v` minus the margin of [`just_above`].
+fn just_below(v: f64) -> f64 {
+    (v - 1e-9).min(v.next_down())
 }
 
 /// Complement of `forbidden` on the real line; overlapping inputs merge.
@@ -756,6 +793,46 @@ mod tests {
         ];
         let pos = place(&ws, 0, 100.0, 100.0, (1000.0, 100.0)).unwrap();
         assert_eq!(pos, (204.0, 50.0));
+    }
+
+    /// The right strip is free only above a blocker, up to where a new window
+    /// would just touch F's corner. That is no overlap, so the Right edge is
+    /// refused and the window goes below F: near the origin and far out.
+    #[test]
+    fn a_strip_that_only_reaches_the_corner_is_refused_far_out_too() {
+        let place_at = |base: f64| {
+            let ws = vec![
+                r(base, base, 200.0, 200.0),
+                r(base + 204.0, base + 4.0, 100.0, 2000.0),
+            ];
+            let vc = (base + 1000.0, base + 100.0);
+            let (x, y) = place(&ws, 0, 50.0, 100.0, vc).unwrap();
+            (x - base, y - base)
+        };
+        assert_eq!(place_at(0.0), (75.0, 204.0));
+        assert_eq!(place_at(1e12), (75.0, 204.0));
+    }
+
+    /// The same strip with the strict bound taken at `corner`: just under
+    /// 2^24, where 1e-9 still moves a coordinate, and from 2^24 up, where it
+    /// would round away.
+    #[test]
+    fn a_strip_that_only_reaches_the_corner_is_refused_from_two_to_the_24_up() {
+        // F's top less the new window's height is where the bound is taken.
+        let place_at = |corner: f64| {
+            let (fx, fy) = (corner, corner + 100.0);
+            let ws = vec![
+                r(fx, fy, 200.0, 200.0),
+                r(fx + 204.0, fy + 4.0, 100.0, 2000.0),
+            ];
+            let (x, y) = place(&ws, 0, 50.0, 100.0, (fx + 1000.0, fy + 100.0)).unwrap();
+            (corner, (x - fx, y - fy))
+        };
+        let corners = [2f64.powi(24) - 1.0, 2f64.powi(24) + 1.0, 1e8, 1e9];
+        assert_eq!(
+            corners.map(place_at),
+            corners.map(|corner| (corner, (75.0, 204.0)))
+        );
     }
 
     #[test]

@@ -21,7 +21,7 @@ fn window_at(f: &mut Fixture, app_id: &str, pos: (i32, i32)) -> Window {
     map_window(f, id, app_id, (400, 300));
     let window = window_by_app_id(f, app_id).unwrap();
     f.state()
-        .map_window(StageWindow::Client(window.clone()), Point::from(pos), false);
+        .map_window(StageWindow::Client(window.clone()), pos, false);
     window
 }
 

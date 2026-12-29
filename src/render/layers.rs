@@ -156,7 +156,7 @@ pub(super) fn build_canvas_layer_elements<R: DriftRenderer>(
     output_scale: f64,
     camera: Point<f64, Logical>,
     zoom: f64,
-    visible_rect: Rectangle<i32, Logical>,
+    visible_rect: Rectangle<f64, Logical>,
 ) -> Vec<OutputRenderElements<R>> {
     let scale: Scale<f64> = output_scale.into();
     let mut elements = Vec::new();
@@ -164,9 +164,11 @@ pub(super) fn build_canvas_layer_elements<R: DriftRenderer>(
     // Topmost first — element lists are front-to-back (see
     // `canvas_layer_indices_sorted` for the z-order contract).
     for idx in state.canvas_layer_indices_sorted() {
-        let (surface_id, inner_logical, physical_loc) = {
+        let (surface_id, inner_logical, physical_loc, nudge) = {
             let cl = &state.canvas_layers[idx];
-            let Some(pos) = cl.position else { continue };
+            let Some(pos) = cl.position else {
+                continue;
+            };
             let bbox = cl.surface.bbox();
             if bbox.size.w <= 0 || bbox.size.h <= 0 {
                 continue;
@@ -175,20 +177,26 @@ pub(super) fn build_canvas_layer_elements<R: DriftRenderer>(
             // would otherwise re-render and re-compose its output at full FPS.
             // Popups included, so a menu overhanging the widget body still
             // renders when only the menu is on-screen.
-            let mut canvas_bbox = cl.surface.bbox_with_popups();
-            canvas_bbox.loc += pos;
+            let mut canvas_bbox = cl.surface.bbox_with_popups().to_f64();
+            canvas_bbox.loc += pos.to_f64();
             if !visible_rect.overlaps(canvas_bbox) {
                 continue;
             }
-            let rel_x = pos.x as f64 - camera.x;
-            let rel_y = pos.y as f64 - camera.y;
-            let physical_loc =
-                Point::<f64, Logical>::from((rel_x, rel_y)).to_physical_precise_round(output_scale);
+            let rel_x = pos.x() - camera.x;
+            let rel_y = pos.y() - camera.y;
+            let render_loc = Point::<f64, Logical>::from((rel_x, rel_y));
+            let physical_loc = render_loc.to_physical_precise_round(output_scale);
+            let nudge = super::zoom_pixel_offset(render_loc, scale, zoom);
             let inner_logical: Rectangle<f64, Logical> = Rectangle::new(
                 (rel_x + bbox.loc.x as f64, rel_y + bbox.loc.y as f64).into(),
                 (bbox.size.w as f64, bbox.size.h as f64).into(),
             );
-            (cl.surface.wl_surface().id(), inner_logical, physical_loc)
+            (
+                cl.surface.wl_surface().id(),
+                inner_logical,
+                physical_loc,
+                nudge,
+            )
         };
 
         let applied = state.canvas_layer_applied_rule(idx);
@@ -211,6 +219,7 @@ pub(super) fn build_canvas_layer_elements<R: DriftRenderer>(
             opacity as f32,
         );
 
+        let start = elements.len();
         let _ = push_layer_chrome(
             &mut elements,
             state,
@@ -225,6 +234,7 @@ pub(super) fn build_canvas_layer_elements<R: DriftRenderer>(
             zoom,
             |target, elems| super::push_plain_elements(target, elems, zoom, None),
         );
+        super::nudge_run(&mut elements[start..], nudge);
     }
 
     elements
@@ -356,6 +366,8 @@ pub(super) fn build_layer_elements<R: DriftRenderer>(
                         trailing_chrome,
                         layer: layer_tag,
                         region_rects,
+                        full_size: screen_rect.size,
+                        clip_offset: Point::default(),
                     });
                 }
             }

@@ -5,10 +5,12 @@ pub mod xdg_shell;
 
 use crate::decorations::DecorationKey;
 use crate::state::{DriftWm, FocusIntent, FocusTarget};
+use crate::surface_tree::focus_belongs_to_toplevel;
 use driftwm::window_ext::WindowExt;
 use smithay::wayland::seat::WaylandFocus;
 use smithay::{
-    backend::renderer::ImportDma,
+    backend::input::InputTime,
+    backend::renderer::{ImportDma, multigpu::ApiDevice},
     input::{
         Seat, SeatHandler, SeatState,
         dnd::{self, DnDGrab},
@@ -222,8 +224,15 @@ impl dnd::DndGrabHandler for DriftWm {
 }
 
 impl OutputHandler for DriftWm {
-    fn output_bound(&mut self, _output: smithay::output::Output, _wl_output: WlOutput) {
+    fn output_bound(&mut self, output: smithay::output::Output, wl_output: WlOutput) {
         self.ext_workspace_state.output_bound();
+        // A retired global can still be bound for a few seconds.
+        if self.output_is_live(&output) {
+            driftwm::protocols::foreign_toplevel::send_output_enter(
+                &mut self.foreign_toplevel_state,
+                &wl_output,
+            );
+        }
     }
 }
 
@@ -260,14 +269,28 @@ impl DmabufHandler for DriftWm {
             notifier.failed();
             return;
         };
-        if backend
-            .with_renderer(|r| r.import_dmabuf(&dmabuf, None))
-            .is_some_and(|res| res.is_ok())
-        {
-            let _ = notifier.successful::<DriftWm>();
-        } else {
+        let Some(Ok(software)) =
+            backend.with_renderer(|r| r.import_dmabuf(&dmabuf, None).map(|_| r.is_software()))
+        else {
             notifier.failed();
+            return;
+        };
+        // At render time smithay imports a client buffer on the device its node
+        // names: with no node it passes over a software renderer, and a node no
+        // device has fails the import. Either way the window would never show.
+        if let crate::backend::Backend::Udev(udev) = backend {
+            let adopt = match dmabuf.node() {
+                None => software,
+                Some(node) => udev
+                    .gpu_manager
+                    .devices()
+                    .is_ok_and(|mut devices| devices.all(|d| *d.node() != node)),
+            };
+            if adopt {
+                dmabuf.set_node(udev.primary_render_node);
+            }
         }
+        let _ = notifier.successful::<DriftWm>();
     }
 }
 
@@ -279,7 +302,11 @@ impl FractionalScaleHandler for DriftWm {
             .unwrap_or(1.0);
         smithay::wayland::compositor::with_states(&surface, |data| {
             smithay::wayland::fractional_scale::with_fractional_scale(data, |fractional| {
-                fractional.set_preferred_scale(scale);
+                // smithay already sent a stored scale to the new object; the
+                // active output's guess would only flicker over the right one.
+                if fractional.preferred_scale().is_none() {
+                    fractional.set_preferred_scale(scale);
+                }
             });
         });
     }
@@ -417,6 +444,16 @@ impl XdgActivationHandler for DriftWm {
             if self_activation && self.window_already_active(&window) {
                 return;
             }
+            // The token answered a click on an already-open window: nothing is starting.
+            if self.cursor.exec_cursor_deadline.take().is_some() {
+                self.cursor.exec_cursor_show_at = None;
+                // Wait is the launch cursor's shape. Any other status belongs to
+                // a client, a grab or a decoration hover.
+                if self.cursor.cursor_status == CursorImageStatus::Named(CursorIcon::Wait) {
+                    self.cursor.cursor_status = CursorImageStatus::default_named();
+                    self.mark_all_dirty();
+                }
+            }
             self.activate_window_output_local(&window);
             self.xdg_activation_state.remove_token(&token);
         }
@@ -534,6 +571,7 @@ impl SecurityContextHandler for DriftWm {
                 let data = std::sync::Arc::new(crate::state::ClientState {
                     compositor_state: Default::default(),
                     is_restricted: true,
+                    is_x_bridge: false,
                 });
                 if let Err(err) = state.display_handle.insert_client(client, data) {
                     tracing::warn!("failed to insert restricted client: {err}");
@@ -616,6 +654,8 @@ impl InputMethodHandler for DriftWm {
     }
 }
 
+impl smithay::wayland::text_input::TextInputActivation for DriftWm {}
+
 impl IdleInhibitHandler for DriftWm {
     fn inhibit(&mut self, surface: WlSurface) {
         self.idle_inhibiting_surfaces.insert(surface);
@@ -689,7 +729,12 @@ impl XdgDialogHandler for DriftWm {
             .unwrap()
             .current_focus()
             .is_some_and(|focus| focus.0.client().as_ref() == Some(&parent_client));
-        if !keyboard_on_parent_app {
+        // Another window of the same app holding the keyboard is not the parent
+        // being worked in; a map-time focus is refused to a plain dialog there too.
+        let intent_on_parent = self
+            .window_focus_surface()
+            .is_some_and(|t| focus_belongs_to_toplevel(&t.0, &parent_surface));
+        if !keyboard_on_parent_app || !intent_on_parent {
             return;
         }
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
@@ -797,6 +842,8 @@ impl XdgDecorationHandler for DriftWm {
             toplevel.send_configure();
         }
     }
+
+    fn decoration_destroyed(&mut self, _toplevel: ToplevelSurface) {}
 }
 
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration;
@@ -821,12 +868,17 @@ impl ForeignToplevelHandler for DriftWm {
     }
 
     fn foreign_toplevel_outputs(&self) -> Vec<smithay::output::Output> {
-        self.space.outputs().cloned().collect()
+        self.space
+            .outputs()
+            .filter(|o| self.output_is_live(o))
+            .cloned()
+            .collect()
     }
 
     fn activate(&mut self, wl_surface: WlSurface) {
         let window = self.window_for_surface(&wl_surface);
         if let Some(window) = window {
+            self.touch_young_window(&window);
             self.focus_warp_crosses = true;
             self.activate_window_on_active_output(&window);
         }
@@ -835,6 +887,7 @@ impl ForeignToplevelHandler for DriftWm {
     fn close(&mut self, wl_surface: WlSurface) {
         let window = self.window_for_surface(&wl_surface);
         if let Some(window) = window {
+            self.touch_young_window(&window);
             // A taskbar close is explicit user intent to close for real — mark
             // it so `suspend_on_close` doesn't leave a ghost the taskbar can't
             // see.
@@ -945,6 +998,11 @@ use driftwm::protocols::screencopy::{Screencopy, ScreencopyHandler, ScreencopyMa
 
 impl ScreencopyHandler for DriftWm {
     fn frame(&mut self, screencopy: Screencopy) {
+        // Dropping it sends `failed`: its output may have gone after the client
+        // asked for the frame.
+        if !self.output_is_live(screencopy.output()) {
+            return;
+        }
         // A plain `copy` (e.g. grim) wants the current frame now, so kick a
         // redraw: render_if_needed bails when redraws_needed is empty, and an
         // idle-system capture would otherwise stall until unrelated damage.
@@ -961,6 +1019,16 @@ impl ScreencopyHandler for DriftWm {
     fn screencopy_state(&mut self) -> &mut ScreencopyManagerState {
         &mut self.screencopy_state
     }
+
+    fn dmabuf_capture_allowed(&self, output: &smithay::output::Output) -> bool {
+        let Some(crate::backend::Backend::Udev(udev)) = self.backend.as_ref() else {
+            return true;
+        };
+        let primary = udev.primary_render_node;
+        self.udev_devices
+            .values()
+            .any(|device| device.render_node_of_output(output) == Some(primary))
+    }
 }
 
 driftwm::delegate_screencopy!(DriftWm);
@@ -975,11 +1043,13 @@ impl OutputPowerHandler for DriftWm {
     fn get_dpms(&mut self, output: &smithay::output::Output) -> Option<bool> {
         // Winit (nested) doesn't have DPMS — reply `failed` to the client.
         self.session.as_ref()?;
-        Some(!self.dpms_off_outputs.contains(output))
+        self.output_is_live(output)
+            .then(|| !self.dpms_off_outputs.contains(output))
     }
 
     fn set_dpms(&mut self, output: &smithay::output::Output, on: bool) {
-        if self.session.is_none() {
+        // A gone output's mark would never be cleared.
+        if self.session.is_none() || !self.output_is_live(output) {
             return;
         }
         let already = !self.dpms_off_outputs.contains(output);
@@ -1081,25 +1151,50 @@ impl ImageCopyCaptureHandler for DriftWm {
     }
 
     fn capture_frame(&mut self, capture: PendingCapture) {
-        use driftwm::protocols::image_copy_capture::PendingCaptureKind;
-        // Kick a redraw so an idle-system capture is fulfilled promptly instead
-        // of stalling until unrelated damage. Toplevel captures drain on any
-        // output's render path, so the active output suffices.
-        match &capture.kind {
-            PendingCaptureKind::Output(output) => {
-                self.redraws_needed.insert(output.clone());
-            }
-            PendingCaptureKind::Toplevel(_) => {
-                if let Some(output) = self.active_output() {
-                    self.redraws_needed.insert(output);
-                }
-            }
-        }
+        wake_capture_output(self, &capture.kind);
         self.pending_captures.push(capture);
+    }
+
+    fn wake_capture(&mut self, kind: &driftwm::protocols::image_copy_capture::PendingCaptureKind) {
+        wake_capture_output(self, kind);
+    }
+
+    fn output_capturable(&self, output: &smithay::output::Output) -> bool {
+        self.output_is_live(output)
     }
 
     fn dmabuf_constraints(&self) -> Option<(u64, smithay::backend::allocator::format::FormatSet)> {
         Some((self.render_device?, self.render_dmabuf_formats.clone()?))
+    }
+}
+
+/// Kick a redraw so a capture's frame is delivered, or judged if parked, on an
+/// idle system. An output capture turns the next pass on that output into a
+/// capture pass; a toplevel capture drains from any output's pass, so the
+/// active output suffices.
+fn wake_capture_output(
+    data: &mut DriftWm,
+    kind: &driftwm::protocols::image_copy_capture::PendingCaptureKind,
+) {
+    use driftwm::protocols::image_copy_capture::PendingCaptureKind;
+    match kind {
+        PendingCaptureKind::Output(output) => {
+            data.redraws_needed.insert(output.clone());
+        }
+        PendingCaptureKind::Toplevel(surface) => {
+            // Any output's pass drains toplevel captures; prefer the one the
+            // window is actually shown on so a dark/idle output can't starve it.
+            let output = data
+                .window_for_surface(surface)
+                .and_then(|window| data.output_for_window(&window))
+                .or_else(|| data.active_output());
+            match output {
+                Some(output) => {
+                    data.redraws_needed.insert(output);
+                }
+                None => data.mark_all_dirty(),
+            }
+        }
     }
 }
 
@@ -1128,24 +1223,29 @@ impl OutputManagementHandler for DriftWm {
         struct Staged {
             output: smithay::output::Output,
             output_name: String,
+            enabled: bool,
             mode_intent: Option<crate::state::ModeIntent>,
             new_transform: Option<smithay::utils::Transform>,
             new_scale: Option<smithay::output::Scale>,
             new_position: Option<smithay::utils::Point<i32, smithay::utils::Logical>>,
+            tested_mode: Option<smithay::output::Mode>,
         }
         let mut staged: Vec<Staged> = Vec::with_capacity(configs.len());
 
         for cfg in &configs {
-            let Some(output) = self
+            let output = self
                 .space
                 .outputs()
                 .find(|o| o.name() == cfg.output_name)
                 .cloned()
-            else {
+                .or_else(|| self.disabled_outputs.get(&cfg.output_name).cloned());
+
+            let Some(output) = output else {
+                tracing::warn!("apply_output_config: unknown output '{}'", cfg.output_name);
                 return false;
             };
 
-            if !is_udev && (cfg.mode_index.is_some() || cfg.custom_mode.is_some()) {
+            if cfg.enabled && !is_udev && (cfg.mode_index.is_some() || cfg.custom_mode.is_some()) {
                 tracing::warn!(
                     "Mode change for '{}' ignored: not supported on winit backend",
                     cfg.output_name
@@ -1154,84 +1254,168 @@ impl OutputManagementHandler for DriftWm {
             }
 
             let mut mode_intent: Option<crate::state::ModeIntent> = None;
-            if let Some(idx) = cfg.mode_index {
-                let modes_len = self
-                    .output_management_state
-                    .current_state_for(&cfg.output_name)
-                    .map(|s| s.modes.len())
-                    .unwrap_or(0);
-                if idx >= modes_len {
-                    tracing::warn!(
-                        "Mode index {idx} out of range for '{}' ({modes_len} modes known)",
-                        cfg.output_name
-                    );
-                    return false;
+            if cfg.enabled {
+                if let Some(idx) = cfg.mode_index {
+                    let modes_len = self
+                        .output_management_state
+                        .current_state_for(&cfg.output_name)
+                        .map(|s| s.modes.len())
+                        .unwrap_or(0);
+                    if idx >= modes_len {
+                        tracing::warn!(
+                            "Mode index {idx} out of range for '{}' ({modes_len} modes known)",
+                            cfg.output_name
+                        );
+                        return false;
+                    }
+                    mode_intent = Some(crate::state::ModeIntent::EdidIndex(idx));
                 }
-                mode_intent = Some(crate::state::ModeIntent::EdidIndex(idx));
-            }
-            if let Some((w, h, refresh_mhz)) = cfg.custom_mode {
-                let ok = (320..=16384).contains(&w)
-                    && (200..=16384).contains(&h)
-                    && (1000..=500_000).contains(&refresh_mhz);
-                if !ok {
-                    tracing::warn!(
-                        "Custom mode {w}x{h}@{refresh_mhz}mHz for '{}' out of bounds",
-                        cfg.output_name
-                    );
-                    return false;
+                if let Some((w, h, refresh_mhz)) = cfg.custom_mode {
+                    let ok = (320..=16384).contains(&w)
+                        && (200..=16384).contains(&h)
+                        && (1000..=500_000).contains(&refresh_mhz);
+                    if !ok {
+                        tracing::warn!(
+                            "Custom mode {w}x{h}@{refresh_mhz}mHz for '{}' out of bounds",
+                            cfg.output_name
+                        );
+                        return false;
+                    }
+                    mode_intent = Some(crate::state::ModeIntent::Custom { w, h, refresh_mhz });
                 }
-                mode_intent = Some(crate::state::ModeIntent::Custom { w, h, refresh_mhz });
             }
 
             let new_transform = cfg.transform;
-            let new_scale = cfg.scale.map(smithay::output::Scale::Fractional);
+            // Tools send every head's scale back on every apply, so only a
+            // different one is set: a head turned back on in another mode takes
+            // the automatic scale for that mode, which an echo would undo. The
+            // echo is what `wl_fixed` made of the current scale, so that is
+            // what it is compared with.
+            let sent_scale = (output.current_scale().fractional_scale() * 256.0).trunc() / 256.0;
+            let new_scale = cfg
+                .scale
+                .filter(|&scale| scale != sent_scale)
+                .map(smithay::output::Scale::Fractional);
             let new_position = cfg.position.map(|(x, y)| (x, y).into());
 
             staged.push(Staged {
                 output,
                 output_name: cfg.output_name.clone(),
+                enabled: cfg.enabled,
                 mode_intent,
                 new_transform,
                 new_scale,
                 new_position,
+                tested_mode: None,
             });
         }
 
+        // Heads turned on before heads turned off, so a head going off is
+        // never the last one when another comes on in the same request.
+        staged.sort_by(|a, b| (!a.enabled, &a.output_name).cmp(&(!b.enabled, &b.output_name)));
+
+        // A head coming on must light: test-commit it first, so a refused one
+        // leaves the whole request unapplied.
+        let mut tested = Vec::new();
+        for s in &mut staged {
+            if !s.enabled || !self.disabled_outputs.contains_key(&s.output_name) {
+                continue;
+            }
+            let Some(device) = self
+                .udev_devices
+                .values()
+                .find(|device| device.crtc_for_output(&s.output).is_some())
+                .cloned()
+            else {
+                continue;
+            };
+            // A mode a reload left waiting gives way to the request's own.
+            let asked = s.mode_intent.take();
+            let waiting = self.pending_mode_changes.remove(&s.output_name);
+            match device.test_mode(&s.output, asked.as_ref().or(waiting.as_ref())) {
+                Ok((previous, mode)) => {
+                    s.tested_mode = Some(mode);
+                    tested.push((device, s.output.clone(), previous, waiting));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "apply_output_config: '{}' cannot come on: {e}",
+                        s.output_name
+                    );
+                    // Refused itself, a waiting mode is dropped, or it would keep
+                    // the head from ever coming on without a mode of its own.
+                    if asked.is_some()
+                        && let Some(waiting) = waiting
+                    {
+                        self.pending_mode_changes
+                            .insert(s.output_name.clone(), waiting);
+                    }
+                    for (device, output, previous, waiting) in tested {
+                        device.restore_mode(&output, previous);
+                        if let Some(waiting) = waiting {
+                            self.pending_mode_changes.insert(output.name(), waiting);
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+
         // Phase 2: commit. Validation already succeeded for every head.
+        let mut failed = false;
         for s in staged {
+            let was_disabled = self.disabled_outputs.contains_key(&s.output_name);
+            let was_enabled = self.space.outputs().any(|o| o.name() == s.output_name);
+
+            if !s.enabled {
+                // The last output's placeholder stays mapped, so `was_enabled`
+                // alone would disable a disabled head twice.
+                if was_enabled
+                    && !was_disabled
+                    && let Err(e) = self.disable_output(&s.output)
+                {
+                    tracing::error!(
+                        "apply_output_config: disabling output '{}' failed: {e:?}; earlier heads \
+                         in this config were applied and output-management clients are being \
+                         re-notified with the actual state (the Apply reply is failed())",
+                        s.output_name
+                    );
+                    failed = true;
+                    break;
+                }
+                continue;
+            }
+
+            let output = if was_disabled {
+                self.enable_output(&s.output, s.tested_mode)
+            } else {
+                s.output
+            };
             if let Some(intent) = s.mode_intent {
                 self.pending_mode_changes
                     .insert(s.output_name.clone(), intent);
             }
 
             if let Some(pos) = s.new_position {
-                let mut os = crate::state::output_state(&s.output);
+                let mut os = crate::state::output_state(&output);
                 os.layout_position = pos;
             }
 
-            let new_transform = s
-                .new_transform
-                .or_else(|| Some(s.output.current_transform()));
-            s.output.change_current_state(
-                s.output.current_mode(),
+            let new_transform = s.new_transform.or_else(|| Some(output.current_transform()));
+            output.change_current_state(
+                output.current_mode(),
                 new_transform,
                 s.new_scale,
                 s.new_position,
             );
 
-            {
-                let mut map = smithay::desktop::layer_map_for_output(&s.output);
-                map.arrange();
-            }
-            let size = crate::state::output_logical_size(&s.output);
-            self.resize_fullscreen_for_output(&s.output, size);
-
-            self.render.remove_output(&s.output_name);
+            self.output_geometry_changed(&output);
         }
-        self.recompute_decoration_scale();
+        // Phase 3: notify. A head only switched off skips output_geometry_changed,
+        // and a phase 2 failure can leave earlier heads applied.
         self.mark_all_dirty();
         self.output_config_dirty = true;
-        true
+        !failed
     }
 }
 
@@ -1239,7 +1423,8 @@ driftwm::delegate_output_management!(DriftWm);
 
 use crate::state::SessionLock;
 use smithay::wayland::session_lock::{
-    LockSurface, LockSurfaceData, SessionLockHandler, SessionLockManagerState, SessionLocker,
+    LockSurface, LockSurfaceAttributes, LockSurfaceData, SessionLockHandler,
+    SessionLockManagerState, SessionLocker,
 };
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1257,6 +1442,28 @@ pub(crate) struct LockRoleMarker {
     /// repair writes the very `last_acked` whose absence identified the orphan
     /// — without it the second orphaned commit reads as a live role again.
     pub orphaned: AtomicBool,
+}
+
+impl LockRoleMarker {
+    /// The role on this surface is gone, read from state shape alone: for a
+    /// role driftwm configured, a configure in flight or an ack is always
+    /// there, and smithay's `destroyed` clears both.
+    pub(crate) fn role_destroyed(&self, attributes: &LockSurfaceAttributes) -> bool {
+        self.orphaned.load(Ordering::Relaxed)
+            || (attributes.pending_configures.is_empty() && attributes.last_acked.is_none())
+    }
+}
+
+/// Tell a lock surface the scale of `output`, its own. `new_fractional_scale`
+/// can only offer the active output's, and leaves a stored scale alone, so a
+/// scale object the client asks for afterwards hears this one.
+pub(crate) fn send_lock_preferred_scale(surface: &LockSurface, output: &smithay::output::Output) {
+    let scale = output.current_scale().fractional_scale();
+    smithay::desktop::utils::with_surfaces_surface_tree(surface.wl_surface(), |_, states| {
+        smithay::wayland::fractional_scale::with_fractional_scale(states, |fractional| {
+            fractional.set_preferred_scale(scale);
+        });
+    });
 }
 
 impl SessionLockHandler for DriftWm {
@@ -1324,7 +1531,11 @@ impl SessionLockHandler for DriftWm {
                 // to the evicted surface, at coordinates it already had, before
                 // the clear below leaves it.
                 let pointer = self.seat.get_pointer().unwrap();
-                pointer.unset_grab(self, smithay::utils::SERIAL_COUNTER.next_serial(), 0);
+                pointer.unset_grab(
+                    self,
+                    smithay::utils::SERIAL_COUNTER.next_serial(),
+                    InputTime::from_millis(0),
+                );
                 self.seat.get_keyboard().unwrap().unset_grab(self);
                 // The lock being replaced ran these clears when it was
                 // installed; they have to repeat because a takeover from
@@ -1409,7 +1620,7 @@ impl SessionLockHandler for DriftWm {
         self.tear_down_popup_grab();
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         let pointer = self.seat.get_pointer().unwrap();
-        pointer.unset_grab(self, serial, 0);
+        pointer.unset_grab(self, serial, InputTime::from_millis(0));
         // A live `zwp_input_method_v2` keyboard grab forwards every key to the
         // IME client and never passes it on to the focused surface — so the
         // password would be typed into that client and never reach the lock
@@ -1554,19 +1765,21 @@ impl SessionLockHandler for DriftWm {
             return;
         }
 
-        // A removed output's `wl_output` still resolves for as long as its
-        // global lingers (udev keeps it ten seconds past the disable), so
-        // membership in the space is the test, not resolution. Keyed on a dead
-        // output, the surface would sit in `lock_surfaces`, painted by nothing,
-        // until the unlock cleared it.
+        // A removed output's `wl_output` still resolves while its global
+        // lingers, and the last one stays mapped as a placeholder, so
+        // resolution is not the test. A surface keyed on a dead output would
+        // sit in `lock_surfaces`, painted by nothing, until unlock.
         let Some(output) = smithay::output::Output::from_resource(&wl_output)
-            .filter(|output| self.space.outputs().any(|o| o == output))
+            .filter(|output| self.output_is_live(output))
         else {
             return;
         };
 
         let output_size = crate::state::output_logical_size(&output);
 
+        // Before the configure, so the first frame is drawn at the right
+        // density.
+        send_lock_preferred_scale(&surface, &output);
         surface.with_pending_state(|state| {
             state.size = Some((output_size.w as u32, output_size.h as u32).into());
         });
@@ -1591,6 +1804,9 @@ impl GammaControlHandler for DriftWm {
     }
 
     fn get_gamma_size(&mut self, output: &smithay::output::Output) -> Option<u32> {
+        if !self.output_is_live(output) {
+            return None;
+        }
         self.udev_devices
             .values()
             .find_map(|d| d.get_gamma_size(output))

@@ -245,11 +245,9 @@ pub fn take_presentation_feedback(
     feedback
 }
 
-/// Send per-surface dmabuf feedback (render vs scanout) to every surface whose
-/// primary scanout output is `output`. Surfaces that were promoted to (or
-/// considered for) direct scanout this frame get the scanout feedback, steering
-/// their next allocation toward buffers the output's device can put on a plane;
-/// everyone else gets the render feedback (primary render node).
+/// Send per-surface dmabuf feedback to every surface whose primary scanout output
+/// is `output`: surfaces promoted to (or considered for) direct scanout this frame
+/// get the scanout feedback, everyone else the render feedback.
 pub fn send_dmabuf_feedbacks(
     state: &crate::state::DriftWm,
     output: &Output,
@@ -308,16 +306,15 @@ pub fn post_render(state: &mut crate::state::DriftWm, output: &Output) {
         (os.camera, os.zoom)
     };
     let viewport_size = crate::state::output_logical_size(output);
-    let visible_rect = canvas::visible_canvas_rect(camera.to_i32_round(), viewport_size, zoom);
+    let visible_rect = canvas::visible_canvas_rect(camera, viewport_size, zoom);
     let lock_frame = state.session_lock.renders_lock_frame();
 
     for window in state.stage.windows().filter_map(|w| w.client()) {
         let Some(loc) = state.stage.position_of(window) else {
             continue;
         };
-        let geom_loc = window.geometry().loc;
-        let mut bbox = window.bbox_with_popups();
-        bbox.loc += loc - geom_loc;
+        let mut bbox = window.bbox_with_popups().to_f64();
+        bbox.loc += (loc - window.geometry().loc).to_f64();
         let on_screen = !lock_frame && visible_rect.overlaps(bbox);
 
         window.send_frame(
@@ -364,11 +361,8 @@ pub fn post_render(state: &mut crate::state::DriftWm, output: &Output) {
     for cl in &state.canvas_layers {
         let on_screen = !lock_frame
             && cl.position.is_none_or(|pos| {
-                let sb = cl.surface.bbox_with_popups();
-                let bbox = smithay::utils::Rectangle::new(
-                    (pos.x + sb.loc.x, pos.y + sb.loc.y).into(),
-                    sb.size,
-                );
+                let mut bbox = cl.surface.bbox_with_popups().to_f64();
+                bbox.loc += pos.to_f64();
                 visible_rect.overlaps(bbox)
             });
         cl.surface.send_frame(

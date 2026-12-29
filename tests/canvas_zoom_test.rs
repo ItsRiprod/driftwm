@@ -1,10 +1,10 @@
 use driftwm::canvas::{
-    MIN_ZOOM_FLOOR, all_windows_bbox, is_origin_visible, snap_zoom, visible_canvas_rect,
+    CanvasLoc, MIN_ZOOM_FLOOR, all_windows_bbox, is_point_visible, snap_zoom, visible_canvas_rect,
     zoom_anchor_camera, zoom_to_fit,
 };
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
-// --- is_origin_visible tests ---
+// --- is_point_visible tests ---
 
 fn vp(w: i32, h: i32) -> Size<i32, Logical> {
     Size::from((w, h))
@@ -14,40 +14,94 @@ fn cam(x: f64, y: f64) -> Point<f64, Logical> {
     Point::from((x, y))
 }
 
+fn origin() -> Point<f64, Logical> {
+    Point::from((0.0, 0.0))
+}
+
+#[test]
+fn a_point_away_from_the_origin_is_judged_against_the_viewport() {
+    // camera = (3000, -2000) → viewport spans [3000..4920, -2000..-920]
+    let point = cam(4000.0, -1500.0);
+    assert!(is_point_visible(
+        point,
+        cam(3000.0, -2000.0),
+        vp(1920, 1080),
+        1.0
+    ));
+    assert!(!is_point_visible(
+        point,
+        cam(-960.0, -540.0),
+        vp(1920, 1080),
+        1.0
+    ));
+    assert!(!is_point_visible(
+        point,
+        cam(3000.0, -500.0),
+        vp(1920, 1080),
+        1.0
+    ));
+}
+
 #[test]
 fn origin_visible_when_camera_centers_on_origin() {
     // camera = (-960, -540) → viewport spans [-960..960, -540..540] — origin is inside
-    assert!(is_origin_visible(cam(-960.0, -540.0), vp(1920, 1080), 1.0));
+    assert!(is_point_visible(
+        origin(),
+        cam(-960.0, -540.0),
+        vp(1920, 1080),
+        1.0
+    ));
 }
 
 #[test]
 fn origin_visible_at_camera_zero() {
     // camera = (0, 0) → viewport spans [0..1920, 0..1080] — origin is at top-left corner
-    assert!(is_origin_visible(cam(0.0, 0.0), vp(1920, 1080), 1.0));
+    assert!(is_point_visible(
+        origin(),
+        cam(0.0, 0.0),
+        vp(1920, 1080),
+        1.0
+    ));
 }
 
 #[test]
 fn origin_not_visible_when_scrolled_far_right() {
     // camera = (500, 0) → viewport spans [500..2420, 0..1080] — origin is left of viewport
-    assert!(!is_origin_visible(cam(500.0, 0.0), vp(1920, 1080), 1.0));
+    assert!(!is_point_visible(
+        origin(),
+        cam(500.0, 0.0),
+        vp(1920, 1080),
+        1.0
+    ));
 }
 
 #[test]
 fn origin_not_visible_when_scrolled_far_left() {
     // camera = (-2000, 0) → viewport spans [-2000..-80, 0..1080] — origin is right of viewport
-    assert!(!is_origin_visible(cam(-2000.0, 0.0), vp(1920, 1080), 1.0));
+    assert!(!is_point_visible(
+        origin(),
+        cam(-2000.0, 0.0),
+        vp(1920, 1080),
+        1.0
+    ));
 }
 
 #[test]
 fn origin_not_visible_when_scrolled_far_down() {
     // camera = (0, 500) → viewport spans [0..1920, 500..1580] — origin is above viewport
-    assert!(!is_origin_visible(cam(0.0, 500.0), vp(1920, 1080), 1.0));
+    assert!(!is_point_visible(
+        origin(),
+        cam(0.0, 500.0),
+        vp(1920, 1080),
+        1.0
+    ));
 }
 
 #[test]
 fn origin_visible_at_bottom_right_edge() {
     // camera = (-1920, -1080) → viewport spans [-1920..0, -1080..0] — origin at exact corner
-    assert!(is_origin_visible(
+    assert!(is_point_visible(
+        origin(),
         cam(-1920.0, -1080.0),
         vp(1920, 1080),
         1.0
@@ -57,7 +111,8 @@ fn origin_visible_at_bottom_right_edge() {
 #[test]
 fn origin_not_visible_just_past_edge() {
     // camera = (-1920.1, -1080) → viewport x spans [-1920.1..-0.1] — origin at x=0 is outside
-    assert!(!is_origin_visible(
+    assert!(!is_point_visible(
+        origin(),
         cam(-1920.1, -1080.0),
         vp(1920, 1080),
         1.0
@@ -68,14 +123,24 @@ fn origin_not_visible_just_past_edge() {
 fn origin_visible_with_zoom_half_extends_visible_area() {
     // camera = (-2000, 0), viewport 1920x1080, zoom 0.5
     // visible_w = 1920/0.5 = 3840 → viewport spans [-2000..1840] — origin at 0 is inside
-    assert!(is_origin_visible(cam(-2000.0, 0.0), vp(1920, 1080), 0.5));
+    assert!(is_point_visible(
+        origin(),
+        cam(-2000.0, 0.0),
+        vp(1920, 1080),
+        0.5
+    ));
 }
 
 #[test]
 fn origin_not_visible_at_zoom_half_when_too_far() {
     // camera = (-4000, 0), viewport 1920x1080, zoom 0.5
     // visible_w = 3840 → viewport spans [-4000..-160] — origin at 0 is outside
-    assert!(!is_origin_visible(cam(-4000.0, 0.0), vp(1920, 1080), 0.5));
+    assert!(!is_point_visible(
+        origin(),
+        cam(-4000.0, 0.0),
+        vp(1920, 1080),
+        0.5
+    ));
 }
 
 // --- zoom_anchor_camera tests ---
@@ -150,8 +215,8 @@ fn snap_zoom_exactly_at_boundary() {
 fn zoom_to_fit_single_small_window() {
     // 200x200 window in 1920x1080 viewport, 100 viewport-px padding
     // avail = 1720x880 → zoom_x = 1720/200 = 8.6, zoom_y = 880/200 = 4.4
-    // min = 4.4, clamped to MAX_ZOOM (1.0)
-    let bbox = Rectangle::new((0, 0).into(), (200, 200).into());
+    // min = 4.4, clamped to NATIVE_ZOOM (1.0)
+    let bbox = Rectangle::<f64, Logical>::new((0.0, 0.0).into(), (200.0, 200.0).into());
     let viewport = Size::<i32, Logical>::from((1920, 1080));
     assert_eq!(zoom_to_fit(bbox, viewport, 100.0), 1.0);
 }
@@ -161,7 +226,7 @@ fn zoom_to_fit_windows_wider_than_viewport() {
     // 4000x200 bbox in 1920x1080, 100 viewport-px padding
     // avail = 1720x880 → zoom_x = 1720/4000 = 0.43, zoom_y = 880/200 = 4.4
     // min = 0.43
-    let bbox = Rectangle::new((0, 0).into(), (4000, 200).into());
+    let bbox = Rectangle::<f64, Logical>::new((0.0, 0.0).into(), (4000.0, 200.0).into());
     let viewport = Size::<i32, Logical>::from((1920, 1080));
     let z = zoom_to_fit(bbox, viewport, 100.0);
     assert!((z - 1720.0 / 4000.0).abs() < 1e-10);
@@ -170,7 +235,7 @@ fn zoom_to_fit_windows_wider_than_viewport() {
 #[test]
 fn zoom_to_fit_clamps_to_min_zoom() {
     // Enormous bbox — zoom_to_fit now goes as low as needed (only floor clamp)
-    let bbox = Rectangle::new((0, 0).into(), (100000, 100000).into());
+    let bbox = Rectangle::<f64, Logical>::new((0.0, 0.0).into(), (100000.0, 100000.0).into());
     let viewport = Size::<i32, Logical>::from((1920, 1080));
     let z = zoom_to_fit(bbox, viewport, 100.0);
     // 880 / 100000 ≈ 0.0088
@@ -182,7 +247,7 @@ fn zoom_to_fit_clamps_to_min_zoom() {
 fn zoom_to_fit_spread_windows() {
     // 3000x2000 bbox in 1920x1080, 100 viewport-px padding
     // avail = 1720x880 → zoom_x ≈ 0.573, zoom_y = 0.44
-    let bbox = Rectangle::new((-500, -500).into(), (3000, 2000).into());
+    let bbox = Rectangle::<f64, Logical>::new((-500.0, -500.0).into(), (3000.0, 2000.0).into());
     let viewport = Size::<i32, Logical>::from((1920, 1080));
     let z = zoom_to_fit(bbox, viewport, 100.0);
     let expected = (880.0 / 2000.0_f64).min(1720.0 / 3000.0);
@@ -200,12 +265,12 @@ fn zoom_to_fit_padding_is_viewport_px_not_canvas_px() {
     // avail = 800x800 → zoom = 800/4000 = 0.2.
     // After zoom, bbox renders at 800 screen px, leaving exactly 100 screen
     // px of gutter on each side — invariant over bbox size.
-    let bbox = Rectangle::new((0, 0).into(), (4000, 4000).into());
+    let bbox = Rectangle::<f64, Logical>::new((0.0, 0.0).into(), (4000.0, 4000.0).into());
     let viewport = Size::<i32, Logical>::from((1000, 1000));
     let z = zoom_to_fit(bbox, viewport, 100.0);
     assert!((z - 0.2).abs() < 1e-10);
     // Verify the gutter is exactly 100 screen px.
-    let rendered = bbox.size.w as f64 * z;
+    let rendered = bbox.size.w * z;
     let gutter = (viewport.w as f64 - rendered) / 2.0;
     assert!((gutter - 100.0).abs() < 1e-9);
 }
@@ -214,26 +279,38 @@ fn zoom_to_fit_padding_is_viewport_px_not_canvas_px() {
 
 #[test]
 fn visible_canvas_rect_at_zoom_one() {
-    let camera = Point::<i32, Logical>::from((100, 200));
+    let camera = Point::<f64, Logical>::from((100.0, 200.0));
     let viewport = Size::<i32, Logical>::from((1920, 1080));
     let rect = visible_canvas_rect(camera, viewport, 1.0);
     // loc = camera, size = ceil(viewport/zoom) + 2
-    assert_eq!(rect.loc.x, 100);
-    assert_eq!(rect.loc.y, 200);
-    assert_eq!(rect.size.w, 1922);
-    assert_eq!(rect.size.h, 1082);
+    assert_eq!(rect.loc.x, 100.0);
+    assert_eq!(rect.loc.y, 200.0);
+    assert_eq!(rect.size.w, 1922.0);
+    assert_eq!(rect.size.h, 1082.0);
 }
 
 #[test]
 fn visible_canvas_rect_at_zoom_half() {
-    let camera = Point::<i32, Logical>::from((0, 0));
+    let camera = Point::<f64, Logical>::from((0.0, 0.0));
     let viewport = Size::<i32, Logical>::from((1920, 1080));
     let rect = visible_canvas_rect(camera, viewport, 0.5);
     // visible_w = 1920/0.5 = 3840, +2 = 3842
-    assert_eq!(rect.loc.x, 0);
-    assert_eq!(rect.loc.y, 0);
-    assert_eq!(rect.size.w, 3842);
-    assert_eq!(rect.size.h, 2162);
+    assert_eq!(rect.loc.x, 0.0);
+    assert_eq!(rect.loc.y, 0.0);
+    assert_eq!(rect.size.w, 3842.0);
+    assert_eq!(rect.size.h, 2162.0);
+}
+
+#[test]
+fn visible_canvas_rect_far_out_is_the_near_rect_translated() {
+    let viewport = Size::<i32, Logical>::from((1920, 1080));
+    let shift = 1e12;
+    // Ties on both axes: the origin rounds away from zero on either side of it.
+    let near = visible_canvas_rect(cam(100.5, -200.5), viewport, 0.7);
+    let far = visible_canvas_rect(cam(shift + 100.5, -shift - 200.5), viewport, 0.7);
+    assert_eq!(near.loc, cam(101.0, -201.0));
+    assert_eq!(far.loc, cam(shift + 101.0, -shift - 201.0));
+    assert_eq!(far.size, near.size);
 }
 
 // --- all_windows_bbox tests ---
@@ -247,32 +324,39 @@ fn all_windows_bbox_empty() {
 #[test]
 fn all_windows_bbox_single_window() {
     let windows = vec![(
-        Point::<i32, Logical>::from((100, 200)),
+        CanvasLoc::from((100, 200)),
         Size::<i32, Logical>::from((300, 400)),
     )];
     let bbox = all_windows_bbox(windows.into_iter()).unwrap();
-    assert_eq!(bbox.loc.x, 100);
-    assert_eq!(bbox.loc.y, 200);
-    assert_eq!(bbox.size.w, 300);
-    assert_eq!(bbox.size.h, 400);
+    assert_eq!(bbox.loc.x, 100.0);
+    assert_eq!(bbox.loc.y, 200.0);
+    assert_eq!(bbox.size.w, 300.0);
+    assert_eq!(bbox.size.h, 400.0);
 }
 
 #[test]
 fn all_windows_bbox_multiple_windows() {
     let windows = vec![
         (
-            Point::<i32, Logical>::from((-100, -200)),
+            CanvasLoc::from((-100, -200)),
             Size::<i32, Logical>::from((200, 200)),
         ),
         (
-            Point::<i32, Logical>::from((500, 300)),
+            CanvasLoc::from((500, 300)),
             Size::<i32, Logical>::from((100, 100)),
         ),
     ];
     let bbox = all_windows_bbox(windows.into_iter()).unwrap();
     // min_x=-100, min_y=-200, max_x=600, max_y=400
-    assert_eq!(bbox.loc.x, -100);
-    assert_eq!(bbox.loc.y, -200);
-    assert_eq!(bbox.size.w, 700);
-    assert_eq!(bbox.size.h, 600);
+    assert_eq!(bbox.loc.x, -100.0);
+    assert_eq!(bbox.loc.y, -200.0);
+    assert_eq!(bbox.size.w, 700.0);
+    assert_eq!(bbox.size.h, 600.0);
+}
+
+#[test]
+fn visible_canvas_rect_above_zoom_one_starts_at_the_floored_camera() {
+    let viewport = Size::<i32, Logical>::from((1920, 1080));
+    let rect = visible_canvas_rect(cam(100.6, -200.4), viewport, 8.0);
+    assert_eq!(rect.loc, cam(100.0, -201.0));
 }

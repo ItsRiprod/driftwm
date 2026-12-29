@@ -7,7 +7,8 @@
 //! The `windows=` line is a JSON array of objects with fields `id` (stable
 //! per-session window handle), `app_id`, `title`, `position` ([x, y]), `size`
 //! ([w, h]), booleans `is_focused`/`is_widget`/`is_dialog`, and the client `pid`
-//! when there is one. Position/size match the window-rules format in config.toml: both
+//! when there is one; a window whose client set no app_id is listed with an empty
+//! `app_id`. Position/size match the window-rules format in config.toml: both
 //! describe the **visual frame** (content plus SSD title bar and border — see
 //! [`driftwm::canvas::Chrome`]), with position its **center** in the **Y-up**
 //! convention.
@@ -28,15 +29,21 @@ use serde::Serialize;
 use smithay::utils::{Logical, Point, Size};
 use smithay::wayland::seat::WaylandFocus;
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use driftwm::window_ext::{WindowExt, is_dialog};
 
 use crate::ipc::protocol::{
-    CanvasLayerInfo, OutputFullscreen, OutputPinned, WindowInfo, WindowMode,
+    CanvasInfo, CanvasLayerInfo, OutputFullscreen, OutputPinned, WindowInfo, WindowMode,
 };
 
 use super::{CameraSeed, DriftWm, StageWindow, output_logical_size, output_state};
+
+/// The file the state is written to, in the state folder.
+pub(crate) const STATE_FILE_NAME: &str = "state";
+
+/// The write is a temporary file and a rename, the costly part of a frame.
+pub(crate) const STATE_FILE_WRITE_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Change-detection baseline for the state file, and when the throttle last
 /// let a write through.
@@ -44,6 +51,8 @@ pub struct StateFileBaseline {
     pub cameras: HashMap<String, (Point<f64, Logical>, f64)>,
     pub last_write: Instant,
     pub layout: String,
+    /// `(caps_lock, num_lock)` as of the last write.
+    pub locks: (bool, bool),
     pub windows: Vec<WindowInfo>,
     pub layer_count: usize,
     /// Sorted `(id, output, position, size)` of screen-pinned windows, as the
@@ -57,12 +66,15 @@ pub struct StateFileBaseline {
     pub fullscreen: Vec<(String, u64, String)>,
     /// Sorted `(namespace, position, size)` of canvas-positioned layers, for
     /// the same staleness detection as the pinned/fullscreen signatures.
-    pub canvas_layers: Vec<(String, [i32; 2], [i32; 2])>,
+    pub canvas_layers: Vec<(String, [i64; 2], [i32; 2])>,
     /// Name of the active output at the last state-file write. The file's
     /// top-level camera and `StateInfo`'s per-output `active` flags follow the
     /// active output, so switching outputs must dirty them even when no camera
     /// moved.
     pub active_output: Option<String>,
+    /// The canvas the last event carried. The file does not carry it, so a
+    /// change is broadcast only.
+    pub canvas: CanvasInfo,
     /// Where the file lives; `None` writes and removes nothing, as in a nested
     /// instance that must leave its host session's file alone.
     pub dir: Option<std::path::PathBuf>,
@@ -74,12 +86,14 @@ impl StateFileBaseline {
             cameras: HashMap::new(),
             last_write: Instant::now(),
             layout: String::new(),
+            locks: (false, false),
             windows: Vec::new(),
             layer_count: 0,
             pinned: Vec::new(),
             fullscreen: Vec::new(),
             canvas_layers: Vec::new(),
             active_output: None,
+            canvas: CanvasInfo::default(),
             dir: None,
         }
     }
@@ -180,9 +194,6 @@ impl DriftWm {
     fn window_mode(&self, window: &StageWindow) -> WindowMode {
         let fit = self.stage.is_fit(window);
         let fill = self.stage.is_fill(window);
-        // fit_window clears fill and fill_window clears fit, so a window is
-        // never both.
-        debug_assert!(!(fit && fill), "window is both fit and fill");
         if fit {
             WindowMode::Fit
         } else if fill {
@@ -265,9 +276,6 @@ impl DriftWm {
                 continue;
             }
             let (app_id, title) = window_app_id_title(&surface);
-            if app_id.is_empty() {
-                continue;
-            }
             let loc = self.stage.position_of(window).unwrap_or_default();
             // window.geometry().size can flicker for some Chromium-class clients
             // (see fit.rs), causing the occasional spurious write.
@@ -357,15 +365,13 @@ impl DriftWm {
             };
             if let Some(surface) = fs.window.wl_surface() {
                 let (app_id, title) = window_app_id_title(&surface);
-                if !app_id.is_empty() {
-                    fullscreen.push(OutputFullscreen {
-                        id: id.0,
-                        output: output.clone(),
-                        app_id,
-                        title,
-                        pid: self.client_pid(&surface),
-                    });
-                }
+                fullscreen.push(OutputFullscreen {
+                    id: id.0,
+                    output: output.clone(),
+                    app_id,
+                    title,
+                    pid: self.client_pid(&surface),
+                });
             }
         }
         fullscreen.sort_by(|a, b| (&a.output, &a.app_id).cmp(&(&b.output, &b.app_id)));
@@ -379,9 +385,6 @@ impl DriftWm {
                 continue;
             };
             let (app_id, title) = window_app_id_title(&surface);
-            if app_id.is_empty() {
-                continue;
-            }
             let chrome = self.element_chrome(window);
             let Some((rx, ry)) = self.pinned_rule_coords(p, window.geometry().size, chrome) else {
                 continue;
@@ -425,18 +428,23 @@ impl DriftWm {
         ))
     }
 
+    /// `(caps_lock, num_lock)` of the seat's keyboard.
+    pub(crate) fn lock_state(&self) -> (bool, bool) {
+        let mods = self.seat.get_keyboard().unwrap().modifier_state();
+        (mods.caps_lock, mods.num_lock)
+    }
+
     /// Broadcast a changed state to subscribers and write it to `state` in
     /// `state_file.dir`, atomically: a `.tmp`, then a rename. With no directory
     /// nothing is written, and the change is recorded as if it had been.
     pub fn write_state_file_if_dirty(&mut self) {
         // Subscribers get an event per rendered frame while something changes —
         // a client animating from snapshots (a minimap) can't work from the
-        // file's ~10 Hz. Only the file write itself stays on the 100ms
-        // throttle: the tmp-write + rename is the expensive part here. With no
-        // subscribers, keep the old cheap sub-throttle early-out before the
-        // allocating window_inventory() + with_states locks.
-        let throttle_elapsed =
-            self.state_file.last_write.elapsed() >= std::time::Duration::from_millis(100);
+        // file's rate. Only the file write stays on the
+        // `STATE_FILE_WRITE_INTERVAL` throttle. With no subscribers, keep the
+        // cheap early-out before the allocating window_inventory() +
+        // with_states locks.
+        let throttle_elapsed = self.state_file.last_write.elapsed() >= STATE_FILE_WRITE_INTERVAL;
         if !throttle_elapsed && self.ipc_subscribers.is_empty() {
             return;
         }
@@ -448,7 +456,7 @@ impl DriftWm {
         let window_fps = self.window_inventory();
 
         let (layers, canvas_layer_infos) = self.layer_inventory();
-        let canvas_sig: Vec<(String, [i32; 2], [i32; 2])> = canvas_layer_infos
+        let canvas_sig: Vec<(String, [i64; 2], [i32; 2])> = canvas_layer_infos
             .iter()
             .map(|c| (c.app_id.clone(), c.position, c.size))
             .collect();
@@ -467,9 +475,6 @@ impl DriftWm {
                 continue;
             };
             let (app_id, title) = window_app_id_title(&surface);
-            if app_id.is_empty() {
-                continue;
-            }
             let chrome = self.element_chrome(window);
             let Some((rx, ry)) = self.pinned_rule_coords(p, window.geometry().size, chrome) else {
                 continue;
@@ -502,17 +507,15 @@ impl DriftWm {
             };
             if let Some(surface) = fs.window.wl_surface() {
                 let (app_id, title) = window_app_id_title(&surface);
-                if !app_id.is_empty() {
-                    fullscreen_by_output.insert(
-                        output.clone(),
-                        FullscreenInfo {
-                            id: id.0,
-                            app_id,
-                            title,
-                            pid: self.client_pid(&surface),
-                        },
-                    );
-                }
+                fullscreen_by_output.insert(
+                    output.clone(),
+                    FullscreenInfo {
+                        id: id.0,
+                        app_id,
+                        title,
+                        pid: self.client_pid(&surface),
+                    },
+                );
             }
         }
 
@@ -531,7 +534,10 @@ impl DriftWm {
             .collect();
         fullscreen_sig.sort();
 
-        let layout_dirty = self.state_file.layout != self.active_layout;
+        // Read from the keyboard rather than a LED callback, which a start-up
+        // lock or a reload that sets one never reaches.
+        let keyboard_dirty = self.state_file.layout != self.active_layout
+            || self.state_file.locks != self.lock_state();
         let mut any_output_dirty = false;
         for output in self.space.outputs() {
             let os = output_state(output);
@@ -559,14 +565,18 @@ impl DriftWm {
         let active_dirty = active_name != self.state_file.active_output;
         // Broadcast-only, like a title change (see `active_bookmark_dirty`).
         let incumbent_dirty = std::mem::take(&mut self.active_bookmark_dirty);
+        // A reload, a bar or a monitor can change it with nothing else moving.
+        let canvas = crate::ipc::canvas_info(self);
+        let canvas_dirty = canvas != self.state_file.canvas;
+        self.state_file.canvas = canvas;
 
-        if !layout_dirty
+        if !keyboard_dirty
             && !any_output_dirty
             && !windows_dirty
             && !screen_space_dirty
             && !active_dirty
         {
-            if titles_dirty || incumbent_dirty {
+            if titles_dirty || incumbent_dirty || canvas_dirty {
                 crate::ipc::broadcast_state_event(self);
                 // Cache the new titles or this re-fires every tick; the file
                 // itself deliberately stays stale on title-only changes.
@@ -591,11 +601,15 @@ impl DriftWm {
         let (cx, cy) = driftwm::canvas::viewport_center(self.camera(), z, vp);
 
         // no separate dirty field: layout_short follows the active XKB group, so the
-        // layout-dirty check covers it (except two layouts sharing a display name).
+        // layout compare covers it (except two layouts sharing a display name).
         let layout_short = crate::ipc::active_layout_short(self);
+        let on_off = |on: bool| if on { "on" } else { "off" };
+        let (caps_lock, num_lock) = self.lock_state();
         let mut content = format!(
-            "x={cx:.0}\ny={cy:.0}\nzoom={z:.3}\nlayout={}\nlayout_short={layout_short}\n",
-            self.active_layout
+            "x={cx:.0}\ny={cy:.0}\nzoom={z:.3}\nlayout={}\nlayout_short={layout_short}\ncaps_lock={}\nnum_lock={}\n",
+            self.active_layout,
+            on_off(caps_lock),
+            on_off(num_lock),
         );
 
         if let Some(output) = self.active_output() {
@@ -656,8 +670,8 @@ impl DriftWm {
             Some(dir) => {
                 std::fs::create_dir_all(dir).is_ok()
                     && driftwm::session::write_private(
-                        &dir.join("state.tmp"),
-                        &dir.join("state"),
+                        &state_tmp_path(dir),
+                        &dir.join(STATE_FILE_NAME),
                         content.as_bytes(),
                         false,
                     )
@@ -674,6 +688,7 @@ impl DriftWm {
                     .insert(output.name(), (os.camera, os.zoom));
             }
             self.state_file.layout = self.active_layout.clone();
+            self.state_file.locks = self.lock_state();
             self.state_file.windows = window_fps;
             self.state_file.pinned = pinned_sig;
             self.state_file.fullscreen = fullscreen_sig;
@@ -729,6 +744,12 @@ pub fn state_file_dir_for(
     runtime_dir.map(|dir| dir.join("driftwm"))
 }
 
+/// Per process, so two sessions of one user never rename each other's
+/// half-written file into place.
+fn state_tmp_path(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join(format!("{STATE_FILE_NAME}.{}.tmp", std::process::id()))
+}
+
 fn state_file_dir() -> Option<std::path::PathBuf> {
     std::env::var("XDG_RUNTIME_DIR")
         .ok()
@@ -739,8 +760,8 @@ impl DriftWm {
     /// Remove the state file on compositor exit.
     pub fn remove_state_file(&self) {
         if let Some(dir) = &self.state_file.dir {
-            let _ = std::fs::remove_file(dir.join("state"));
-            let _ = std::fs::remove_file(dir.join("state.tmp"));
+            let _ = std::fs::remove_file(dir.join(STATE_FILE_NAME));
+            let _ = std::fs::remove_file(state_tmp_path(dir));
         }
     }
 }
@@ -752,7 +773,7 @@ pub fn read_all_per_output_state() -> HashMap<String, (CameraSeed, f64)> {
     let Some(dir) = state_file_dir() else {
         return HashMap::new();
     };
-    let Ok(content) = std::fs::read_to_string(dir.join("state")) else {
+    let Ok(content) = std::fs::read_to_string(dir.join(STATE_FILE_NAME)) else {
         return HashMap::new();
     };
     parse_per_output_state(&content)

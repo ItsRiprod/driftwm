@@ -1,6 +1,6 @@
 // Generates a render-element enum that is generic over the renderer and gets
 // RenderElement impls for both GlesRenderer and MultiGpuRenderer. Adapted from
-// niri's niri_render_elements! macro. Needed because some variants are generic
+// another compositor's render-elements macro. Needed because some variants are generic
 // over R while others are Gles-only (wrapped in GlesBridge), so a single
 // generic impl block can't express both; we generate one impl per concrete
 // renderer and bridge through AsGlesFrame in the element draws.

@@ -10,6 +10,8 @@ use smithay::desktop::Window;
 use smithay::output::Output;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
+use driftwm::canvas::{CanvasLoc, rel_i32};
+
 use super::window_animation::{AnimSpace, ContentPolicy, GeometryRole};
 use super::{DriftWm, StageWindow, output_logical_size, output_state};
 
@@ -54,7 +56,7 @@ impl DriftWm {
             zoom,
         )
         .0;
-        let screen_pos = Point::from((screen.x.round() as i32, screen.y.round() as i32));
+        let screen_pos = Point::from((rel_i32(screen.x.round()), rel_i32(screen.y.round())));
         // Pinned windows are out of the focus cycle.
         self.stage.drop_from_focus_history(window);
         self.stage.set_pin(
@@ -111,13 +113,14 @@ impl DriftWm {
                 let os = output_state(&output);
                 (os.camera, os.zoom)
             };
-            let canvas = driftwm::canvas::screen_to_canvas(
-                driftwm::canvas::ScreenPos(site.screen_pos.to_f64()),
-                camera,
-                zoom,
-            )
-            .0
-            .to_i32_round();
+            let canvas = CanvasLoc::rounded(
+                driftwm::canvas::screen_to_canvas(
+                    driftwm::canvas::ScreenPos(site.screen_pos.to_f64()),
+                    camera,
+                    zoom,
+                )
+                .0,
+            );
             self.map_window(window.clone(), canvas, activate);
             // A zero-travel entry stays live and would chase the next move
             // (`msg move` right after `msg pin off`) into a slide; sub-pixel
@@ -160,8 +163,8 @@ impl DriftWm {
 
     /// Re-anchor each pinned window's canvas location to the point its fixed
     /// `screen_pos` currently maps to. Without this the loc freezes at placement
-    /// and drifts off its output as the camera pans — triggering spurious
-    /// `output_leave` and the visibility culls, which would freeze the pinned
+    /// and drifts off its output as the camera pans — triggering the
+    /// visibility culls, which would freeze the pinned
     /// window at 0 FPS. Only the position is touched: this runs on every camera
     /// move, and a re-map would raise each pinned window to the top of the
     /// z-order every time, above windows the user put there — including one
@@ -184,13 +187,14 @@ impl DriftWm {
                 let os = output_state(&output);
                 (os.camera, os.zoom)
             };
-            let canvas = driftwm::canvas::screen_to_canvas(
-                driftwm::canvas::ScreenPos(site.screen_pos.to_f64()),
-                camera,
-                zoom,
-            )
-            .0
-            .to_i32_round();
+            let canvas = CanvasLoc::rounded(
+                driftwm::canvas::screen_to_canvas(
+                    driftwm::canvas::ScreenPos(site.screen_pos.to_f64()),
+                    camera,
+                    zoom,
+                )
+                .0,
+            );
             self.stage.set_position(&window, canvas);
         }
     }
@@ -211,6 +215,9 @@ impl DriftWm {
         site.screen_pos =
             clamp_pin_frame(site.screen_pos, window.geometry().size, target_size, chrome);
         self.stage.set_pin(window, site);
+        // A fit's unfit centres where the window was sent, as for a window on
+        // the canvas.
+        self.stage.retarget(window, Point::default());
         // Re-anchor the Space loc to the new output now — `sync_pinned_locs`
         // only fires on camera changes, which this rebind doesn't trigger, so
         // without it the window keeps its stale (off the new output) canvas loc

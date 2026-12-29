@@ -19,7 +19,8 @@ use crate::state::{RelaunchCommand, StageWindow, SuspendedId};
 use super::real::TempDir;
 use super::relaunch::begin_window;
 use super::{
-    Fixture, TICK, config, keyboard_focus, map_window, server_surface, settle, window_by_app_id,
+    Fixture, PositionOfI32, TICK, config, keyboard_focus, map_window, server_surface, settle,
+    window_by_app_id,
 };
 
 /// The default config plus an optional `[session]` / per-rule `suspend_on_close` body.
@@ -45,7 +46,8 @@ fn inject_cache(f: &mut Fixture, tmp: &TempDir, stems: &[&str]) {
     f.state().desktop_entry_cache = Some(DesktopEntryCache::new(vec![tmp.path().to_path_buf()]));
 }
 
-/// Map a client at `app_id`/`size` and park it at a known canvas position.
+/// Map a client at `app_id`/`size` and park it at a known canvas position, as
+/// a window the user has worked in: an untouched one closes without a stand-in.
 /// Returns the client-side surface (to destroy later) and the server window.
 fn map_at(
     f: &mut Fixture,
@@ -60,7 +62,8 @@ fn map_at(
     let surface = map_window(f, id, app_id, size);
     let window = window_by_app_id(f, app_id).unwrap();
     f.state()
-        .map_window(StageWindow::Client(window.clone()), Point::from(pos), true);
+        .map_window(StageWindow::Client(window.clone()), pos, true);
+    f.state().touch_young_window(&window);
     (surface, window)
 }
 
@@ -140,7 +143,7 @@ fn explicit_suspend_converts_in_place() {
     // 400x300 rect the live window had.
     let s = f.state().find_suspended(sid).unwrap();
     assert_eq!(
-        f.state().stage.position_of(&elem),
+        f.state().stage.position_of_i32(&elem),
         Some(Point::from((500, 525)))
     );
     assert_eq!(s.size.get(), Size::from((400, 275)));
@@ -184,7 +187,7 @@ fn ssd_suspend_keeps_the_bar() {
     assert_eq!(f.state().window_ssd_bar(&elem), 25);
     // An SSD origin keeps its content rect; the bar sits above it, unshrunk.
     assert_eq!(
-        f.state().stage.position_of(&elem),
+        f.state().stage.position_of_i32(&elem),
         Some(Point::from((500, 500)))
     );
     assert_eq!(s.size.get(), Size::from((400, 300)));
@@ -227,7 +230,7 @@ fn csd_suspend_yields_barred_stand_in_preserving_footprint() {
     assert_eq!(f.state().window_ssd_bar(&elem), 25, "it is barred like any");
     // The body shrank under the bar: position drops by the bar, height loses it.
     assert_eq!(
-        f.state().stage.position_of(&elem),
+        f.state().stage.position_of_i32(&elem),
         Some(Point::from((500, 525)))
     );
     assert_eq!(s.size.get(), Size::from((400, 275)));
@@ -264,7 +267,7 @@ fn csd_suspend_clamps_body_shorter_than_the_bar() {
     assert_eq!(s.size.get().h, 1, "body clamps to 1px, not zero/negative");
     let elem = StageWindow::Suspended(s);
     assert_eq!(
-        f.state().stage.position_of(&elem),
+        f.state().stage.position_of_i32(&elem),
         Some(Point::from((100, 100 + bar))),
         "the body still sits a full bar below the original top"
     );
@@ -294,7 +297,7 @@ fn suspending_a_window_past_the_stand_in_cap_leaves_a_capped_stand_in() {
     assert_eq!((frame.w, frame.h), (cap, cap));
     let bar = f.state().config.decorations.title_bar_height;
     assert_eq!(
-        f.state().stage.position_of(&StageWindow::Suspended(s)),
+        f.state().stage.position_of_i32(&StageWindow::Suspended(s)),
         Some(Point::from((100, 100 + bar)))
     );
     f.state().dismiss_suspended(sid);
@@ -416,7 +419,7 @@ fn suspend_on_close_of_fullscreen_uses_windowed_rect() {
     );
     let elem = StageWindow::Suspended(s);
     assert_eq!(
-        f.state().stage.position_of(&elem),
+        f.state().stage.position_of_i32(&elem),
         Some(Point::from((200, 225))),
         "the stand-in body sits below the pre-fullscreen top by the bar"
     );
@@ -1122,13 +1125,9 @@ fn close_binding_and_msg_close_dismiss_suspended() {
         let mut f = Fixture::with_config(config_with(""));
         f.add_output(1, (1920, 1080));
         origin_view(&mut f);
-        let sid = f.state().insert_suspended_for_test(
-            1,
-            Point::from((400, 300)),
-            Size::from((300, 200)),
-            "s",
-            "S",
-        );
+        let sid =
+            f.state()
+                .insert_suspended_for_test(1, (400, 300), Size::from((300, 200)), "s", "S");
         f.state().focus_and_raise_suspended(sid);
         assert_eq!(f.state().gated_suspended_focus(), Some(sid));
         f.state().execute_action(&Action::CloseWindow);
@@ -1142,13 +1141,9 @@ fn close_binding_and_msg_close_dismiss_suspended() {
         let mut f = Fixture::with_config(config_with(""));
         f.add_output(1, (1920, 1080));
         origin_view(&mut f);
-        let sid = f.state().insert_suspended_for_test(
-            2,
-            Point::from((400, 300)),
-            Size::from((300, 200)),
-            "s",
-            "S",
-        );
+        let sid =
+            f.state()
+                .insert_suspended_for_test(2, (400, 300), Size::from((300, 200)), "s", "S");
         let element = StageWindow::Suspended(f.state().find_suspended(sid).unwrap());
         let ipc_id = f.state().stage.id_of(&element).unwrap().0;
         let reply =
@@ -1169,13 +1164,9 @@ fn suspend_action_on_suspended_focus_dismisses() {
     let mut f = Fixture::with_config(config_with(""));
     f.add_output(1, (1920, 1080));
     origin_view(&mut f);
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((300, 200)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((300, 200)), "s", "S");
     f.state().focus_and_raise_suspended(sid);
 
     f.state().execute_action(&Action::SuspendWindow);
@@ -1195,19 +1186,15 @@ fn fill_action_on_suspended_focus_is_noop() {
     let mut f = Fixture::with_config(config_with(""));
     f.add_output(1, (1920, 1080));
     origin_view(&mut f);
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((300, 200)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((300, 200)), "s", "S");
     f.state().focus_and_raise_suspended(sid);
 
     let elem = StageWindow::Suspended(f.state().find_suspended(sid).unwrap());
     let before_count = f.state().stage.windows().count();
     let before_size = f.state().find_suspended(sid).unwrap().size.get();
-    let before_pos = f.state().stage.position_of(&elem);
+    let before_pos = f.state().stage.position_of_i32(&elem);
 
     f.state().execute_action(&Action::FillWindow);
 
@@ -1217,7 +1204,7 @@ fn fill_action_on_suspended_focus_is_noop() {
         "stand-in not grown"
     );
     assert_eq!(
-        f.state().stage.position_of(&elem),
+        f.state().stage.position_of_i32(&elem),
         before_pos,
         "stand-in not moved"
     );
@@ -1241,13 +1228,14 @@ fn suspend_clears_fill_state_through_adoption() {
 
     // A filled window: a saved pre-fill rect on its stage entry. The viewport
     // rect is a non-degenerate stand-in — the conversion clears the whole field.
-    let loc = f.state().stage.position_of(&target).unwrap();
+    let loc = f.state().stage.position_of_i32(&target).unwrap();
     let output = f.state().active_output().expect("output").name();
     f.state().stage.set_fill(
         &target,
+        Size::from((100, 100)),
         driftwm::stage::FillSaved {
-            pre_fill_position: Point::from((10, 10)),
-            pre_fill_size: Size::from((100, 100)),
+            pre_fill_position: driftwm::canvas::CanvasLoc::from((10, 10)),
+            filled_size: Size::from((400, 300)),
             viewport_bounds: driftwm::layout::snap::SnapRect {
                 x_low: 0.0,
                 x_high: 1920.0,
@@ -1255,7 +1243,7 @@ fn suspend_clears_fill_state_through_adoption() {
                 y_high: 1080.0,
             },
             viewport_output: output,
-            filled_at: loc,
+            filled_at: driftwm::canvas::CanvasLoc::from((loc.x, loc.y)),
         },
     );
     assert!(f.state().stage.is_fill(&target));
@@ -1296,7 +1284,7 @@ fn inventory_reports_suspended_and_focused_convention() {
     origin_view(&mut f);
     let sid = f.state().insert_suspended_for_test(
         1,
-        Point::from((600, 400)),
+        (600, 400),
         Size::from((320, 240)),
         "susapp",
         "Sus App",
@@ -1338,7 +1326,7 @@ fn ipc_focus_and_move_route_to_suspended() {
     origin_view(&mut f);
     let sid = f.state().insert_suspended_for_test(
         7,
-        Point::from((300, 200)),
+        (300, 200),
         Size::from((320, 240)),
         "susapp",
         "Sus App",
@@ -1395,7 +1383,7 @@ fn ipc_focus_on_a_clipped_stand_in_during_a_zoom_out_lets_the_zoom_land() {
     origin_view(&mut f);
     let sid = f.state().insert_suspended_for_test(
         7,
-        Point::from((3000, 200)),
+        (3000, 200),
         Size::from((320, 240)),
         "susapp",
         "Sus App",
@@ -1873,13 +1861,9 @@ fn ipc_suspend_rejects_widget_and_already_suspended() {
         let mut f = Fixture::with_config(config_with(""));
         f.add_output(1, (1920, 1080));
         origin_view(&mut f);
-        let sid = f.state().insert_suspended_for_test(
-            1,
-            Point::from((300, 200)),
-            Size::from((320, 240)),
-            "s",
-            "S",
-        );
+        let sid =
+            f.state()
+                .insert_suspended_for_test(1, (300, 200), Size::from((320, 240)), "s", "S");
         let element = StageWindow::Suspended(f.state().find_suspended(sid).unwrap());
         let ipc_id = f.state().stage.id_of(&element).unwrap().0;
         let reply = crate::ipc::dispatch(
@@ -1910,24 +1894,20 @@ fn screenshot_all_frames_suspended_windows() {
         let live = window_by_app_id(&mut f, "live").unwrap();
         origin_view(&mut f);
         f.state()
-            .map_window(StageWindow::Client(live), Point::from((-2000, 0)), true);
-        let sid = f.state().insert_suspended_for_test(
-            1,
-            Point::from((2000, 0)),
-            Size::from((300, 200)),
-            "sus",
-            "Sus",
-        );
+            .map_window(StageWindow::Client(live), (-2000, 0), true);
+        let sid =
+            f.state()
+                .insert_suspended_for_test(1, (2000, 0), Size::from((300, 200)), "sus", "Sus");
 
         let (region, isolate) =
             crate::ipc::resolve_screenshot_region(&ScreenshotTarget::All, f.state()).unwrap();
         assert!(isolate.is_none(), "an `all` capture composes every window");
         assert!(
-            region.loc.x <= -2000,
+            region.loc.x() <= -2000.0,
             "region reaches the live client at the left: {region:?}"
         );
         assert!(
-            region.loc.x + region.size.w >= 2300,
+            region.loc.x() + f64::from(region.size.w) >= 2300.0,
             "region reaches the stand-in at the right: {region:?}"
         );
 
@@ -1941,7 +1921,7 @@ fn screenshot_all_frames_suspended_windows() {
         origin_view(&mut f);
         let sid = f.state().insert_suspended_for_test(
             1,
-            Point::from((100, 100)),
+            (100, 100),
             Size::from((300, 200)),
             "sus",
             "Sus",
@@ -1964,13 +1944,9 @@ fn screenshot_window_resolves_suspended_by_id() {
     let mut f = Fixture::with_config(config_with(""));
     f.add_output(1, (1920, 1080));
     origin_view(&mut f);
-    let sid = f.state().insert_suspended_for_test(
-        7,
-        Point::from((300, 200)),
-        Size::from((320, 240)),
-        "sus",
-        "Sus",
-    );
+    let sid =
+        f.state()
+            .insert_suspended_for_test(7, (300, 200), Size::from((320, 240)), "sus", "Sus");
     let element = StageWindow::Suspended(f.state().find_suspended(sid).unwrap());
     let ipc_id = f.state().stage.id_of(&element).unwrap().0;
 
@@ -2034,7 +2010,7 @@ fn suspend_on_close_converts_on_unmap_before_destroy() {
         assert!(!s.csd, "an SSD-origin stand-in records its origin");
         let elem = StageWindow::Suspended(s.clone());
         assert_eq!(
-            f.state().stage.position_of(&elem),
+            f.state().stage.position_of_i32(&elem),
             Some(Point::from((200, 200))),
             "the stand-in sits at the pre-unmap position"
         );
@@ -2180,7 +2156,7 @@ fn suspend_on_close_converts_on_client_crash() {
     // CSD body shrinks under the bar; the outer footprint is the crashed
     // window's (200,200) 400x300 rect.
     assert_eq!(
-        f.state().stage.position_of(&elem),
+        f.state().stage.position_of_i32(&elem),
         Some(Point::from((200, 225))),
         "the stand-in sits at the crashed window's rect"
     );
@@ -2218,7 +2194,7 @@ fn suspend_mark_wins_over_unmap_before_destroy() {
     // The mark's (200,200) 400x300 rect drives the footprint; the CSD body then
     // shrinks under the bar (not a snapshot fallback).
     assert_eq!(
-        f.state().stage.position_of(&elem),
+        f.state().stage.position_of_i32(&elem),
         Some(Point::from((200, 225))),
         "the stand-in sits at the mark's rect, not a snapshot fallback"
     );

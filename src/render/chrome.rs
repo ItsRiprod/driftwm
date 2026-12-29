@@ -20,9 +20,7 @@ use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size};
 
 use super::bridge::GlesBridge;
 use super::renderer::DriftRenderer;
-use super::shaders::{
-    FillCacheEntry, fill_element, outer_corner_radius, push_border_element, push_shadow_element,
-};
+use super::shaders::{FillCacheEntry, fill_element, push_border_element, push_shadow_element};
 use super::{
     OutputRenderElements, PixelSnapRescaleElement, TrimmedElement, WindowRenderAnimation,
     WindowTransformElement, painted_size,
@@ -95,20 +93,20 @@ impl DrawnChrome {
     /// `bar_height` tall, above it, the border, and the shadow beyond that.
     pub(super) fn reach_around(
         self,
-        mut rect: Rectangle<i32, Logical>,
+        mut rect: Rectangle<f64, Logical>,
         bar_height: i32,
-    ) -> Rectangle<i32, Logical> {
+    ) -> Rectangle<f64, Logical> {
         let bar = if self.ssd_bar { bar_height } else { 0 };
         let shadow_pad = if self.shadow {
             DecorationConfig::SHADOW_RADIUS.ceil() as i32
         } else {
             0
         };
-        let pad = self.border_width + shadow_pad;
+        let (bar, pad) = (f64::from(bar), f64::from(self.border_width + shadow_pad));
         rect.loc.x -= pad;
         rect.loc.y -= bar + pad;
-        rect.size.w += 2 * pad;
-        rect.size.h += bar + 2 * pad;
+        rect.size.w += 2.0 * pad;
+        rect.size.h += bar + 2.0 * pad;
         rect
     }
 
@@ -137,7 +135,7 @@ impl DrawnChrome {
 
 /// The border and shadow around one frame — a window's, a stand-in's or a
 /// layer surface's.
-pub(super) struct BorderAndShadow {
+pub(crate) struct BorderAndShadow {
     pub border_width: i32,
     pub corner_radius: i32,
     pub shadow: bool,
@@ -156,25 +154,35 @@ fn snapped_bar(bar_height: i32, scale: Scale<f64>) -> (f64, f64) {
 }
 
 /// The rect a barred frame's border wraps: content of `size` at `loc`, plus the
-/// snapped bar band above it.
+/// snapped bar band above it. Its top rounds to the content's rounded top less
+/// the bar's px, where [`title_bar_dst`] places the bar, so the ring wraps the
+/// bar's px and the content's to the row.
 pub(super) fn barred_inner(
     loc: Point<f64, Logical>,
     size: Size<i32, Logical>,
     bar_height: i32,
     scale: Scale<f64>,
 ) -> Rectangle<f64, Logical> {
-    let (_, bar) = snapped_bar(bar_height, scale);
+    let (bar_px, bar) = snapped_bar(bar_height, scale);
+    let top_px = (loc.y * scale.y).round() - bar_px;
+    // Rounded on its own, the bar's logical top lands a px off wherever
+    // `loc.y * scale` sits on a tie. Only then is it replaced: the border and
+    // shadow areas round this logical top too, and keep their pixels elsewhere.
+    let mut top = loc.y - bar;
+    if (top * scale.y).round() != top_px {
+        top = top_px / scale.y;
+    }
     Rectangle::new(
-        (loc.x, loc.y - bar).into(),
+        (loc.x, top).into(),
         (size.w as f64, size.h as f64 + bar).into(),
     )
 }
 
 /// Push the border, then the shadow, around `inner` — the content, plus the bar
-/// band when there is one. With a border the shadow grades from its outer edge,
-/// and its radius follows [`outer_corner_radius`], so a square frame keeps a
-/// square shadow. Returns how many shadow elements it pushed, 0 or 1: they come
-/// last, and a window's blur counts them as trailing chrome.
+/// band when there is one. With a border the shadow grades from its outer edge
+/// and corners, so a square frame keeps a square shadow. Returns how many
+/// shadow elements it pushed, 0 or 1: they come last, and a window's blur
+/// counts them as trailing chrome.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_border_and_shadow<R: DriftRenderer>(
     target: &mut Vec<OutputRenderElements<R>>,
@@ -212,24 +220,38 @@ pub(super) fn push_border_and_shadow<R: DriftRenderer>(
     let Some(shader) = render.shadow_shader.as_ref() else {
         return 0;
     };
-    let bw = chrome.border_width as f64;
-    let body: Rectangle<f64, Logical> = Rectangle::new(
-        (inner.loc.x - bw, inner.loc.y - bw).into(),
-        (inner.size.w + 2.0 * bw, inner.size.h + 2.0 * bw).into(),
-    );
     push_shadow_element(
         target,
         &mut render.shadow_cache,
         key,
         shader,
-        body,
-        outer_corner_radius(chrome.corner_radius as f32, chrome.border_width as f32),
+        inner,
+        chrome.border_width,
+        chrome.corner_radius as f32,
         alpha,
         scale,
         zoom,
         animation,
     );
     1
+}
+
+/// The pre-zoom physical rect the title bar paints: its band ending at the
+/// surface origin `loc_phys`, `width` wide.
+pub(super) fn title_bar_dst(
+    loc_phys: Point<i32, Physical>,
+    width: i32,
+    bar_height: i32,
+    scale: Scale<f64>,
+) -> Rectangle<i32, Physical> {
+    let (bar_h_phys, bar_h_logical) = snapped_bar(bar_height, scale);
+    Rectangle::new(
+        Point::from((loc_phys.x, loc_phys.y - bar_h_phys as i32)),
+        painted_size(
+            Size::<f64, Logical>::from((width as f64, bar_h_logical)),
+            scale,
+        ),
+    )
 }
 
 /// Push the title bar rasterized in `buffer`, its band ending at the surface
@@ -248,19 +270,10 @@ pub(super) fn push_title_bar<R: DriftRenderer>(
     zoom: f64,
     animation: Option<WindowRenderAnimation>,
 ) {
-    let (bar_h_phys, bar_h_logical) = snapped_bar(bar_height, scale);
-    let bar_physical: Point<f64, Physical> =
-        Point::from((loc_phys.x as f64, loc_phys.y as f64 - bar_h_phys));
-    let bar_dst = Rectangle::new(
-        Point::from((loc_phys.x, loc_phys.y - bar_h_phys as i32)),
-        painted_size(
-            Size::<f64, Logical>::from((width as f64, bar_h_logical)),
-            scale,
-        ),
-    );
+    let bar_dst = title_bar_dst(loc_phys, width, bar_height, scale);
     let Ok(bar) = MemoryRenderBufferRenderElement::from_buffer(
         renderer,
-        bar_physical,
+        bar_dst.loc.to_f64(),
         buffer,
         (alpha < 1.0).then_some(alpha as f32),
         None,
@@ -313,11 +326,11 @@ pub(super) fn push_fill<R: DriftRenderer>(
     );
     push_chrome(
         target,
-        GlesBridge(PixelSnapRescaleElement::from_element(
-            TrimmedElement::from_element(elem, dst),
+        PixelSnapRescaleElement::from_element(
+            TrimmedElement::from_element(GlesBridge(elem), dst),
             Point::<i32, Physical>::from((0, 0)),
             zoom,
-        )),
+        ),
         animation,
     );
 }
@@ -327,10 +340,11 @@ pub(super) fn push_fill<R: DriftRenderer>(
 /// regions).
 pub(super) fn push_chrome<R: DriftRenderer, E>(
     target: &mut Vec<OutputRenderElements<R>>,
-    elem: E,
+    elem: PixelSnapRescaleElement<E>,
     animation: Option<WindowRenderAnimation>,
 ) where
-    OutputRenderElements<R>: From<E> + From<WindowTransformElement<E>>,
+    OutputRenderElements<R>:
+        From<PixelSnapRescaleElement<E>> + From<WindowTransformElement<PixelSnapRescaleElement<E>>>,
 {
     match animation {
         Some(a) => {
@@ -426,9 +440,39 @@ impl WindowChrome {
         self.drawn
     }
 
+    /// How the frame around content of `content` at the camera-relative
+    /// `origin`, mapped through `zoom`, covers `usable`. `frame_camera` is the
+    /// camera that placed it, `None` for a pin.
+    pub(crate) fn coverage(
+        &self,
+        origin: Point<f64, Logical>,
+        content: Size<i32, Logical>,
+        zoom: f64,
+        frame_camera: Option<Point<f64, Logical>>,
+        usable: Rectangle<i32, Logical>,
+    ) -> Coverage {
+        let bw = self.frame.border_width as f64;
+        let bar = self.bar() as f64;
+        // Far out the window and the camera that frames it each sit on the
+        // camera's float grid, a step or two off where flush would put
+        // them; in range four steps stay below the floor. A pin is placed
+        // in screen px and carries none of it.
+        let noise = frame_camera.map_or(0.0, |c| {
+            4.0 * zoom * driftwm::canvas::grid_step(c.x.abs().max(c.y.abs()))
+        });
+        let frame = Rectangle::new(
+            Point::from(((origin.x - bw) * zoom, (origin.y - bar - bw) * zoom)),
+            Size::from((
+                (content.w as f64 + 2.0 * bw) * zoom,
+                (content.h as f64 + bar + 2.0 * bw) * zoom,
+            )),
+        );
+        driftwm::canvas::coverage(frame, usable, noise)
+    }
+
     /// Re-decide what is drawn against how the window's frame covers its
     /// output's usable area.
-    pub(super) fn cover(&mut self, coverage: Coverage) {
+    pub(crate) fn cover(&mut self, coverage: Coverage) {
         self.drawn = self.configured.drawn(self.fullscreen, coverage);
     }
 
@@ -448,18 +492,18 @@ impl WindowChrome {
 
     /// `rect` grown to everything the window's chrome reaches around it, judged
     /// on the frame: a window covering its output still occupies all of it.
-    pub(crate) fn reach_around(&self, rect: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+    pub(crate) fn reach_around(&self, rect: Rectangle<f64, Logical>) -> Rectangle<f64, Logical> {
         self.frame.reach_around(rect, self.bar_height)
     }
 
     /// See [`DrawnChrome::content_clip`].
-    pub(super) fn content_clip(&self) -> Option<[f32; 4]> {
+    pub(crate) fn content_clip(&self) -> Option<[f32; 4]> {
         self.drawn.content_clip(self.bare, self.fullscreen)
     }
 
     /// What this pass draws of the border and shadow; `focused` picks the
     /// border colour.
-    pub(super) fn border_and_shadow(&self, focused: bool) -> BorderAndShadow {
+    pub(crate) fn border_and_shadow(&self, focused: bool) -> BorderAndShadow {
         let border_color = if focused {
             self.border_color_focused
         } else {
@@ -476,7 +520,7 @@ mod tests {
     use crate::state::SuspendedId;
     use driftwm::canvas::Coverage;
     use driftwm::config::{AppliedWindowRule, DecorationConfig, DecorationMode};
-    use smithay::utils::Rectangle;
+    use smithay::utils::{Logical, Rectangle};
 
     fn configured() -> DrawnChrome {
         DrawnChrome {
@@ -575,15 +619,16 @@ mod tests {
 
     #[test]
     fn the_reach_takes_the_bar_above_and_border_and_shadow_all_round() {
-        let rect = Rectangle::new((100, 200).into(), (300, 150).into());
+        let rect = Rectangle::<i32, Logical>::new((100, 200).into(), (300, 150).into()).to_f64();
         let shadow = DecorationConfig::SHADOW_RADIUS.ceil() as i32;
         let pad = 5 + shadow;
         assert_eq!(
             configured().reach_around(rect, 25),
-            Rectangle::new(
+            Rectangle::<i32, Logical>::new(
                 (100 - pad, 200 - 25 - pad).into(),
                 (300 + 2 * pad, 150 + 25 + 2 * pad).into()
             )
+            .to_f64()
         );
         let unbarred = DrawnChrome {
             ssd_bar: false,
@@ -592,7 +637,7 @@ mod tests {
         };
         assert_eq!(
             unbarred.reach_around(rect, 25),
-            Rectangle::new((95, 195).into(), (310, 160).into())
+            Rectangle::<i32, Logical>::new((95, 195).into(), (310, 160).into()).to_f64()
         );
         assert_eq!(DrawnChrome::NONE.reach_around(rect, 25), rect);
     }
@@ -667,7 +712,7 @@ mod tests {
     #[test]
     fn coverage_trims_what_is_drawn_but_not_the_frame_the_reach_is_judged_on() {
         let mut chrome = client(true, false);
-        let rect = Rectangle::new((0, 0).into(), (400, 300).into());
+        let rect = Rectangle::<i32, Logical>::new((0, 0).into(), (400, 300).into()).to_f64();
         let reach = chrome.reach_around(rect);
 
         chrome.cover(Coverage::Overhang);
@@ -682,7 +727,7 @@ mod tests {
 
     #[test]
     fn a_fullscreen_window_wears_and_reaches_nothing_at_any_coverage() {
-        let rect = Rectangle::new((0, 0).into(), (400, 300).into());
+        let rect = Rectangle::<i32, Logical>::new((0, 0).into(), (400, 300).into()).to_f64();
         for coverage in [Coverage::None, Coverage::Exact, Coverage::Overhang] {
             let mut chrome = client(true, true);
             chrome.cover(coverage);

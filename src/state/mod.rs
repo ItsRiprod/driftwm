@@ -11,13 +11,16 @@
 
 mod activation;
 mod adoption;
+mod canvas_box;
 mod cluster_snapshot;
 mod cursor;
 mod edge_pan;
 mod errors;
+mod fence;
 pub mod fill;
 pub mod fit;
 mod focus;
+mod front_windows;
 mod fullscreen;
 mod init;
 mod interactive_move;
@@ -33,6 +36,7 @@ mod pinned;
 pub(crate) use pinned::clamp_pin_frame;
 mod placement;
 mod recenter;
+pub(crate) use recenter::Settle;
 mod redraw;
 mod relaunch;
 mod reload;
@@ -40,6 +44,7 @@ mod render_cache;
 mod resize;
 pub(crate) mod session_lock;
 mod session_store;
+mod sharp_zoom;
 mod stage_window;
 mod suspend_conversion;
 mod suspended;
@@ -49,19 +54,21 @@ pub(crate) mod window_animation;
 mod window_animation_driver;
 mod window_frame;
 mod window_lifecycle;
+mod young_windows;
 pub use adoption::{AdoptOrigin, DeferredAdopt, RevealCause};
 pub use cluster_snapshot::{ClusterMember, ClusterResizeSnapshot};
 pub use cursor::CursorState;
 use edge_pan::EdgePanDelay;
 pub(crate) use edge_pan::{cursor_edge_pan_velocity, edge_pan_velocity, layer_map_output_size};
 pub use errors::ErrorSource;
-pub use focus::{FocusIntent, FocusTarget};
+pub use focus::{FocusIntent, FocusTarget, PointerMute};
 pub use layers::CanvasLayer;
 pub(crate) use layers::{
     layer_awaits_initial_commit, layer_counts_for_exclusive_focus, layer_is_mapped,
     layer_just_mapped, layer_owes_initial_configure, reset_layer_map_record,
 };
 pub use map_pending::MapPending;
+pub(crate) use membership::{end_popup_membership, send_layer_output_leaves};
 pub(crate) use navigation::{CLICK_NAVIGATE_SLOP, MinimalPan};
 pub use navigation::{NavZoom, RevealPan};
 pub use persistence::{StateFileBaseline, read_all_per_output_state, state_file_dir_for};
@@ -74,12 +81,22 @@ pub(crate) use session_store::{
 pub use session_store::{CameraSeed, SessionStore};
 pub use stage_window::{RelaunchCommand, StageWindow, SuspendedId, SuspendedWindow};
 pub use suspend_conversion::{SuspendMark, UnmapSnapshot};
-pub(crate) use window_frame::{configured_window_size, frame_loc_for_center, visual_frame_center};
+pub(crate) use window_frame::{
+    answered_configured_size, configured_window_size, frame_loc_for_center, visual_frame_center,
+};
 
-// Kept out of the group above so fixture scenarios can name the interval a
-// window mutation debounces on without widening it for production.
+// Kept out of the group above so tests can name these limits without widening
+// them for production.
 #[cfg(test)]
-pub(crate) use session_store::WRITE_DEBOUNCE;
+pub(crate) use relaunch::{FALLBACK_WINDOW, RELAUNCH_TTL};
+#[cfg(test)]
+pub(crate) use session_store::{
+    CAMERA_WRITE_DEBOUNCE, MAX_BOOKMARK_NAME, MAX_BOOKMARKS, WRITE_DEBOUNCE,
+};
+#[cfg(test)]
+pub(crate) use suspend_conversion::MARK_TTL;
+#[cfg(test)]
+pub(crate) use young_windows::YOUNG_GRACE;
 
 use smithay::{
     desktop::{PopupGrab, PopupManager, Space, Window},
@@ -94,7 +111,7 @@ use smithay::{
             protocol::wl_surface::WlSurface,
         },
     },
-    utils::{Logical, Point, Rectangle, Serial, Size},
+    utils::{Logical, Point, Serial, Size},
     wayland::{
         compositor::{CompositorClientState, CompositorState},
         cursor_shape::CursorShapeManagerState,
@@ -110,6 +127,7 @@ use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use driftwm::protocols::virtual_keyboard::VirtualKeyboardManagerState;
+use smithay::backend::input::InputTime;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesTexture;
 use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1;
@@ -149,16 +167,17 @@ pub type CrtcKey = (smithay::backend::drm::DrmNode, crtc::Handle);
 use crate::backend::Backend;
 use crate::input::gestures::GestureState;
 use crate::input::keyboard::TapTracker;
-use crate::input::{PointerDevices, PointerMotionKind};
-use driftwm::canvas::{MomentumState, ViewVelocity};
+use crate::input::{PointerDevices, PointerMotionKind, RelativeMotionCarry};
+use driftwm::canvas::{CanvasLoc, CanvasRect, MomentumState, ViewVelocity, ZoomDetent};
 use driftwm::config::{Action, Config, Direction, HotCorner, MouseAction};
+use driftwm::sharp_zoom::ZoomRest;
 
 /// Min visible fraction an element needs before auto-placement will anchor a
 /// new window to its cluster — of the focused window, and of every candidate
 /// the fallback picker considers. Lower than the navigation/activation thresholds:
 /// even a small sliver of the cluster on-screen is a stronger signal than the
 /// alternative (dropping the new window in the middle of an unrelated region).
-const AUTO_PLACE_CLUSTER_THRESHOLD: f64 = 0.33;
+pub(crate) const AUTO_PLACE_CLUSTER_THRESHOLD: f64 = 0.33;
 
 /// Capture state per output and protocol, or per captured toplevel. The damage
 /// tracker and texture back the SHM path's persistent texture; a wlr dmabuf
@@ -179,11 +198,15 @@ pub struct CaptureOutputState {
 }
 
 /// Buffered middle-click from a 3-finger tap. Held for DOUBLE_TAP_WINDOW_MS
-/// to see if a 3-finger swipe follows (→ move window); on timeout the click
-/// is forwarded to the client (paste).
+/// to see if a 3-finger swipe follows (→ move window); on timeout a tap on a
+/// pick target closes it, and any other click is forwarded to the client
+/// (paste).
 pub struct PendingMiddleClick {
-    pub press_time: u32,
-    pub release_time: Option<u32>,
+    pub press_time: InputTime,
+    pub release_time: Option<InputTime>,
+    /// The pick target the tap landed on in pick mode, the only thing its
+    /// flush may close; `None` makes it a paste whatever the zoom is by then.
+    pub pick: Option<PickTarget>,
     pub timer_token: RegistrationToken,
 }
 
@@ -212,21 +235,24 @@ pub struct PendingClickNavigate {
 
 /// What a pick-mode press landed on: a canvas client window or a suspended
 /// stand-in. Below `zoom_interact_min` both are one uniform click/drag target.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum PickTarget {
     Client(Window),
     Suspended(SuspendedId),
 }
 
-/// A left click armed in pick mode (below `zoom_interact_min`). On release
-/// within the slop it centers the target; a drag past the slop promotes to a
-/// move (and cancels this). Mirrors `PendingClickNavigate` — press screen
-/// coords and output make the slop comparison zoom- and output-safe.
+/// A left or middle click armed in pick mode (below `zoom_interact_min`). On
+/// release within the slop a left click centers the target and a middle click
+/// closes it; a drag past the slop cancels this, and a left one promotes to a
+/// move, or from the band to a resize of `edge`. Mirrors
+/// `PendingClickNavigate` — press screen coords and output make the slop
+/// comparison zoom- and output-safe.
 pub struct PendingPick {
     pub target: PickTarget,
     pub press_screen_pos: Point<f64, Logical>,
     pub button: u32,
     pub output: Output,
+    pub edge: Option<xdg_toplevel::ResizeEdge>,
 }
 
 /// What a bare drag binding starts, resolved at its press unless it is
@@ -247,6 +273,10 @@ pub enum BindingDrag {
         from_empty_canvas: bool,
     },
     Navigate(fn(Direction) -> Action),
+    AdaptivePan {
+        from_empty_canvas: bool,
+        action: driftwm::config::AdaptivePanAction,
+    },
     /// A drag pressed over the fullscreen `window`: its target is found at the
     /// press point once the output has left fullscreen. `window` is not that
     /// target, only what the press was on: closed or suspended during the
@@ -264,7 +294,7 @@ impl BindingDrag {
             | Self::Resize { window, .. }
             | Self::PinnedMove(window)
             | Self::Unresolved { window, .. } => Some(window),
-            Self::Pan { .. } | Self::Navigate(_) => None,
+            Self::Pan { .. } | Self::Navigate(_) | Self::AdaptivePan { .. } => None,
         }
     }
 }
@@ -476,6 +506,36 @@ pub fn monotonic_now() -> std::time::Duration {
         .into()
 }
 
+/// The variables that mark a child as running inside this session.
+pub fn session_env_for(socket_name: &str) -> HashMap<String, String> {
+    [
+        ("WAYLAND_DISPLAY", socket_name),
+        ("XDG_SESSION_TYPE", "wayland"),
+        ("XDG_CURRENT_DESKTOP", crate::driftly::DESKTOP),
+        ("XDG_SESSION_CLASS", "user"),
+        ("XDG_SESSION_DESKTOP", crate::driftly::DESKTOP),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
+/// Put the session variables into a freshly built `child_env`. The socket is
+/// this compositor's own, so it replaces any `[env]` entry; the `XDG_*` markers
+/// only fill what the user left unset.
+pub fn layer_session_env(
+    child_env: &mut HashMap<String, String>,
+    session: &HashMap<String, String>,
+) {
+    for (k, v) in session {
+        if k == "WAYLAND_DISPLAY" {
+            child_env.insert(k.clone(), v.clone());
+        } else {
+            child_env.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+}
+
 /// Spawn a shell command, reset by [`prepare_child`].
 ///
 /// `env` is layered on top of inherited env (toolkit defaults + user `[env]` +
@@ -483,6 +543,10 @@ pub fn monotonic_now() -> std::time::Duration {
 /// is the only way config-defined env vars reach children.
 pub fn spawn_command(cmd: &str, env: &HashMap<String, String>) {
     use std::os::unix::process::CommandExt;
+    #[cfg(test)]
+    if capture_spawn(cmd) {
+        return;
+    }
     let mut child = std::process::Command::new("sh");
     child.args(["-c", cmd]).envs(env);
     // SAFETY: `prepare_child` makes only async-signal-safe calls.
@@ -490,6 +554,55 @@ pub fn spawn_command(cmd: &str, env: &HashMap<String, String>) {
         child.pre_exec(prepare_child);
     }
     log_err("spawn command", child.spawn());
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Commands `spawn_command` recorded instead of forking, on a thread
+    /// holding a [`SpawnCapture`]. Per-thread, so each test sees its own.
+    static CAPTURED_SPAWNS: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Records the commands this thread spawns instead of running them, until the
+/// guard drops, so a later test on a reused thread still forks. Tests that need
+/// the real fork do not take one.
+#[cfg(test)]
+#[must_use]
+pub struct SpawnCapture;
+
+#[cfg(test)]
+impl Drop for SpawnCapture {
+    fn drop(&mut self) {
+        CAPTURED_SPAWNS.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+pub fn capture_spawns() -> SpawnCapture {
+    CAPTURED_SPAWNS.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    SpawnCapture
+}
+
+#[cfg(test)]
+fn capture_spawn(cmd: &str) -> bool {
+    CAPTURED_SPAWNS.with(|c| {
+        c.borrow_mut()
+            .as_mut()
+            .map(|v| v.push(cmd.to_string()))
+            .is_some()
+    })
+}
+
+/// Drain the commands captured since the capture began or the last drain.
+#[cfg(test)]
+pub fn take_captured_spawns() -> Vec<String> {
+    CAPTURED_SPAWNS.with(|c| {
+        c.borrow_mut()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    })
 }
 
 /// Saved viewport state for HomeToggle return, plus the optional fullscreen window to restore.
@@ -516,7 +629,9 @@ pub struct FullscreenReturn {
 }
 
 pub struct PendingRecenter {
-    pub target_center: Point<f64, Logical>,
+    /// `None` after an unfill or a fit or filled window's fullscreen exit: the
+    /// window keeps its corner at whatever size the client commits.
+    pub target_center: Option<Point<f64, Logical>>,
     pub pre_exit_size: Size<i32, Logical>,
 }
 
@@ -579,6 +694,22 @@ pub struct PendingView {
     pub staged_zoom: f64,
 }
 
+impl PendingView {
+    /// Whether landing this view on `os` would still go ahead: nothing has
+    /// taken the view since it was staged.
+    pub fn would_land(&self, os: &OutputState) -> bool {
+        // Compared exactly, like the fullscreen cover's stamp — a camera that
+        // drifted from `staged_camera` by even a hair took ownership of the view.
+        // Staging cleared both targets, so a target that exists now was armed by
+        // a later action — one whose own move has not started travelling yet, and
+        // so leaves no trace in the camera itself.
+        os.camera == self.staged_camera
+            && os.zoom == self.staged_zoom
+            && os.camera_target.is_none()
+            && os.zoom_target.is_none()
+    }
+}
+
 /// Per-output viewport state, stored on each `Output` via `UserDataMap`
 /// (wrapped in `Mutex` since `UserDataMap` requires `Sync`). !Send fields
 /// and non-Copy ownership types (fullscreen, lock_surface) stay on DriftWm.
@@ -592,6 +723,16 @@ pub struct OutputState {
     pub overview_return: Option<(Point<f64, Logical>, f64)>,
     pub camera_target: Option<Point<f64, Logical>>,
     pub last_scroll_pan: Option<Instant>,
+    /// The stepped zoom gesture in progress here (a wheel run, a held key),
+    /// which stops at native zoom on its way through.
+    pub zoom_step_detent: Option<ZoomDetent>,
+    /// Event time of the last wheel zoom event here: a wheel run goes on while
+    /// its events come without a pause.
+    pub wheel_zoom_msec: Option<u32>,
+    /// The anchor and zoom the last wheel notch here flew to: while the flight
+    /// in the air still carries them, its landing is one the camera rule
+    /// judged.
+    pub wheel_zoom_flight: Option<(ZoomAnimationAnchor, f64)>,
     pub momentum: MomentumState,
     pub panning: bool,
     pub edge_pan_velocity: Option<Point<f64, Logical>>,
@@ -604,6 +745,14 @@ pub struct OutputState {
     /// when no new pointer motion arrives.
     pub edge_pan_delay: Option<EdgePanDelay>,
     pub last_rendered_camera: Point<f64, Logical>,
+    /// The whole-pixel camera this output was last synced at, which window
+    /// membership places the output at. Written only by `output_connected`
+    /// and `update_output_from_camera`.
+    pub synced_camera: CanvasLoc,
+    /// The zoom pinned windows' canvas positions were last synced at: their
+    /// canvas position depends on it as much as on the camera. Window
+    /// membership sizes the output's view by it.
+    pub synced_zoom: f64,
     /// Physical arrangement in layout space: (0,0) for single output,
     /// from config for multi-monitor.
     pub layout_position: Point<i32, Logical>,
@@ -625,6 +774,13 @@ pub struct OutputState {
     /// How fast the view moves, measured from this output's composed frames — what
     /// background shaders read as `u_camera_velocity` / `u_zoom_velocity`.
     pub view_velocity: ViewVelocity,
+    /// Whether the zoom is at rest, and the factor its last rest lends the
+    /// scale of the windows this output shows most of.
+    pub sharp_rest: ZoomRest,
+    /// Two or more fingers of a touchscreen gesture are down on this output.
+    /// Set and cleared by the gesture grab, so the settle never locks the
+    /// touch handle to ask.
+    pub touch_hand_on: bool,
 }
 
 pub fn init_output_state(
@@ -634,7 +790,7 @@ pub fn init_output_state(
     layout_position: Point<i32, Logical>,
 ) {
     if output.user_data().get::<Mutex<OutputState>>().is_some() {
-        tracing::warn!("OutputState already initialized for output, skipping");
+        tracing::debug!("OutputState already initialized for output, skipping");
         return;
     }
     output.user_data().insert_if_missing_threadsafe(|| {
@@ -647,12 +803,17 @@ pub fn init_output_state(
             overview_return: None,
             camera_target: None,
             last_scroll_pan: None,
+            zoom_step_detent: None,
+            wheel_zoom_msec: None,
+            wheel_zoom_flight: None,
             momentum: MomentumState::new(drift),
             panning: false,
             edge_pan_velocity: None,
             edge_pan_screen_pos: None,
             edge_pan_delay: None,
             last_rendered_camera: Point::from((f64::NAN, f64::NAN)),
+            synced_camera: CanvasLoc::default(),
+            synced_zoom: 1.0,
             layout_position,
             home_return: None,
             fullscreen_return: None,
@@ -660,6 +821,8 @@ pub fn init_output_state(
             backend_owned_mode: false,
             render_only_transform: false,
             view_velocity: ViewVelocity::default(),
+            sharp_rest: ZoomRest::seeded(1.0),
+            touch_hand_on: false,
         })
     });
 }
@@ -705,13 +868,13 @@ pub fn output_logical_size(output: &Output) -> Size<i32, Logical> {
 /// `window_render_transform`'s canvas branch and the isolated-capture bypass
 /// both use it, so they can't diverge.
 pub fn canvas_render_loc(
-    loc: Point<i32, Logical>,
+    loc: CanvasLoc,
     geom_loc: Point<i32, Logical>,
     camera: Point<f64, Logical>,
 ) -> Point<f64, Logical> {
     Point::from((
-        loc.x as f64 - geom_loc.x as f64 - camera.x,
-        loc.y as f64 - geom_loc.y as f64 - camera.y,
+        loc.x() - geom_loc.x as f64 - camera.x,
+        loc.y() - geom_loc.y as f64 - camera.y,
     ))
 }
 
@@ -733,14 +896,14 @@ pub fn output_state(output: &Output) -> MutexGuard<'_, OutputState> {
 /// zoom`, so it spans `size / zoom` canvas units from the camera. Single source
 /// of truth for the bare-`screenshot` region and the capture wallpaper anchor,
 /// which must agree or the wallpaper crop misaligns.
-pub fn output_viewport_rect(output: &Output) -> Rectangle<i32, Logical> {
+pub fn output_viewport_rect(output: &Output) -> CanvasRect {
     let (camera, zoom) = {
         let os = output_state(output);
         (os.camera, os.zoom)
     };
     let size = output_logical_size(output);
-    Rectangle::new(
-        camera.to_i32_round(),
+    CanvasRect::new(
+        CanvasLoc::rounded(camera),
         Size::<i32, Logical>::from((
             (size.w as f64 / zoom).round() as i32,
             (size.h as f64 / zoom).round() as i32,
@@ -838,8 +1001,14 @@ pub struct DriftWm {
     pub pending_ssd: HashSet<smithay::reexports::wayland_server::backend::ObjectId>,
     /// Supersample factor for SSD decoration buffers: `ceil` of the largest
     /// output scale. One buffer rendered at this density serves every output
-    /// (downscaling stays crisp; only upscaling blurs).
+    /// (downscaling stays crisp; only upscaling blurs). Serves what is drawn
+    /// at zoom 1: the error bar and pinned windows' bars.
     pub decoration_scale: i32,
+    /// [`Self::decoration_scale`] for title bars and stand-in labels on the
+    /// canvas: as dense as the sharpest scale an output resting zoomed in tells
+    /// its windows, so bar text stays as sharp as theirs. One value for the
+    /// compositor, as the bar caches are per window, not per output.
+    pub canvas_decoration_scale: i32,
     pub render: RenderCache,
     pub annotations: crate::driftly::annotations::Annotations,
     pub tiling: crate::driftly::tiling::Tiling,
@@ -941,13 +1110,26 @@ pub struct DriftWm {
 
     pub pointer_over: PointerOver,
     /// The pen that owns the seat pointer: the last device to move it, still
-    /// in proximity. While set, a client with the tool bound is withheld from
-    /// `wl_pointer` (see [`DriftWm::wl_pointer_under`]). Mouse motion clears
-    /// it, or a pen and a mouse used together would flap the client's focus.
+    /// in proximity. While set, a client with the tool bound gets `wl_pointer`
+    /// enter and leave only (see `PointerTarget for FocusTarget`). Mouse motion
+    /// clears it, or a pen and a mouse used together would flap the client's
+    /// focus.
     pub pointer_pen: Option<smithay::backend::input::TabletToolDescriptor>,
+    pub pointer_mute: PointerMute,
     pub canvas_layers: Vec<CanvasLayer>,
 
+    /// Runs in a window of another desktop; config loads and reloads resolve an
+    /// unset or unknown `mod_key` from it.
+    pub nested: bool,
     pub config: Config,
+    /// The keyboard layout systemd-localed gave at start-up, for every config
+    /// loaded that names none. Asked once: a reload must not block the loop.
+    pub system_keyboard: Option<driftwm::config::KeyboardLayout>,
+    /// The widest border any window can wear, the largest
+    /// [`Config::widest_border`] of every config loaded: a window keeps the
+    /// rule it was mapped under, so a reload never lowers it. Bounds the
+    /// lookup-free first test of the resize-band hit test.
+    pub widest_border: i32,
 
     /// Toplevels from `new_toplevel` until the commit that places them, with
     /// what each gathers meanwhile.
@@ -965,9 +1147,16 @@ pub struct DriftWm {
     /// centered) apart from "the anchor merely isn't usable" (fall back to the
     /// nearest element in view).
     pub suppress_auto_anchor: bool,
-    /// After unfit, re-center around `target_center` once geometry actually
-    /// shrinks from `pre_exit_size`. Waiting avoids firing while the client
-    /// (Chromium) still reports the fit-era size.
+    /// Windows nobody has touched since their first placement, which a splash
+    /// screen is among: their app's next windows anchor where they did.
+    pub young_windows: young_windows::YoungWindows,
+    /// Windows that opened in front of a relaunched app's stand-in, each with
+    /// the stage id of the stand-in's entry. `Stage::replace` keeps that id, so
+    /// it finds the stand-in or the window that has its place since.
+    pub front_windows: HashMap<Window, driftwm::stage::ElementId>,
+    /// The settle a fit, fill or fullscreen exit owes, paid by the client's
+    /// first commit at another size than `pre_exit_size` (see `owed_loc`):
+    /// until then the client (Chromium) may still report the pre-exit size.
     pub pending_recenter:
         HashMap<smithay::reexports::wayland_server::backend::ObjectId, PendingRecenter>,
     /// Last "settled" snap rect per window, captured at initial map and
@@ -1108,7 +1297,8 @@ pub struct DriftWm {
 
     pub tap: TapTracker,
     /// Action queued by a completed tap chord, run after the closure forwards
-    /// the modifier events so the focused client still sees them.
+    /// the modifier events so the focused client still sees them. While the
+    /// screen is locked it also carries a `switch-layout` key binding's action.
     pub pending_tap_action: Option<driftwm::config::Action>,
 
     /// Keycodes whose press was intercepted by a binding. Their releases must
@@ -1150,6 +1340,11 @@ pub struct DriftWm {
     pub trackpad_send_events: Option<driftwm::config::SendEvents>,
 
     pub state_file: StateFileBaseline,
+    /// The session variables every child sees (`WAYLAND_DISPLAY`, `XDG_*`);
+    /// empty until [`DriftWm::set_session_env`] runs. Layered into
+    /// `config.child_env` rather than the process environment, so a config
+    /// reload re-applies them.
+    pub session_env: HashMap<String, String>,
     /// Active XKB layout name (e.g. "English (US)"), updated on key events.
     pub active_layout: String,
     /// Set by the per-frame ext-workspace refresh when any output's active
@@ -1189,13 +1384,18 @@ pub struct DriftWm {
     /// Clock for `tick_all_animations`' dt: one per frame, not per output, so
     /// outputs rendering in one iteration don't double-tick.
     pub last_animation_tick: Instant,
-    /// The last [`PointerDelivery`] actually put on the wire. `None` while the
-    /// record can't be trusted — nothing under the cursor, or a grab that does
+    /// The last [`PointerDelivery`] put on the wire. `None` while the record
+    /// can't be trusted — nothing under the cursor, or a grab that does
     /// its own work in `motion` (every driftwm grab); smithay's click and popup
     /// grabs are recorded as what they forward. Written only by
     /// [`DriftWm::dispatch_pointer_motion`], read by
     /// [`DriftWm::refresh_pointer_focus`] to drop a re-seat the client would see
     /// as a phantom mouse move.
+    ///
+    /// It also records motions a client the pen mutes never got. The re-seat
+    /// at proximity-out, or the next mouse motion (which clears `pointer_pen`
+    /// first), brings that client back in line; a re-seat a grab holds off
+    /// forgets the record instead. Any new way out of the mute needs the same.
     pub last_pointer_delivery: Option<PointerDelivery>,
     /// The raw `under` last handed to `pointer.motion`, grabbed or not — a
     /// shadow of smithay's `pending_focus`, which `unset_grab` restores focus
@@ -1207,6 +1407,8 @@ pub struct DriftWm {
     /// [`DriftWm::dispatch_compositor_pointer_motion`]. A pen leaves it alone:
     /// a client that takes the tool gets no `wl_pointer` from the pen.
     pub last_device_motion: Option<PointerMotionKind>,
+    /// What the last relative motion lost to the canvas grid, for the next one.
+    pub relative_motion_carry: Option<RelativeMotionCarry>,
     /// The pointer devices in `input_devices` by kind, for the no-motion-yet
     /// decision. Kept by the udev backend only; the nested backend has none.
     pub pointer_devices: PointerDevices,
@@ -1260,6 +1462,9 @@ pub struct DriftWm {
     /// Virtual output placeholders kept when all physical outputs disconnect,
     /// so `active_output().unwrap()` doesn't panic.
     pub disconnected_outputs: HashSet<String>,
+    /// Under `size = "windows"`, the boxes the event loop compares the
+    /// windows' box with on each pass.
+    pub canvas_boxes: canvas_box::CanvasBoxes,
     /// The view held for each unplugged output's reconnect, by name, as the
     /// state file lists only mapped outputs. Taken at the unplug, and for the
     /// last monitor taken again when a monitor connecting retires its
@@ -1267,13 +1472,17 @@ pub struct DriftWm {
     /// file keeps it, a viewport centre, so a monitor that returns at another
     /// size is framed as the file would frame it.
     pub unplugged_cameras: HashMap<String, (CameraSeed, f64)>,
-    /// Set when output config was applied via wlr-output-management; render
-    /// loop re-collects output state and notifies clients.
+    /// An output's geometry changed, or a mode change failed: the backend's
+    /// loop reports the outputs' state to output-management clients again.
     pub output_config_dirty: bool,
     /// Mode-change requests from wlr-output-management Apply or config reload.
     /// Drained by the udev render loop, which resolves each intent to a
     /// concrete `control::Mode`. Keyed by output name; backend resolves CRTCs.
     pub pending_mode_changes: HashMap<String, ModeIntent>,
+    /// wl_output globals by output name.
+    pub output_globals: HashMap<String, smithay::reexports::wayland_server::backend::GlobalId>,
+    /// Outputs turned off through output-management, by name.
+    pub disabled_outputs: HashMap<String, Output>,
 
     pub satellite: Option<crate::xwayland::Satellite>,
 
@@ -1296,7 +1505,7 @@ pub struct DriftWm {
     /// Click armed for auto-navigate on release (see `auto_navigate_on_click`).
     pub pending_click_navigate: Option<PendingClickNavigate>,
 
-    /// Left click armed in pick mode (see `PendingPick`, `arm_pick`).
+    /// Left or middle click armed in pick mode (see `PendingPick`, `arm_pick`).
     pub pending_pick: Option<PendingPick>,
 
     /// A bare drag binding's press waiting to become a drag or a click.
@@ -1315,6 +1524,14 @@ pub struct DriftWm {
     /// this via `cancel_click_navigate`.
     pub click_navigate_timer: Option<RegistrationToken>,
 
+    /// The timer that wakes an idle loop when the nearest zoom rest falls due,
+    /// and the instant it is armed for.
+    pub sharp_timer: Option<(RegistrationToken, Instant)>,
+
+    /// The widest texture the GPU takes, as a backend reports it, never above
+    /// `MAX_BUFFER_EXTENT`. Bounds the sharp scale a large window is told.
+    pub texture_limit: i32,
+
     /// Compositor-generated errors shown in the on-screen error bar, keyed by
     /// source. Empty = no bar. Use [`Self::set_error`]/[`Self::clear_error`].
     pub errors: BTreeMap<ErrorSource, String>,
@@ -1332,6 +1549,9 @@ pub struct ClientState {
     /// True for clients connected via a security-context listener; denied
     /// privileged protocols (screencopy, foreign-toplevel, virtual keyboard).
     pub is_restricted: bool,
+    /// True for the X bridge driftwm spawned, whose windows are told only
+    /// their output's plain scale (`scale_to_tell`).
+    pub is_x_bridge: bool,
 }
 
 impl ClientData for ClientState {
@@ -1361,14 +1581,22 @@ pub(crate) fn client_is_unrestricted(client: &smithay::reexports::wayland_server
 }
 
 impl DriftWm {
+    /// Record the session variables for this compositor's socket and put them
+    /// into the children's environment.
+    pub fn set_session_env(&mut self, socket_name: &str) {
+        self.session_env = session_env_for(socket_name);
+        layer_session_env(&mut self.config.child_env, &self.session_env);
+    }
+
     /// Sizes of every unbounded, window/surface/client/output-name-keyed
     /// collection, keyed by field name. Exposed over IPC (`debug-counters`) and
     /// snapshotted by the test fixture at teardown, so a collection that grows
     /// without draining becomes an assertable regression instead of an invisible
     /// slow leak. Bounded maps and ones keyed by live hardware handles
     /// (DPMS sets, vblank timers) are deliberately omitted so they don't add
-    /// baseline noise; the keys are implementation detail, not a stable
-    /// interface.
+    /// baseline noise, save one gauge that is 0 without DRM outputs
+    /// (`direct_scanout_outputs`); the keys are implementation detail, not a
+    /// stable interface.
     pub fn debug_counters(&self) -> BTreeMap<String, usize> {
         [
             ("stage_entries", self.stage.windows().len()),
@@ -1378,6 +1606,8 @@ impl DriftWm {
             ("decorations", self.decorations.len()),
             ("pending_ssd", self.pending_ssd.len()),
             ("map_pending", self.map_pending.len()),
+            ("young_windows", self.young_windows.len()),
+            ("front_windows", self.front_windows.len()),
             ("pending_fit", self.pending_fit.len()),
             ("pending_fullscreen", self.pending_fullscreen.len()),
             ("pending_recenter", self.pending_recenter.len()),
@@ -1414,6 +1644,8 @@ impl DriftWm {
             ),
             ("state_file_cameras", self.state_file.cameras.len()),
             ("disconnected_outputs", self.disconnected_outputs.len()),
+            ("disabled_outputs", self.disabled_outputs.len()),
+            ("output_globals", self.output_globals.len()),
             ("pending_mode_changes", self.pending_mode_changes.len()),
             ("blur_cache", self.render.blur_cache.len()),
             ("shared_blur", self.render.shared_blur.len()),
@@ -1454,6 +1686,10 @@ impl DriftWm {
             (
                 "background_last_animate",
                 self.render.background_last_animate.len(),
+            ),
+            (
+                "direct_scanout_outputs",
+                crate::backend::udev::direct_scanout_outputs(self),
             ),
         ]
         .into_iter()

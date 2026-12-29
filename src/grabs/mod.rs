@@ -113,8 +113,8 @@ macro_rules! forward_pointer_grab_methods {
 pub(crate) use forward_pointer_grab_methods;
 
 /// Map `element` at `pos` on behalf of a drag, ending the animation entry the
-/// drag is taking its geometry away from — but only when the map actually moves
-/// it.
+/// drag is taking its geometry away from, and telling `end_fill_and_reaim`
+/// that the user put it there — but only when the map actually moves it.
 ///
 /// Neither at grab install nor on the first motion event: the SSD title bar
 /// installs a `MoveGrab` on every left press, and `warp_pointer` delivers a
@@ -125,14 +125,19 @@ pub(crate) use forward_pointer_grab_methods;
 pub(crate) fn drag_map_window(
     data: &mut crate::state::DriftWm,
     element: crate::state::StageWindow,
-    pos: smithay::utils::Point<i32, smithay::utils::Logical>,
+    pos: driftwm::canvas::CanvasLoc,
 ) {
-    if data.stage.position_of(&element) != Some(pos) {
+    let moved = data.stage.position_of(&element) != Some(pos);
+    if moved {
         data.end_element_animation(&element);
     }
-    data.map_window(element, pos, false);
+    data.map_window(element.clone(), pos, false);
+    if moved {
+        data.end_fill_and_reaim(&element, crate::state::Settle::Corner);
+    }
 }
 
+mod adaptive_pan_grab;
 mod move_grab;
 mod navigate_grab;
 mod pan_grab;
@@ -141,9 +146,13 @@ mod screen_space_click;
 mod touch_gesture_grab;
 mod touch_recognizer;
 
+pub use adaptive_pan_grab::AdaptivePanGrab;
 pub use move_grab::MoveGrab;
 pub use navigate_grab::NavigateGrab;
 pub use pan_grab::PanGrab;
+pub(crate) use pan_grab::PanGrabState;
+#[cfg(test)]
+pub(crate) use resize_grab::MIN_SUSPENDED_SIZE;
 pub use resize_grab::{
     ResizeGrab, ResizeState, SizeConstraints, has_bottom, has_left, has_right, has_top,
     locked_ratio_for,

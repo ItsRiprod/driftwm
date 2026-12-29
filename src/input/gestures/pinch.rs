@@ -3,7 +3,7 @@
 
 use smithay::{
     backend::input::{
-        Event, GestureBeginEvent, GestureEndEvent, GesturePinchUpdateEvent, InputBackend,
+        Event, GestureBeginEvent, GestureEndEvent, GesturePinchUpdateEvent, InputBackend, InputTime,
     },
     input::pointer::{
         GesturePinchBeginEvent as WlPinchBegin, GesturePinchEndEvent as WlPinchEnd,
@@ -12,7 +12,7 @@ use smithay::{
     utils::{Logical, Point, SERIAL_COUNTER},
 };
 
-use driftwm::canvas::{self, CanvasPos, canvas_to_screen};
+use driftwm::canvas::{self, CanvasPos, ScreenPos, canvas_to_screen, screen_to_canvas};
 use driftwm::config::{
     BindingContext, ContinuousAction, GestureConfigEntry, GestureTrigger, ThresholdAction,
 };
@@ -24,7 +24,7 @@ use super::GestureState;
 impl DriftWm {
     pub fn on_gesture_pinch_begin<I: InputBackend>(&mut self, event: I::GesturePinchBeginEvent) {
         let fingers = event.fingers();
-        let time = Event::time_msec(&event);
+        let time = Event::time(&event);
 
         let keyboard = self.seat.get_keyboard().unwrap();
         let mods = keyboard.modifier_state();
@@ -37,6 +37,15 @@ impl DriftWm {
         } else {
             self.pointer_context(pos)
         };
+        self.touch_young_window_by_gesture(
+            context,
+            &mods,
+            &[
+                GestureTrigger::Pinch { fingers },
+                GestureTrigger::PinchIn { fingers },
+                GestureTrigger::PinchOut { fingers },
+            ],
+        );
 
         // Check continuous Pinch trigger first
         let pinch_trigger = GestureTrigger::Pinch { fingers };
@@ -51,11 +60,15 @@ impl DriftWm {
             if self.is_fullscreen() {
                 self.exit_fullscreen();
             }
+            // Read before the cancel freezes the flight: a pinch begun while a
+            // key flight to native zoom is just short of it starts "at 1".
+            let heading_zoom = self.landing_view().1;
             self.cancel_animations();
             self.gesture_output = self.active_output();
             self.gesture_state = Some(GestureState::PinchZoom {
                 initial_zoom: self.zoom(),
                 min_zoom: self.min_zoom(),
+                detent: canvas::ZoomDetent::starting_at(heading_zoom),
             });
             return;
         }
@@ -97,7 +110,7 @@ impl DriftWm {
         let scale = event.scale();
         let delta = event.delta();
         let rotation = event.rotation();
-        let time = Event::time_msec(&event);
+        let time = Event::time(&event);
 
         let Some(ref mut state) = self.gesture_state else {
             self.forward_pinch_update(delta, scale, rotation, time);
@@ -108,8 +121,9 @@ impl DriftWm {
             GestureState::PinchZoom {
                 initial_zoom,
                 min_zoom,
+                detent,
             } => {
-                let (initial_zoom, min_zoom) = (*initial_zoom, *min_zoom);
+                let (initial_zoom, min_zoom, mut detent) = (*initial_zoom, *min_zoom, *detent);
                 // Fullscreen locks the camera and zoom (see `set_camera_on`); the
                 // pinch just goes inert for the rest of the gesture.
                 if self.gesture_output_fullscreen() {
@@ -117,29 +131,39 @@ impl DriftWm {
                 }
 
                 let scaled = 1.0 + (scale - 1.0) * self.config.zoom_trackpad_speed;
-                let new_zoom = (initial_zoom * scaled).clamp(min_zoom, canvas::MAX_ZOOM);
+                let clamped = (initial_zoom * scaled).clamp(min_zoom, self.config.zoom_max);
 
                 let (cur_zoom, cur_camera) = self.gesture_camera_zoom();
+                // Each update steps from the zoom the last one left, not from
+                // `initial_zoom`: a pinch begun just short of native zoom
+                // would otherwise read the side it crossed to as stale.
+                let new_zoom = detent.apply(cur_zoom, clamped);
+                if let Some(GestureState::PinchZoom { detent: held, .. }) = &mut self.gesture_state
+                {
+                    *held = detent;
+                }
                 if new_zoom != cur_zoom {
                     self.user_moved_camera();
                     let pointer = self.seat.get_pointer().unwrap();
                     let pos = pointer.current_location();
                     let screen_pos = canvas_to_screen(CanvasPos(pos), cur_camera, cur_zoom).0;
+                    let (camera, pointer_to) =
+                        self.pinch_view(pos, screen_pos, (cur_camera, cur_zoom), new_zoom);
 
                     if let Some(ref output) = self.gesture_output {
                         let mut os = crate::state::output_state(output);
                         os.overview_return = None;
-                        os.camera = canvas::zoom_anchor_camera(pos, screen_pos, new_zoom);
+                        os.camera = camera;
                         os.zoom = new_zoom;
                         drop(os);
                     } else {
                         self.set_overview_return(None);
-                        self.set_camera(canvas::zoom_anchor_camera(pos, screen_pos, new_zoom));
+                        self.set_camera(camera);
                         self.set_zoom(new_zoom);
                     }
                     self.update_output_from_camera();
 
-                    self.warp_pointer(pos);
+                    self.warp_pointer(pointer_to);
                 }
             }
             GestureState::PinchForward => {
@@ -173,7 +197,7 @@ impl DriftWm {
 
     pub fn on_gesture_pinch_end<I: InputBackend>(&mut self, event: I::GesturePinchEndEvent) {
         let cancelled = event.cancelled();
-        let time = Event::time_msec(&event);
+        let time = Event::time(&event);
 
         let Some(state) = self.gesture_state.take() else {
             self.gesture_output = None;
@@ -196,17 +220,19 @@ impl DriftWm {
                     let pointer = self.seat.get_pointer().unwrap();
                     let pos = pointer.current_location();
                     let screen_pos = canvas_to_screen(CanvasPos(pos), cur_camera, cur_zoom).0;
+                    let (camera, pointer_to) =
+                        self.pinch_view(pos, screen_pos, (cur_camera, cur_zoom), snapped);
                     if let Some(ref output) = self.gesture_output {
                         let mut os = crate::state::output_state(output);
-                        os.camera = canvas::zoom_anchor_camera(pos, screen_pos, snapped);
+                        os.camera = camera;
                         os.zoom = snapped;
                         drop(os);
                     } else {
-                        self.set_camera(canvas::zoom_anchor_camera(pos, screen_pos, snapped));
+                        self.set_camera(camera);
                         self.set_zoom(snapped);
                     }
                     self.update_output_from_camera();
-                    self.warp_pointer(pos);
+                    self.warp_pointer(pointer_to);
                 }
             }
             GestureState::PinchForward => {
@@ -224,7 +250,32 @@ impl DriftWm {
         self.gesture_output = None;
     }
 
-    fn forward_pinch_begin(&mut self, fingers: u32, time: u32) {
+    /// The camera a pinch to `zoom` takes from the view `from`, holding the
+    /// canvas point `pos` under the cursor's `screen_pos` as far as the camera
+    /// rule lets it, and the canvas point the cursor goes to.
+    fn pinch_view(
+        &self,
+        pos: Point<f64, Logical>,
+        screen_pos: Point<f64, Logical>,
+        from: (Point<f64, Logical>, f64),
+        zoom: f64,
+    ) -> (Point<f64, Logical>, Point<f64, Logical>) {
+        let want = canvas::zoom_anchor_camera(pos, screen_pos, zoom);
+        let camera = self.gesture_output_or_active().map_or(want, |output| {
+            self.hand_camera_on(&output, from, want, zoom)
+        });
+        // A camera the rule moved does not hold `pos` under the cursor.
+        // Following `pos` the cursor would creep across the screen, and the
+        // next update would anchor on the crept cursor.
+        let pointer = if camera == want {
+            pos
+        } else {
+            screen_to_canvas(ScreenPos(screen_pos), camera, zoom).0
+        };
+        (camera, pointer)
+    }
+
+    fn forward_pinch_begin(&mut self, fingers: u32, time: InputTime) {
         let pointer = self.seat.get_pointer().unwrap();
         let serial = SERIAL_COUNTER.next_serial();
         pointer.gesture_pinch_begin(
@@ -242,7 +293,7 @@ impl DriftWm {
         delta: Point<f64, Logical>,
         scale: f64,
         rotation: f64,
-        time: u32,
+        time: InputTime,
     ) {
         let pointer = self.seat.get_pointer().unwrap();
         pointer.gesture_pinch_update(
@@ -256,7 +307,7 @@ impl DriftWm {
         );
     }
 
-    fn forward_pinch_end(&mut self, cancelled: bool, time: u32) {
+    fn forward_pinch_end(&mut self, cancelled: bool, time: InputTime) {
         let pointer = self.seat.get_pointer().unwrap();
         let serial = SERIAL_COUNTER.next_serial();
         pointer.gesture_pinch_end(

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use smithay::{
     backend::input::{
-        Axis, AxisSource, ButtonState, Device, DeviceCapability, Event, InputBackend,
+        Axis, AxisSource, ButtonState, Device, DeviceCapability, Event, InputBackend, InputTime,
         PointerAxisEvent, PointerButtonEvent,
     },
     input::pointer::{AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, Focus, GrabStartData},
@@ -18,14 +18,17 @@ use smithay::wayland::seat::WaylandFocus;
 use std::rc::Rc;
 
 use crate::decorations::DecorationHit;
-use crate::grabs::{MoveGrab, NavigateGrab, PanGrab, ResizeGrab};
+use crate::grabs::{AdaptivePanGrab, NavigateGrab, PanGrab, PanGrabState, ResizeGrab};
+use crate::input::actions::ZoomStepKind;
 use crate::input::{DecoTarget, HitKind, PinnedChrome};
 use crate::state::{
     BindingDrag, CLICK_NAVIGATE_SLOP, ClusterResizeSnapshot, DriftWm, FocusTarget, HeldBackPress,
     PendingMiddleClick, PickTarget, PressOrigin, StageWindow, SuspendedWindow, ZoomAnimationAnchor,
 };
-use driftwm::canvas::{self, CanvasPos, ScreenPos, canvas_to_screen, screen_to_canvas};
-use driftwm::config::{self, Action, BindingContext, Direction, MouseAction};
+use driftwm::canvas::{
+    CanvasPos, ScreenPos, canvas_to_screen, screen_to_canvas, zoom_anchor_camera,
+};
+use driftwm::config::{self, Action, AdaptivePanAction, BindingContext, Direction, MouseAction};
 use driftwm::window_ext::WindowExt;
 use smithay::reexports::wayland_server::Resource;
 
@@ -47,21 +50,14 @@ impl DriftWm {
             let screen_pos = canvas_to_screen(CanvasPos(pos), self.camera(), self.zoom()).0;
             self.pinned_window_under(screen_pos, pos).is_some()
                 || !matches!(self.pinned_decoration_under(screen_pos), PinnedChrome::Miss)
-                || (!self.config.resize_on_border
-                    && self.pinned_resize_margin_under(screen_pos).is_some())
         };
-        // SSD chrome and the CSD resize margin sit outside the surface bbox, so
-        // `element_under` misses them; count them as OnWindow so on-window bindings
-        // apply over the chrome, not just the client surface.
-        //
-        // `decoration_under` and `pinned_decoration_under` reach resize margins only
-        // while `resize_on_border` is on, so with the option off both canvas and
-        // pinned windows need ungated arms here to keep inert margins binding OnWindow.
+        // SSD chrome, the drawn border and the resize band sit outside the surface
+        // bbox, so `element_under` misses them; count them as OnWindow so on-window
+        // bindings apply over the chrome, not just the client surface.
         let over_window = over_pinned
             || self.element_under(pos).is_some()
             || self.canvas_layer_under(pos).is_some()
-            || self.decoration_under(pos).is_some()
-            || (!self.config.resize_on_border && self.resize_margin_under(pos));
+            || self.decoration_under(pos).is_some();
         if over_window {
             BindingContext::OnWindow
         } else {
@@ -126,7 +122,8 @@ impl DriftWm {
 
     /// The toplevel whose content is under `pos`, and so can claim a binding
     /// there. A hit on the compositor's own chrome (title bar, close button,
-    /// resize border) answers `None` — chrome is never `pass_mouse`'s to give.
+    /// drawn border, resize band) answers `None` — chrome is never
+    /// `pass_mouse`'s to give.
     ///
     /// Pinned windows are skipped by the ordinary canvas-space walk, so they
     /// get their own screen-space check first, ahead of the canvas window
@@ -144,11 +141,6 @@ impl DriftWm {
             match self.pinned_decoration_under(screen_pos) {
                 PinnedChrome::Hit(..) => return None,
                 PinnedChrome::Covered => return self.pinned_element_under(screen_pos),
-                // An inert margin is chrome too, and the canvas walk below
-                // would answer for the window drawn behind the pin.
-                PinnedChrome::Miss if self.pinned_resize_margin_under(screen_pos).is_some() => {
-                    return None;
-                }
                 PinnedChrome::Miss => {}
             }
         }
@@ -250,9 +242,12 @@ impl DriftWm {
         let button = event.button_code();
         let button_state = event.state();
         // Only a middle press reads it: that is the button a touchpad tap emits.
+        // The nested backend's one virtual device claims gestures too, but it
+        // never sends a swipe, so holding its press back would only delay it.
         let gesture_device = button == config::BTN_MIDDLE
             && button_state == ButtonState::Pressed
-            && event.device().has_capability(DeviceCapability::Gesture);
+            && event.device().has_capability(DeviceCapability::Gesture)
+            && !self.nested_input();
         let origin = PressOrigin {
             gesture_device,
             forward_serial,
@@ -261,7 +256,7 @@ impl DriftWm {
         self.pointer_button(
             button,
             button_state,
-            Event::time_msec(&event),
+            Event::time(&event),
             origin,
             suppression,
         );
@@ -274,7 +269,7 @@ impl DriftWm {
         &mut self,
         button: u32,
         button_state: ButtonState,
-        time: u32,
+        time: InputTime,
         origin: PressOrigin,
         mut suppression: ReleaseSuppression,
     ) {
@@ -305,6 +300,9 @@ impl DriftWm {
         }
 
         if button_state == ButtonState::Pressed {
+            // Ahead of the early returns below: a press on the window's close
+            // button, a binding drag and a three-finger tap all act on it.
+            self.touch_young_window_under_pointer();
             // A new press is a fresh interaction, so drop any armed/deferred
             // navigate unconditionally — unlike resolve's button-mismatch branch,
             // which keeps the pending because another held button lifting isn't
@@ -315,29 +313,6 @@ impl DriftWm {
             self.cancel_pick();
             self.set_last_scroll_pan(None);
             self.with_output_state(|os| os.momentum.stop());
-
-            // A pen withholds `wl_pointer` focus from a client with the tool
-            // bound, so where its press landed is read off the pick wherever
-            // the mouse path reads it off that focus.
-            let pen_pick = self.pointer_pen.is_some().then(|| {
-                let pos = pointer.current_location();
-                let screen_pos = canvas_to_screen(CanvasPos(pos), self.camera(), self.zoom()).0;
-                self.pointer_focus_under_pick(screen_pos, pos)
-                    .map(|(focus, _)| focus.0)
-            });
-            // smithay's popup grab dismisses the menu on a press whose
-            // `wl_pointer` focus is not the popup's client — which a tap on the
-            // menu of a withheld client never has. That client already has the
-            // tap on tablet-v2; a tap elsewhere falls through and dismisses.
-            if let Some(pick) = &pen_pick
-                && pointer.current_focus().is_none()
-                && let Some(popup) = self.popup_grab.as_ref().and_then(|g| g.grab.current_grab())
-                && pick
-                    .as_ref()
-                    .is_some_and(|s| s.id().same_client_as(&popup.0.id()))
-            {
-                return;
-            }
 
             // A 3-finger tap (LRM button map) generates BTN_MIDDLE.
             // Buffer it — if a 3-finger swipe follows within 300ms, suppress
@@ -354,8 +329,9 @@ impl DriftWm {
                 // Cancel any existing pending click first
                 if let Some(old) = self.pending_middle_click.take() {
                     self.loop_handle.remove(old.timer_token);
-                    self.flush_middle_click(old.press_time, old.release_time);
+                    self.flush_middle_click(old, false);
                 }
+                let pick = self.middle_click_pick_target();
                 let timer = Timer::from_duration(Duration::from_millis(
                     super::gestures::DOUBLE_TAP_WINDOW_MS,
                 ));
@@ -369,6 +345,7 @@ impl DriftWm {
                     self.pending_middle_click = Some(PendingMiddleClick {
                         press_time: time,
                         release_time: None,
+                        pick,
                         timer_token: token,
                     });
                     return;
@@ -440,8 +417,7 @@ impl DriftWm {
                         // holds focus.
                         let over_layer = self.pointer_over.is_layer();
                         if over_layer {
-                            let layer =
-                                pen_pick.unwrap_or_else(|| pointer.current_focus().map(|f| f.0));
+                            let layer = pointer.current_focus().map(|f| f.0);
                             self.focus_layer_if_on_demand(layer, serial);
                         }
                         if (!over_layer || self.on_demand_layer.is_none())
@@ -480,7 +456,7 @@ impl DriftWm {
                     return;
                 }
                 if button_state == ButtonState::Pressed {
-                    let layer = pen_pick.unwrap_or_else(|| pointer.current_focus().map(|f| f.0));
+                    let layer = pointer.current_focus().map(|f| f.0);
                     self.focus_layer_if_on_demand(layer, serial);
                     self.maybe_grab_screen_space_click(&pointer, button, forward_serial);
                 }
@@ -612,33 +588,14 @@ impl DriftWm {
                                 if !is_widget {
                                     self.arm_click_navigate(&window, pos, button, true);
                                 }
-                                let Some(initial_window_location) = self.stage.position_of(&window)
-                                else {
-                                    return;
-                                };
-                                let Some(output) = self.active_output() else {
-                                    return;
-                                };
-                                let start_data = GrabStartData {
-                                    focus: None,
-                                    button,
-                                    location: pos,
-                                };
-                                // Moving re-anchors the window, so a fill restore
-                                // point (which includes position) no longer applies.
-                                self.stage.clear_fill(&window);
-                                self.arm_interactive_move(&window);
-                                let grab = MoveGrab::new(
-                                    start_data,
-                                    window,
-                                    initial_window_location,
-                                    output,
-                                    Vec::new(),
-                                );
-                                pointer.set_grab(self, grab, serial, Focus::Clear);
+                                let window = StageWindow::Client(window);
+                                self.start_move(&pointer, &window, pos, button, serial, false);
                                 return;
                             }
-                            DecorationHit::ResizeBorder(edge) if !immovable => {
+                            DecorationHit::ResizeBorder(edge)
+                            | DecorationHit::Border(Some(edge))
+                                if !immovable =>
+                            {
                                 self.swallowed_buttons.insert(button);
                                 self.raise_and_focus(&window, serial);
                                 // Edge-drag on the SSD border has no modifier
@@ -653,6 +610,21 @@ impl DriftWm {
                                     Some(edge),
                                     want_cluster,
                                 );
+                                return;
+                            }
+                            // A border press without the resize. No grab
+                            // replaces a menu's, so it ends the menu itself.
+                            DecorationHit::Border(None) if !immovable => {
+                                self.swallowed_buttons.insert(button);
+                                self.tear_down_popup_grab();
+                                if is_widget {
+                                    self.set_window_focus(Some(FocusTarget(wl_surface)), serial);
+                                } else {
+                                    self.raise_and_focus(&window, serial);
+                                    // No defer: a border has no double-click
+                                    // for the pan to wait out.
+                                    self.arm_click_navigate(&window, pos, button, false);
+                                }
                                 return;
                             }
                             _ => {
@@ -670,17 +642,10 @@ impl DriftWm {
                 let hold = !modifier_binding && context != BindingContext::OnCanvas;
                 match action {
                     MouseAction::Action(ref action) => {
-                        if let Some((window, _)) =
-                            self.element_under(pos).map(|(w, l)| (w.clone(), l))
-                        {
-                            self.raise_and_focus(&window, serial);
-                        } else if let Some((DecoTarget::Suspended(s), _)) =
-                            self.decoration_under(pos)
-                        {
-                            // Occlusion-aware `element_under` returns nothing over
-                            // a stand-in; raise the stand-in itself instead of a
-                            // client hidden beneath it.
-                            self.focus_and_raise_suspended(s.id);
+                        // So the action acts on the window pressed, chrome
+                        // included, not on whatever held focus.
+                        if let Some((element, _)) = self.topmost_under(pos, |_, _| true) {
+                            self.raise_and_focus_element(&element, serial);
                         }
                         // No grab is left to take the release.
                         self.swallowed_buttons.insert(button);
@@ -700,10 +665,12 @@ impl DriftWm {
                 }
             }
 
-            // Hardcoded fallbacks: click-to-focus, empty-canvas-pan
-            let element_under = self.element_under(pos).map(|(w, _)| w.clone());
+            // Hardcoded fallbacks: click-to-focus, empty-canvas-pan. Chrome
+            // counts as its window's, so a press on a title bar, border or
+            // band focuses that window, not whatever lies beneath it.
+            let window_under = self.topmost_client_under(pos);
 
-            if let Some(ref window) = element_under {
+            if let Some(ref window) = window_under {
                 let is_widget = window
                     .wl_surface()
                     .and_then(|s| config::applied_rule(&s))
@@ -845,6 +812,7 @@ impl DriftWm {
                 matches!(
                     b,
                     MouseAction::PanViewport
+                        | MouseAction::AdaptivePan(_)
                         | MouseAction::CenterNearest
                         | MouseAction::FocusNearest
                         | MouseAction::Action(_)
@@ -871,6 +839,10 @@ impl DriftWm {
             },
             Some(MouseAction::CenterNearest) => BindingDrag::Navigate(Action::CenterNearest),
             Some(MouseAction::FocusNearest) => BindingDrag::Navigate(Action::FocusNearest),
+            Some(MouseAction::AdaptivePan(action)) => BindingDrag::AdaptivePan {
+                from_empty_canvas: false,
+                action,
+            },
             Some(MouseAction::Action(action)) => {
                 // No grab is left to take the release.
                 self.swallowed_buttons.insert(button);
@@ -914,7 +886,8 @@ impl DriftWm {
                 // `MoveWindow` stays single-window — same as the client path.
                 let want_cluster = matches!(action, MouseAction::MoveSnappedWindows);
                 self.focus_and_raise_suspended(id);
-                self.start_suspended_move(pointer, &s, pos, button, serial, want_cluster);
+                let element = StageWindow::Suspended(s);
+                self.start_move(pointer, &element, pos, button, serial, want_cluster);
                 return true;
             }
             Some(action @ (MouseAction::ResizeWindow | MouseAction::ResizeWindowSnapped))
@@ -941,9 +914,10 @@ impl DriftWm {
                 }
                 DecorationHit::TitleBar => {
                     self.focus_and_raise_suspended(id);
-                    self.start_suspended_move(pointer, &s, pos, button, serial, false);
+                    let element = StageWindow::Suspended(s);
+                    self.start_move(pointer, &element, pos, button, serial, false);
                 }
-                DecorationHit::ResizeBorder(edge) => {
+                DecorationHit::ResizeBorder(edge) | DecorationHit::Border(Some(edge)) => {
                     self.focus_and_raise_suspended(id);
                     // A border drag has no modifier context, so it follows the
                     // config flag — same as a client's SSD-border resize.
@@ -958,8 +932,10 @@ impl DriftWm {
                         want_cluster,
                     );
                 }
-                DecorationHit::Body => {
+                DecorationHit::Body | DecorationHit::Border(None) => {
                     // The body is focus-only for every stand-in — the bar drags.
+                    // No grab replaces a menu's here, so the press ends it.
+                    self.tear_down_popup_grab();
                     self.focus_and_raise_suspended(id);
                 }
             }
@@ -973,9 +949,10 @@ impl DriftWm {
     }
 
     /// Dispatch a button press in pick mode (below `zoom_interact_min`), where a
-    /// canvas window or stand-in is one uniform target: the whole body picks or
-    /// drag-moves it, chrome and all. Returns `true` when consumed. Bypassed
-    /// above the threshold, and empty canvas falls through to on-canvas bindings.
+    /// canvas window or stand-in is one uniform target: the whole body picks,
+    /// drag-moves or middle-click closes it, chrome and all. Returns `true`
+    /// when consumed. Bypassed above the threshold, and empty canvas falls
+    /// through to on-canvas bindings.
     pub(crate) fn try_pick_button(
         &mut self,
         pointer: &smithay::input::pointer::PointerHandle<DriftWm>,
@@ -1009,7 +986,7 @@ impl DriftWm {
         // the hover affordance and the scroll fallback can't disagree on what a
         // click hits — chrome included, which an element_under (surface-bbox)
         // lookup would miss, leaving the SSD title bar / close / borders live.
-        let Some(target) = self.pick_target_under(pos) else {
+        let Some((target, edge)) = self.pick_target_under(pos) else {
             // Empty canvas (or a widget / canvas layer, which stay interactive):
             // fall through to the normal on-canvas dispatch.
             return false;
@@ -1017,20 +994,23 @@ impl DriftWm {
 
         // Record the swallowed press so its release is swallowed too (drained in
         // track_held_button). Focus + raise like the suspended-tail precedent; a
-        // left press also arms the center to fire on release.
+        // left press also arms the center and a middle press the close, both to
+        // fire on release, the band's edge kept for a left drag to resize. Not
+        // right: that is a two-finger tap on a trackpad.
         self.swallowed_buttons.insert(button);
         match &target {
             PickTarget::Client(window) => self.raise_and_focus(window, serial),
             PickTarget::Suspended(id) => self.focus_and_raise_suspended(*id),
         }
-        if button == config::BTN_LEFT {
-            self.arm_pick(target, pos, button);
+        if button == config::BTN_LEFT || button == config::BTN_MIDDLE {
+            self.arm_pick(target, pos, button, edge);
         }
         true
     }
 
-    /// Once a pick-mode press has dragged past the click slop, promote it to a
-    /// move grab (drag anywhere moves the target) and cancel the armed center.
+    /// Once a pick-mode press has dragged past the click slop, cancel it, and
+    /// for a left press promote it to a move grab (drag anywhere moves the
+    /// target), or from the band to a resize of that edge.
     /// Called from both motion handlers before `pointer.motion` so the grab sees
     /// the triggering event. Returns `true` when it installed a grab.
     pub(crate) fn maybe_promote_pick(
@@ -1044,6 +1024,7 @@ impl DriftWm {
         let output = pending.output.clone();
         let press_screen_pos = pending.press_screen_pos;
         let target = pending.target.clone();
+        let edge = pending.edge;
 
         // A release lost while locked or after an output drop never reaches the
         // resolve tail, leaving the pick armed. Without this, the first drag
@@ -1074,50 +1055,58 @@ impl DriftWm {
         // A drag, not a click: drop the center (else dragging past the slop and
         // back within it would move *and* center).
         self.cancel_pick();
-        match target {
-            PickTarget::Client(window) => {
-                let Some(initial_window_location) = self.stage.position_of(&window) else {
-                    return false;
-                };
-                let Some(output) = self.active_output() else {
-                    return false;
-                };
-                // The fill restore point references the pre-drag position.
-                self.stage.clear_fill(&window);
-                self.arm_interactive_move(&window);
-                let start_data = GrabStartData {
-                    focus: None,
+        // Only a left drag moves: a middle press closes on a click or does
+        // nothing.
+        if button != config::BTN_LEFT {
+            return false;
+        }
+        if let Some(edge) = edge {
+            // From the press point, so the edge follows the whole drag, the
+            // slop included. The border drag follows the config flag, as above
+            // the threshold.
+            let start = screen_to_canvas(ScreenPos(press_screen_pos), self.camera(), self.zoom()).0;
+            let want_cluster = self.config.decoration_resize_snapped;
+            return match target {
+                PickTarget::Client(window) => self.start_compositor_resize_with_edge(
+                    &pointer,
+                    &window,
+                    start,
                     button,
-                    location: canvas_pos,
-                };
-                let grab = MoveGrab::new(
-                    start_data,
-                    window,
-                    initial_window_location,
-                    output,
-                    Vec::new(),
-                );
-                // Own the cursor for the drag; the grab's unset restores it only
-                // because grab_cursor is set here.
-                self.cursor.grab_cursor = true;
-                self.cursor.cursor_status = CursorImageStatus::Named(CursorIcon::Grabbing);
-                pointer.set_grab(self, grab, serial, Focus::Clear);
-            }
+                    serial,
+                    Some(edge),
+                    want_cluster,
+                ),
+                PickTarget::Suspended(id) => self.find_suspended(id).is_some_and(|s| {
+                    self.start_suspended_resize(
+                        &pointer,
+                        &s,
+                        start,
+                        button,
+                        serial,
+                        Some(edge),
+                        want_cluster,
+                    )
+                }),
+            };
+        }
+        let element = match target {
+            PickTarget::Client(window) => StageWindow::Client(window),
             PickTarget::Suspended(id) => {
                 let Some(s) = self.find_suspended(id) else {
                     return false;
                 };
-                // Take the cursor only once the grab is certain — start_suspended_move
-                // has its own silent bails, and a stale grab_cursor would latch
-                // the Grabbing icon forever (update_decoration_cursor early-returns
-                // on it). start_suspended_move clears fill and installs the grab.
-                if !self.start_suspended_move(&pointer, &s, canvas_pos, button, serial, false) {
-                    return false;
-                }
-                self.cursor.grab_cursor = true;
-                self.cursor.cursor_status = CursorImageStatus::Named(CursorIcon::Grabbing);
+                StageWindow::Suspended(s)
             }
+        };
+        // Take the cursor only once the grab is certain: a stale grab_cursor
+        // would latch the Grabbing icon forever (update_decoration_cursor
+        // early-returns on it). The grab's unset restores the cursor only
+        // because grab_cursor is set here.
+        if !self.start_move(&pointer, &element, canvas_pos, button, serial, false) {
+            return false;
         }
+        self.cursor.grab_cursor = true;
+        self.cursor.cursor_status = CursorImageStatus::Named(CursorIcon::Grabbing);
         true
     }
 
@@ -1177,6 +1166,12 @@ impl DriftWm {
                 return Some(BindingDrag::Navigate(Action::CenterNearest));
             }
             MouseAction::FocusNearest => return Some(BindingDrag::Navigate(Action::FocusNearest)),
+            MouseAction::AdaptivePan(action) => {
+                return Some(BindingDrag::AdaptivePan {
+                    from_empty_canvas: context == BindingContext::OnCanvas,
+                    action: action.clone(),
+                });
+            }
             MouseAction::Action(_) | MouseAction::Zoom => return None,
         };
         // The walk below skips pins and would take the canvas window drawn
@@ -1231,49 +1226,12 @@ impl DriftWm {
         serial: Serial,
     ) -> bool {
         match drag {
-            BindingDrag::Move {
-                window,
-                cluster: want_cluster,
-            } => {
+            BindingDrag::Move { window, cluster } => {
                 self.raise_and_focus(&window, serial);
-
-                let Some(initial_window_location) = self.stage.position_of(&window) else {
-                    return false;
-                };
-                let Some(output) = self.active_output() else {
-                    return false;
-                };
-                let start_data = GrabStartData {
-                    focus: None,
-                    button,
-                    location: pos,
-                };
+                let window = StageWindow::Client(window);
                 // Only MoveSnappedWindows captures the cluster;
                 // plain MoveWindow stays strictly single-window.
-                let cluster_members = if want_cluster {
-                    self.cluster_snapshot_for_drag(
-                        &StageWindow::Client(window.clone()),
-                        initial_window_location,
-                    )
-                } else {
-                    Vec::new()
-                };
-                // Re-anchoring invalidates any fill restore point —
-                // for the primary and every member dragged along.
-                self.stage.clear_fill(&window);
-                for (member, _) in &cluster_members {
-                    self.stage.clear_fill(member);
-                }
-                self.arm_interactive_move(&window);
-                let grab = MoveGrab::new(
-                    start_data,
-                    window,
-                    initial_window_location,
-                    output,
-                    cluster_members,
-                );
-                pointer.set_grab(self, grab, serial, Focus::Clear);
-                true
+                self.start_move(pointer, &window, pos, button, serial, cluster)
             }
             BindingDrag::Resize {
                 window,
@@ -1287,7 +1245,8 @@ impl DriftWm {
             }
             BindingDrag::PinnedMove(window) => {
                 self.raise_and_focus(&window, serial);
-                self.start_pinned_move(pointer, &window, pos, button, serial)
+                let window = StageWindow::Client(window);
+                self.start_move(pointer, &window, pos, button, serial, false)
             }
             BindingDrag::Pan { from_empty_canvas } => {
                 self.start_pan_grab(pointer, pos, button, serial, from_empty_canvas)
@@ -1295,6 +1254,17 @@ impl DriftWm {
             BindingDrag::Navigate(action) => {
                 self.start_navigate_grab(pointer, pos, button, serial, action)
             }
+            BindingDrag::AdaptivePan {
+                from_empty_canvas,
+                action,
+            } => self.start_adaptive_pan_grab(
+                pointer,
+                pos,
+                button,
+                serial,
+                from_empty_canvas,
+                action,
+            ),
             // OnWindow, as the fullscreen press looked its binding up: a pan
             // from there is never from empty canvas.
             BindingDrag::Unresolved { action, .. } => {
@@ -1314,7 +1284,7 @@ impl DriftWm {
         &mut self,
         button: u32,
         button_state: ButtonState,
-        time: u32,
+        time: InputTime,
         suppression: &mut ReleaseSuppression,
     ) {
         let Some(held_button) = self.held_back_press.as_ref().map(|held| held.button) else {
@@ -1343,7 +1313,7 @@ impl DriftWm {
     /// no longer reach what it landed on — a grab arrived meanwhile, or the
     /// pointer is on another output — is dropped instead, and its release
     /// with it.
-    fn deliver_held_press(&mut self, time: u32) {
+    fn deliver_held_press(&mut self, time: InputTime) {
         let Some(held) = self.held_back_press.take() else {
             return;
         };
@@ -1447,50 +1417,30 @@ impl DriftWm {
         true
     }
 
-    /// Returns `true` when the grab was installed; `false` on a silent bail
-    /// (no position or no active output), so callers that own the cursor can
-    /// avoid latching a grab icon on a move that never started.
-    pub(super) fn start_suspended_move(
+    /// Install [`Self::begin_move`]'s grab on the pointer, focus-less on
+    /// `button`. `false` means the move cannot start and nothing was touched.
+    pub(crate) fn start_move(
         &mut self,
         pointer: &smithay::input::pointer::PointerHandle<DriftWm>,
-        s: &Rc<SuspendedWindow>,
+        element: &StageWindow,
         pos: Point<f64, smithay::utils::Logical>,
         button: u32,
         serial: smithay::utils::Serial,
-        want_cluster: bool,
+        cluster: bool,
     ) -> bool {
-        let element = StageWindow::Suspended(s.clone());
-        let Some(origin) = self.stage.position_of(&element) else {
-            return false;
-        };
-        let Some(output) = self.active_output() else {
-            return false;
-        };
-        // Only a cluster-move binding (`MoveSnappedWindows`) carries the
-        // cluster; a plain move / title-bar / body drag stays single-window,
-        // mirroring the client move dispatch.
-        let cluster_members = if want_cluster {
-            self.cluster_snapshot_for_drag(&element, origin)
-        } else {
-            Vec::new()
-        };
-        // Re-anchoring the primary and every member invalidates their fill
-        // restore points.
-        self.stage.clear_fill(&element);
-        for (member, _) in &cluster_members {
-            self.stage.clear_fill(member);
-        }
-        let start_data = GrabStartData {
+        let start = GrabStartData {
             focus: None,
             button,
             location: pos,
         };
-        self.arm_interactive_move(&s.id);
-        let grab = MoveGrab::new(start_data, s.id, origin, output, cluster_members);
+        let Some(grab) = self.begin_move(element, start, self.active_output(), cluster) else {
+            return false;
+        };
         pointer.set_grab(self, grab, serial, Focus::Clear);
         true
     }
 
+    /// Returns `true` when the grab was installed, as [`Self::start_move`].
     #[allow(clippy::too_many_arguments)]
     fn start_suspended_resize(
         &mut self,
@@ -1501,16 +1451,17 @@ impl DriftWm {
         serial: smithay::utils::Serial,
         explicit_edge: Option<xdg_toplevel::ResizeEdge>,
         want_cluster: bool,
-    ) {
+    ) -> bool {
         let element = StageWindow::Suspended(s.clone());
         let Some(origin) = self.stage.position_of(&element) else {
-            return;
+            return false;
         };
         let Some(output) = self.active_output() else {
-            return;
+            return false;
         };
         let size = s.size.get();
-        let edges = explicit_edge.unwrap_or_else(|| edges_from_position(pos, origin, size));
+        let edges =
+            explicit_edge.unwrap_or_else(|| edges_from_position(pos, origin.to_f64(), size));
         self.cursor.grab_cursor = true;
         self.cursor.cursor_status = CursorImageStatus::Named(resize_cursor(edges));
         let start_data = GrabStartData {
@@ -1545,6 +1496,7 @@ impl DriftWm {
             None,
         );
         pointer.set_grab(self, grab, serial, Focus::Clear);
+        true
     }
 
     /// Dispatch a left/other button press over a screen-pinned window in screen
@@ -1562,7 +1514,7 @@ impl DriftWm {
         serial: smithay::utils::Serial,
         forward_serial: smithay::utils::Serial,
         mods: smithay::input::keyboard::ModifiersState,
-        time: u32,
+        time: InputTime,
         origin: PressOrigin,
     ) -> bool {
         if !self.stage.has_pinned() {
@@ -1599,9 +1551,12 @@ impl DriftWm {
                 DecorationHit::CloseButton => window.send_close(),
                 DecorationHit::TitleBar if !immovable => {
                     self.raise_and_focus(&window, serial);
-                    self.start_pinned_move(pointer, &window, pos, button, serial);
+                    let window = StageWindow::Client(window);
+                    self.start_move(pointer, &window, pos, button, serial, false);
                 }
-                DecorationHit::ResizeBorder(edge) if !immovable => {
+                DecorationHit::ResizeBorder(edge) | DecorationHit::Border(Some(edge))
+                    if !immovable =>
+                {
                     self.raise_and_focus(&window, serial);
                     self.start_compositor_resize_with_edge(
                         pointer,
@@ -1612,6 +1567,19 @@ impl DriftWm {
                         Some(edge),
                         false,
                     );
+                }
+                // A border press without the resize: no grab replaces a menu's,
+                // so it ends the menu itself.
+                DecorationHit::Border(None) if !immovable => {
+                    self.tear_down_popup_grab();
+                    if window.is_widget() {
+                        self.set_window_focus(
+                            window.wl_surface().map(|s| FocusTarget(s.into_owned())),
+                            serial,
+                        );
+                    } else {
+                        self.raise_and_focus(&window, serial);
+                    }
                 }
                 _ => {
                     if let Some(s) = window.wl_surface() {
@@ -1636,7 +1604,8 @@ impl DriftWm {
         if let Some(
             action @ (MouseAction::PanViewport
             | MouseAction::CenterNearest
-            | MouseAction::FocusNearest),
+            | MouseAction::FocusNearest
+            | MouseAction::AdaptivePan(_)),
         ) = &binding
             && let Some(drag) = self.binding_drag_at(action, pos, BindingContext::OnWindow)
         {
@@ -1704,44 +1673,6 @@ impl DriftWm {
             },
         );
         pointer.frame(self);
-        true
-    }
-
-    /// Start a screen-space move grab for a pinned window. The grab tracks the
-    /// cursor with the fixed screen-offset captured here.
-    ///
-    /// Returns `true` when the grab was installed; `false` on a silent bail (the
-    /// window isn't pinned, or its pin output is gone), so callers that raise or
-    /// focus around the drag can hold that back until the grab is certain.
-    pub(crate) fn start_pinned_move(
-        &mut self,
-        pointer: &smithay::input::pointer::PointerHandle<DriftWm>,
-        window: &smithay::desktop::Window,
-        pos: Point<f64, smithay::utils::Logical>,
-        button: u32,
-        serial: smithay::utils::Serial,
-    ) -> bool {
-        let Some(site) = self.stage.pin_of(window).cloned() else {
-            return false;
-        };
-        let Some(output) = self.output_by_name(&site.output) else {
-            return false;
-        };
-        let screen_pos = site.screen_pos;
-        let (camera, zoom) = {
-            let os = crate::state::output_state(&output);
-            (os.camera, os.zoom)
-        };
-        let cursor_screen = canvas_to_screen(CanvasPos(pos), camera, zoom).0;
-        let grab_offset = screen_pos.to_f64() - cursor_screen;
-        let start_data = GrabStartData {
-            focus: None,
-            button,
-            location: pos,
-        };
-        self.arm_interactive_move(window);
-        let grab = MoveGrab::new_pinned(start_data, window.clone(), output, grab_offset);
-        pointer.set_grab(self, grab, serial, Focus::Clear);
         true
     }
 
@@ -1861,10 +1792,32 @@ impl DriftWm {
                 (os.camera, os.zoom)
             };
             let screen_pos = canvas_to_screen(CanvasPos(pos), camera, zoom).0;
-            return Some(edges_from_position(screen_pos, sp, size));
+            return Some(edges_from_position(screen_pos, sp.to_f64(), size));
         }
         let location = self.stage.position_of(window)?;
-        Some(edges_from_position(pos, location, size))
+        Some(edges_from_position(pos, location.to_f64(), size))
+    }
+
+    /// Whether input comes from the nested backend, whose one virtual device
+    /// stands for mouse and touchpad together.
+    fn nested_input(&self) -> bool {
+        matches!(self.backend, Some(crate::backend::Backend::Winit(_)))
+    }
+
+    /// The scroll source driftwm acts on and forwards. On the nested backend
+    /// it follows the delta kind, a line delta being a wheel and a pixel delta
+    /// continuous: the virtual device's finger scrolls report both axes on
+    /// every event, which the finger paths read as one axis stopping, and may
+    /// never report a lift.
+    pub(super) fn axis_source<I: InputBackend>(&self, event: &I::PointerAxisEvent) -> AxisSource {
+        if !self.nested_input() {
+            return event.source();
+        }
+        if event.amount_v120(Axis::Vertical).is_some() {
+            AxisSource::Wheel
+        } else {
+            AxisSource::Continuous
+        }
     }
 
     pub(super) fn on_pointer_axis<I: InputBackend>(&mut self, event: I::PointerAxisEvent) {
@@ -1883,12 +1836,12 @@ impl DriftWm {
         let mods = keyboard.modifier_state();
         let pointer = self.seat.get_pointer().unwrap();
         let mut pos = pointer.current_location();
-        let source = event.source();
+        let source = self.axis_source::<I>(&event);
 
         // Capped once above every branch below, so whichever of them owns
         // this scroll — a client, `drift_pan`, or nothing — sees the same
         // amounts.
-        let amounts = self.damp_axis_amounts::<I>(&event);
+        let amounts = self.damp_axis_amounts::<I>(&event, source);
 
         // Discrete wheel-notch bindings (wheel-up / wheel-down) run any
         // action once per notch — volume on mod+shift+scroll and the like.
@@ -1916,6 +1869,13 @@ impl DriftWm {
                     .cloned()
                 && (over_layer || !self.pass_mouse_claims_notch(pos, &mods, v < 0.0, notch_context))
             {
+                // Every event counts toward a zoom run, sub-notch ones too: a
+                // slow spin's whole notches can be further apart than the pause
+                // that ends the run, and a new spin's first event often fires
+                // no notch at all.
+                if matches!(act, Action::ZoomIn | Action::ZoomOut) {
+                    self.note_wheel_zoom_event(Event::time(&event).millis());
+                }
                 // High-resolution wheels emit sub-notch v120 deltas;
                 // accumulate to whole notches so a flick fires the action
                 // once per notch, not once per event.
@@ -1927,12 +1887,12 @@ impl DriftWm {
                 self.wheel_notch_accum -= self.wheel_notch_accum.signum() * whole;
                 let notches = (whole as u32).min(10);
                 for _ in 0..notches {
-                    self.execute_action(&act);
+                    self.execute_action_as(&act, ZoomStepKind::Continued);
                 }
                 // Consume sub-notch events too — the binding owns this
                 // scroll; forwarding the fractions would double-handle it.
                 self.reset_scroll_window();
-                let frame = AxisFrame::new(Event::time_msec(&event));
+                let frame = AxisFrame::new(Event::time(&event));
                 pointer.axis(self, frame);
                 pointer.frame(self);
                 return;
@@ -1969,7 +1929,7 @@ impl DriftWm {
                 }
                 Some(_) => {}
                 None => {
-                    let frame = build_client_axis_frame::<I>(&event, amounts);
+                    let frame = build_client_axis_frame::<I>(&event, source, amounts);
                     self.forward_client_axis(frame, amounts);
                     return;
                 }
@@ -1988,6 +1948,9 @@ impl DriftWm {
         } else {
             self.pointer_context(pos)
         };
+        if context == BindingContext::OnWindow {
+            self.touch_young_window_under_pointer();
+        }
 
         if !over_layer && !recent_pan && self.annotation_scroll(pos, &mods, source, amounts.1) {
             return;
@@ -2050,12 +2013,13 @@ impl DriftWm {
                         if source == AxisSource::Finger
                             && self.config.trackpad.scroll_liftoff_damping
                         {
-                            self.record_scroll_sample(amounts, Event::time_msec(&event));
+                            self.record_scroll_sample(amounts, Event::time(&event).millis());
                         }
                         let s = self.config.trackpad_speed;
                         let canvas_delta: Point<f64, smithay::utils::Logical> =
                             Point::from((h * s / self.zoom(), v * s / self.zoom()));
-                        let canvas_delta = self.drift_pan(canvas_delta, Event::time_msec(&event));
+                        let canvas_delta =
+                            self.drift_pan(canvas_delta, Event::time(&event).millis());
                         // Zero means the camera did not move: a fullscreen output
                         // refusing the pan, a `trackpad_speed` of 0, or no active
                         // output to pan. The cursor is where it already was, so
@@ -2103,23 +2067,74 @@ impl DriftWm {
                         .or_else(|| event.amount_v120(Axis::Vertical).map(|v| v * 15.0 / 120.0))
                         .unwrap_or(0.0);
                     if v != 0.0 {
+                        self.note_wheel_zoom_event(Event::time(&event).millis());
                         let steps = -v / 30.0 * self.config.zoom_mouse_speed;
                         let factor = self.config.zoom_step.powf(steps);
                         let cur_zoom = self.zoom();
                         let base_zoom = self.zoom_target().unwrap_or(cur_zoom);
+                        let clamped =
+                            (base_zoom * factor).clamp(self.min_zoom(), self.config.zoom_max);
                         let target_zoom =
-                            (base_zoom * factor).clamp(self.min_zoom(), canvas::MAX_ZOOM);
+                            self.stepped_zoom(ZoomStepKind::Continued, base_zoom, clamped);
 
                         if target_zoom != base_zoom {
                             self.user_moved_camera();
-                            let screen_pos =
-                                canvas_to_screen(CanvasPos(pos), self.camera(), cur_zoom).0;
+                            let camera = self.camera();
+                            let screen_pos = canvas_to_screen(CanvasPos(pos), camera, cur_zoom).0;
+                            // The rule judges where the flight lands, from the
+                            // live view and from where the flight of a notch
+                            // before was heading: a zoom in toward a wall
+                            // overshoots it on the way, and notches judged from
+                            // the live view alone would land out by the
+                            // overshoot. A navigation the notch replaces was
+                            // never judged, so its destination judges nothing.
+                            // The anchor moved by the cut moves the landing by
+                            // as much.
+                            let own_flight = self
+                                .with_output_state(|os| {
+                                    os.wheel_zoom_flight
+                                        .filter(|&flight| {
+                                            Some(flight)
+                                                == os.zoom_animation_anchor.zip(os.zoom_target)
+                                        })
+                                        .map(|(anchor, _)| anchor)
+                                })
+                                .flatten();
+                            let zoom_flying = own_flight.is_some();
+                            // Its own flight still owes the point under its
+                            // anchor the rest of the way, a pan key's step
+                            // included: a pivot on the live point alone would
+                            // drop what is left.
+                            let pivot = match own_flight {
+                                Some(flight) => {
+                                    pos + (zoom_anchor_camera(
+                                        flight.canvas,
+                                        flight.screen,
+                                        cur_zoom,
+                                    ) - camera)
+                                }
+                                None => pos,
+                            };
+                            let landing = zoom_anchor_camera(pivot, screen_pos, target_zoom);
+                            let heading = self.landing_view();
+                            let mut allowed =
+                                self.hand_camera((camera, cur_zoom), landing, target_zoom);
+                            if zoom_flying {
+                                allowed = self.hand_camera(heading, allowed, target_zoom);
+                            }
+                            let anchor = if allowed == landing {
+                                pivot
+                            } else {
+                                pivot + (allowed - landing)
+                            };
                             self.with_output_state(|os| {
-                                os.zoom_target = Some(target_zoom);
-                                os.zoom_animation_anchor = Some(ZoomAnimationAnchor {
-                                    canvas: pos,
+                                let flight = ZoomAnimationAnchor {
+                                    canvas: anchor,
                                     screen: screen_pos,
-                                });
+                                };
+                                os.zoom_target = Some(target_zoom);
+                                os.zoom_animation_anchor = Some(flight);
+                                os.wheel_zoom_flight = Some((flight, target_zoom));
                                 os.camera_target = None;
                                 os.overview_return = None;
                                 os.momentum.stop();
@@ -2128,6 +2143,15 @@ impl DriftWm {
                             // animation ticks, which warp through the guarded
                             // focus path.
                         }
+                    } else if source == AxisSource::Finger
+                        && event.amount(Axis::Horizontal).unwrap_or(0.0) == 0.0
+                    {
+                        // Fingers leaving the pad end the run at once, not
+                        // after the pause.
+                        self.with_output_state(|os| {
+                            os.zoom_step_detent = None;
+                            os.wheel_zoom_msec = None;
+                        });
                     }
                 }
                 _ => {} // other mouse actions don't apply to scroll
@@ -2135,7 +2159,7 @@ impl DriftWm {
             if !panned {
                 self.reset_scroll_window();
             }
-            let frame = AxisFrame::new(Event::time_msec(&event));
+            let frame = AxisFrame::new(Event::time(&event));
             pointer.axis(self, frame);
             pointer.frame(self);
             return;
@@ -2157,13 +2181,29 @@ impl DriftWm {
             )
         {
             self.reset_scroll_window();
-            let frame = AxisFrame::new(Event::time_msec(&event));
+            let frame = AxisFrame::new(Event::time(&event));
             pointer.axis(self, frame);
             pointer.frame(self);
             return;
         }
-        let frame = build_client_axis_frame::<I>(&event, amounts);
+        let frame = build_client_axis_frame::<I>(&event, source, amounts);
         self.forward_client_axis(frame, amounts);
+    }
+
+    /// Note a wheel zoom event at `time` on the active output. One that starts
+    /// a run (the first, or the first after a pause) drops the stepped gesture
+    /// left from before, so the run's next step starts its own. Event time, so
+    /// a backlog of events delivered late still reads as the spin it was.
+    fn note_wheel_zoom_event(&mut self, time: u32) {
+        self.with_output_state(|os| {
+            let continues = os
+                .wheel_zoom_msec
+                .is_some_and(|last| time.wrapping_sub(last) <= WHEEL_ZOOM_RUN_GAP_MS);
+            if !continues {
+                os.zoom_step_detent = None;
+            }
+            os.wheel_zoom_msec = Some(time);
+        });
     }
 
     /// Drop the sliding window. Called wherever a scroll is consumed rather
@@ -2192,16 +2232,17 @@ impl DriftWm {
     fn damp_axis_amounts<I: InputBackend>(
         &mut self,
         event: &I::PointerAxisEvent,
+        source: AxisSource,
     ) -> (Option<f64>, Option<f64>) {
         let raw = (event.amount(Axis::Horizontal), event.amount(Axis::Vertical));
-        if event.source() != AxisSource::Finger || !self.config.trackpad.scroll_liftoff_damping {
+        if source != AxisSource::Finger || !self.config.trackpad.scroll_liftoff_damping {
             self.reset_scroll_window();
             return raw;
         }
 
         // Motionless fingers produce no events, so a window from before a
         // pause describes a gesture that is already over.
-        let time = Event::time_msec(event);
+        let time = Event::time(event).millis();
         if self
             .scroll_window_time
             .is_some_and(|t| time.wrapping_sub(t) > SCROLL_IDLE_MS)
@@ -2250,7 +2291,7 @@ impl DriftWm {
             return;
         }
 
-        self.record_scroll_sample(amounts, frame.time);
+        self.record_scroll_sample(amounts, frame.time.millis());
         let focus = self.seat.get_pointer().unwrap().current_focus();
         self.scroll_last_frame = Some((frame, focus));
         self.send_axis_frame(frame);
@@ -2274,7 +2315,7 @@ impl DriftWm {
             }
         }
         let mean =
-            |sum: f64, count: usize| (count >= SCROLL_WINDOW_MIN).then(|| sum / count as f64);
+            |sum: f64, count: usize| (count >= SCROLL_WINDOW_MIN).then_some(sum / count as f64);
         (mean(sum.0, count.0), mean(sum.1, count.1))
     }
 
@@ -2283,7 +2324,7 @@ impl DriftWm {
     /// source and in the direction of the frames before it. Only to the
     /// surface those frames went to: focus is re-picked on every scroll, and a
     /// surface that came under the cursor since never saw the gesture.
-    fn send_parting_delta(&mut self, time: u32) {
+    fn send_parting_delta(&mut self, time: InputTime) {
         let Some((template, focus)) = self.scroll_last_frame.clone() else {
             return;
         };
@@ -2351,16 +2392,18 @@ impl DriftWm {
                 button,
                 location: canvas_pos,
             },
-            last_screen_pos: screen_pos,
-            start_screen_pos: screen_pos,
-            from_empty_canvas,
-            dragged: false,
-            output,
-            last_clamped_location: canvas_pos,
+            pan: PanGrabState {
+                last_screen_pos: screen_pos,
+                start_screen_pos: screen_pos,
+                from_empty_canvas,
+                dragged: false,
+                output,
+                last_clamped_location: canvas_pos,
+            },
         };
         // The grab ignores the warps a flight sends it, so a
         // flight left running would fly on under the hand.
-        self.cancel_animations_on(&grab.output);
+        self.cancel_animations_on(&grab.pan.output);
         pointer.set_grab(self, grab, serial, Focus::Clear);
         // After the install, since a pan grab it replaces clears the flag on
         // its way out.
@@ -2390,7 +2433,120 @@ impl DriftWm {
         true
     }
 
-    pub fn flush_middle_click(&mut self, press_time: u32, release_time: Option<u32>) {
+    /// Start an AdaptivePanGrab for click-drag viewport panning with adaptive behavior.
+    fn start_adaptive_pan_grab(
+        &mut self,
+        pointer: &smithay::input::pointer::PointerHandle<DriftWm>,
+        canvas_pos: Point<f64, smithay::utils::Logical>,
+        button: u32,
+        serial: Serial,
+        from_empty_canvas: bool,
+        action: AdaptivePanAction,
+    ) -> bool {
+        let Some(output) = self.active_output() else {
+            return false;
+        };
+        let screen_pos = canvas_to_screen(CanvasPos(canvas_pos), self.camera(), self.zoom()).0;
+        let grab = AdaptivePanGrab {
+            start_data: GrabStartData {
+                focus: None,
+                button,
+                location: canvas_pos,
+            },
+            pan: PanGrabState {
+                last_screen_pos: screen_pos,
+                start_screen_pos: screen_pos,
+                from_empty_canvas,
+                dragged: false,
+                output,
+                last_clamped_location: canvas_pos,
+            },
+            start_time: std::time::Instant::now(),
+            cumulative: Point::from((0.0, 0.0)),
+            action,
+        };
+        // The grab ignores the warps a flight sends it, so a
+        // flight left running would fly on under the hand.
+        self.cancel_animations_on(&grab.pan.output);
+        pointer.set_grab(self, grab, serial, Focus::Clear);
+        // After the install, since a pan grab it replaces clears the flag on
+        // its way out.
+        self.set_panning(true);
+        true
+    }
+
+    /// What a middle press at the pointer would close: the pick target under
+    /// it in pick mode, unless a grab, a fullscreen window, a layer or a pin
+    /// takes the press before the pick does. Reads `pointer_over` as the last
+    /// pick left it.
+    fn middle_click_pick_target(&self) -> Option<PickTarget> {
+        let pointer = self.seat.get_pointer().unwrap();
+        if !self.pick_mode()
+            || pointer.is_grabbed()
+            || self.is_fullscreen()
+            || self.pointer_over.is_screen_space()
+        {
+            return None;
+        }
+        self.pick_target_under(pointer.current_location())
+            .map(|(target, _)| target)
+    }
+
+    /// Give up waiting on a buffered three-finger tap. A tap that landed on a
+    /// pick target closes that target if it is still what a press would
+    /// close, and is dropped otherwise, never pasted; any other tap is pasted.
+    /// `swipe_follows`: a swipe began instead of the timer running out, so
+    /// the tap was most likely its hesitant start and closes nothing.
+    pub fn flush_middle_click(&mut self, pending: PendingMiddleClick, swipe_follows: bool) {
+        let PendingMiddleClick {
+            press_time,
+            release_time,
+            pick,
+            ..
+        } = pending;
+        if let Some(target) = pick {
+            let unchanged = !swipe_follows && {
+                self.refresh_pointer_focus();
+                self.middle_click_pick_target() == Some(target)
+            };
+            if !unchanged {
+                if release_time.is_none() {
+                    // No client saw the press, so the release still to come
+                    // must not reach one either.
+                    self.unsent_buttons.insert(config::BTN_MIDDLE);
+                }
+                return;
+            }
+            // Not marked as a gesture device's, so the press is not buffered
+            // again.
+            let origin = PressOrigin {
+                gesture_device: false,
+                forward_serial: None,
+            };
+            self.pointer_button(
+                config::BTN_MIDDLE,
+                ButtonState::Pressed,
+                press_time,
+                origin,
+                ReleaseSuppression::default(),
+            );
+            if let Some(time) = release_time {
+                // The release's own `track_held_button` ran when it was
+                // buffered, before the press above could swallow it.
+                let suppression = ReleaseSuppression {
+                    swallowed: self.swallowed_buttons.remove(&config::BTN_MIDDLE),
+                    ..Default::default()
+                };
+                self.pointer_button(
+                    config::BTN_MIDDLE,
+                    ButtonState::Released,
+                    time,
+                    origin,
+                    suppression,
+                );
+            }
+            return;
+        }
         let pointer = self.seat.get_pointer().unwrap();
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         pointer.button(
@@ -2423,7 +2579,7 @@ impl DriftWm {
         let Some(pending) = self.pending_middle_click.take() else {
             return;
         };
-        self.flush_middle_click(pending.press_time, pending.release_time);
+        self.flush_middle_click(pending, false);
     }
 }
 
@@ -2445,7 +2601,12 @@ fn viewport_drag_passes_through(binding: Option<&MouseAction>, button: u32) -> b
     button != config::BTN_LEFT
         && matches!(
             binding,
-            Some(MouseAction::PanViewport | MouseAction::CenterNearest | MouseAction::FocusNearest)
+            Some(
+                MouseAction::PanViewport
+                    | MouseAction::CenterNearest
+                    | MouseAction::FocusNearest
+                    | MouseAction::AdaptivePan(_)
+            )
         )
 }
 
@@ -2453,11 +2614,11 @@ fn viewport_drag_passes_through(binding: Option<&MouseAction>, button: u32) -> b
 /// Corners → diagonal resize, edge strips → cardinal resize, center → BottomRight fallback.
 pub(super) fn edges_from_position(
     pos: Point<f64, smithay::utils::Logical>,
-    window_loc: Point<i32, smithay::utils::Logical>,
+    window_loc: Point<f64, smithay::utils::Logical>,
     window_size: smithay::utils::Size<i32, smithay::utils::Logical>,
 ) -> xdg_toplevel::ResizeEdge {
-    let rel_x = pos.x - window_loc.x as f64;
-    let rel_y = pos.y - window_loc.y as f64;
+    let rel_x = pos.x - window_loc.x;
+    let rel_y = pos.y - window_loc.y;
     let w = window_size.w as f64;
     let h = window_size.h as f64;
     let in_left = rel_x < w / 3.0;
@@ -2498,6 +2659,10 @@ const SCROLL_WINDOW_MIN: usize = 3;
 const SCROLL_IDLE_MS: u32 =
     crate::state::viewport_animation::MOMENTUM_LAUNCH_DELAY.as_millis() as u32;
 
+/// The pause, in event-time milliseconds, that ends a wheel zoom run: the
+/// next event is a new gesture, free to zoom past native zoom.
+const WHEEL_ZOOM_RUN_GAP_MS: u32 = 250;
+
 /// Cap `value` at `limit`, in whichever direction it points. `None` is an axis
 /// with no measured speed yet and `Some(0.0)` a measured standstill; neither
 /// caps anything, since a cap of zero would stop the scroll dead.
@@ -2518,10 +2683,11 @@ fn cap_axis(value: &mut Option<f64>, limit: Option<f64>) {
 /// means the axis wasn't part of this event at all (send nothing).
 fn build_client_axis_frame<I: InputBackend>(
     event: &I::PointerAxisEvent,
+    source: AxisSource,
     amounts: (Option<f64>, Option<f64>),
 ) -> AxisFrame {
-    let mut frame = AxisFrame::new(Event::time_msec(event)).source(event.source());
-    let is_finger = event.source() == AxisSource::Finger;
+    let mut frame = AxisFrame::new(Event::time(event)).source(source);
+    let is_finger = source == AxisSource::Finger;
     // Finger-lift: no axis carries non-zero data. Covers both Some(0.0)
     // (newer libinput) and None-for-all-axes (older libinput). Read from
     // `amounts` so the frame has one source for its values.

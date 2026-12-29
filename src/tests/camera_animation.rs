@@ -1,6 +1,7 @@
-//! Camera and zoom animations. `pan-viewport` extends `camera_target` and lets
-//! the viewport tick lerp the camera there, warping the pointer by each camera
-//! delta so the cursor keeps its screen position.
+//! Camera and zoom animations. `pan-viewport` extends where the view is
+//! heading (`camera_target`, or a zoom flight's anchor) and lets the viewport
+//! tick move the camera there, warping the pointer by each camera delta so the
+//! cursor keeps its screen position.
 //! Combined zoom+camera animations pin the anchor's canvas point at a fixed
 //! screen point while zoom lerps to target, and finish both coordinates in the
 //! same tick — zoom snaps to target but keeps animating while the anchor is
@@ -13,6 +14,7 @@
 
 use std::time::{Duration, Instant};
 
+use smithay::backend::input::{AxisSource, InputTime};
 use smithay::input::keyboard::ModifiersState;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER, Size};
@@ -24,13 +26,14 @@ use crate::state::{StageWindow, ZoomAnimationAnchor, output_state};
 
 use super::client::ClientId;
 use super::input_backend::{
-    FakeDevice, key_press, key_release, pen_proximity_in_screen, pointer_relative_motion,
-    pointer_relative_motion_at, pointer_to, press, release, tablet_added, touch_down, touch_motion,
-    touch_up, trackpad_scroll_axes_at, trackpad_scroll_lift_at, wheel_notch_down,
+    FakeDevice, axis_at, key_press, key_release, pen_proximity_in_screen, pointer_relative_motion,
+    pointer_relative_motion_at, pointer_to, pointer_to_screen, press, release, tablet_added,
+    touch_down, touch_motion, touch_up, trackpad_scroll_axes_at, trackpad_scroll_lift_at,
+    wheel_notch_down,
 };
 use super::{
-    Fixture, adopt_last_configure, config, end_grab, map_top_panel, map_window, motion,
-    tick_until_settled, window_by_app_id, window_position,
+    Fixture, PositionOfI32, adopt_last_configure, config, end_grab, map_top_panel, map_window,
+    motion, park_view, settle, tick_until_settled, window_by_app_id, window_position,
 };
 
 const TICK: Duration = Duration::from_millis(16);
@@ -175,6 +178,177 @@ fn pan_keeps_pointer_screen_position() {
     assert!(
         f.state().camera_target().is_none(),
         "camera animation did not converge within {MAX_TICKS} ticks"
+    );
+}
+
+/// A 1920x1080 output parked at the origin at zoom 1, nothing in flight.
+fn parked(toml: &str) -> Fixture {
+    let mut f = Fixture::with_config(config(toml));
+    f.add_output(1, (1920, 1080));
+    park_view(&mut f, Point::from((0.0, 0.0)), 1.0);
+    f
+}
+
+/// A zoom out armed and flown `frames` frames: the usable centre it holds and
+/// the zoom it lands at.
+fn zoom_out_flying(f: &mut Fixture, frames: usize) -> (Point<f64, Logical>, f64) {
+    let centre = f.state().viewport_center_canvas();
+    f.state().execute_action(&Action::ZoomOut);
+    let target = f.state().zoom_target().expect("precondition: a zoom flies");
+    for _ in 0..frames {
+        f.state().tick_viewports(TICK);
+    }
+    (centre, target)
+}
+
+/// How far the usable centre lands from `centre`.
+fn landed_shift(f: &mut Fixture, centre: Point<f64, Logical>) -> Point<f64, Logical> {
+    settle(f);
+    f.state().viewport_center_canvas() - centre
+}
+
+#[test]
+fn a_pan_key_during_a_zoom_flight_lands_at_its_zoom_with_the_centre_one_step_over() {
+    let mut f = parked("");
+    let (centre, target) = zoom_out_flying(&mut f, 3);
+
+    f.state()
+        .execute_action(&Action::PanViewport(Direction::Right));
+
+    let step = f.state().config.pan_step / target;
+    let shift = landed_shift(&mut f, centre);
+    assert_eq!(f.state().zoom(), target, "the zoom lands at its target");
+    assert!(
+        approx(shift, Point::from((step, 0.0)), 1e-6),
+        "the centre lands one step over: {shift:?}, wanted {step}"
+    );
+}
+
+/// The step is screen px at the zoom the view lands at, not at the frame the
+/// key arrives on.
+#[test]
+fn a_pan_keys_step_is_sized_for_the_zoom_the_flight_lands_at() {
+    let mut f = parked("[zoom]\nstep = 2.0\n");
+    let (centre, target) = zoom_out_flying(&mut f, 1);
+    assert_eq!(target, 0.5, "precondition: the flight lands at 0.5");
+    let live = f.state().zoom();
+    assert!(live > 0.8, "precondition: the live zoom {live} is near 1");
+
+    f.state()
+        .execute_action(&Action::PanViewport(Direction::Right));
+
+    let step = f.state().config.pan_step / 0.5;
+    let shift = landed_shift(&mut f, centre);
+    assert!(
+        approx(shift, Point::from((step, 0.0)), 1e-6),
+        "{shift:?}, wanted {step}"
+    );
+}
+
+#[test]
+fn two_quick_pan_keys_during_a_zoom_flight_add_up_to_two_steps() {
+    let mut f = parked("");
+    let (centre, target) = zoom_out_flying(&mut f, 2);
+
+    f.state()
+        .execute_action(&Action::PanViewport(Direction::Right));
+    f.state().tick_viewports(TICK);
+    f.state()
+        .execute_action(&Action::PanViewport(Direction::Right));
+
+    let step = f.state().config.pan_step / target;
+    let shift = landed_shift(&mut f, centre);
+    assert!(
+        approx(shift, Point::from((2.0 * step, 0.0)), 1e-6),
+        "{shift:?}, wanted {}",
+        2.0 * step
+    );
+}
+
+/// A wheel notch zooming out at event time `time`.
+fn wheel_notch_out_at(f: &mut Fixture, time: u32) {
+    axis_at(
+        f,
+        &FakeDevice::mouse(),
+        AxisSource::Wheel,
+        (None, Some(15.0)),
+        Some(120.0),
+        time,
+    );
+}
+
+/// Wheel notch, pan key, wheel notch, with no frame between the last two: the
+/// view lands where the two notches alone land, one step over at the zoom the
+/// first notch was flying to.
+#[test]
+fn a_pan_key_between_two_wheel_notches_keeps_its_whole_step() {
+    let run = |pan: bool| {
+        let mut f = parked("");
+        pointer_to(&mut f, &FakeDevice::mouse(), Point::from((500.0, 300.0)));
+        wheel_notch_out_at(&mut f, 1_000);
+        let heading = f.state().zoom_target().expect("precondition: a zoom flies");
+        f.state().tick_viewports(TICK);
+        f.state().tick_viewports(TICK);
+        if pan {
+            f.state()
+                .execute_action(&Action::PanViewport(Direction::Right));
+        }
+        wheel_notch_out_at(&mut f, 1_040);
+        let step = f.state().config.pan_step / heading;
+        settle(&mut f);
+        (f.state().camera(), f.state().zoom(), heading, step)
+    };
+    let (alone, zoom, first, step) = run(false);
+    let (panned, panned_zoom, _, _) = run(true);
+
+    assert!(
+        zoom < first,
+        "precondition: the second notch zooms on from {first}: {zoom}"
+    );
+    assert_eq!(panned_zoom, zoom, "the pan key leaves the zoom alone");
+    assert!(
+        approx(panned, alone + Point::from((step, 0.0)), 1e-6),
+        "{panned:?}, wanted {alone:?} one step of {step} to the right"
+    );
+}
+
+/// As above with a resting cursor's edge-pan moving the flight between the pan
+/// key and the second notch: the flight stays the wheel's own, so the second
+/// notch still carries the rest of the step. The edge-pan travels the same with
+/// and without the key.
+#[test]
+fn a_pan_keys_step_between_two_wheel_notches_survives_an_edge_pan_in_between() {
+    let run = |pan: bool| {
+        let mut f = parked(CURSOR_PAN_ON);
+        let mouse = FakeDevice::mouse();
+        pointer_to_screen(&mut f, &mouse, Point::from((500.0, 300.0)));
+        wheel_notch_out_at(&mut f, 1_000);
+        let heading = f.state().zoom_target().expect("precondition: a zoom flies");
+        f.state().tick_viewports(TICK);
+        if pan {
+            f.state()
+                .execute_action(&Action::PanViewport(Direction::Right));
+        }
+        pointer_to_screen(&mut f, &mouse, Point::from((50.0, 300.0)));
+        assert!(
+            { output_state(&f.state().active_output().unwrap()).edge_pan_velocity }.is_some(),
+            "precondition: the cursor rests in the zone"
+        );
+        for _ in 0..3 {
+            resting_cursor_frame(&mut f);
+        }
+        wheel_notch_out_at(&mut f, 1_040);
+        pointer_to_screen(&mut f, &mouse, Point::from((500.0, 300.0)));
+        let step = f.state().config.pan_step / heading;
+        settle(&mut f);
+        (f.state().camera(), step)
+    };
+    let (alone, step) = run(false);
+    let (panned, _) = run(true);
+
+    assert!(
+        approx(panned, alone + Point::from((step, 0.0)), 1e-6),
+        "{panned:?}, wanted {alone:?} one step of {step} to the right"
     );
 }
 
@@ -323,7 +497,7 @@ fn zoom_action_anchors_at_viewport_center() {
 }
 
 /// A `[zoom] step` below 1 makes zoom-out magnify, and the action still stops
-/// at `MAX_ZOOM`.
+/// at the default `max` of `NATIVE_ZOOM`.
 #[test]
 fn zoom_out_with_a_step_below_1_stops_at_the_max_zoom() {
     let mut f = Fixture::with_config(config("[zoom]\nstep = 0.5\n"));
@@ -337,7 +511,7 @@ fn zoom_out_with_a_step_below_1_stops_at_the_max_zoom() {
             .zoom_target()
             .expect("the action arms a zoom target");
         assert!(
-            target <= driftwm::canvas::MAX_ZOOM,
+            target <= driftwm::canvas::NATIVE_ZOOM,
             "press {press}: zoom target {target} is past the max zoom"
         );
         super::settle(&mut f);
@@ -482,7 +656,7 @@ fn one_window(f: &mut Fixture) -> (ClientId, wayland_client::protocol::wl_surfac
     let window = window_by_app_id(f, "a").unwrap();
     origin_view(f);
     f.state()
-        .map_window(StageWindow::Client(window), Point::from((400, 300)), true);
+        .map_window(StageWindow::Client(window), (400, 300), true);
     (id, surface)
 }
 
@@ -573,7 +747,7 @@ fn a_camera_flight_does_not_move_the_window_a_move_grab_just_took() {
     }
 
     assert_eq!(
-        f.state().stage.position_of(&element),
+        f.state().stage.position_of_i32(&element),
         Some(Point::from((400, 300))),
         "a motionless mouse dragged nothing"
     );
@@ -638,13 +812,9 @@ fn starting_a_stand_in_resize_ends_the_camera_flight() {
     let mut f = Fixture::with_config(config);
     f.add_output(1, (1920, 1080));
     origin_view(&mut f);
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((400, 300)), "s", "S");
 
     arm_distant_flight(&mut f);
     let pointer = f.state().seat.get_pointer().unwrap();
@@ -683,11 +853,8 @@ fn a_grab_install_ends_the_camera_flight_on_every_output() {
     map_window(&mut f, id, "a", (400, 300));
     let window = window_by_app_id(&mut f, "a").unwrap();
     origin_view(&mut f);
-    f.state().map_window(
-        StageWindow::Client(window.clone()),
-        Point::from((400, 300)),
-        true,
-    );
+    f.state()
+        .map_window(StageWindow::Client(window.clone()), (400, 300), true);
     assert_eq!(
         f.state().active_output(),
         Some(out1),
@@ -733,7 +900,7 @@ fn edge_pan_still_drives_the_camera_under_a_live_move_grab() {
     let window = window_by_app_id(&mut f, "a").unwrap();
     origin_view(&mut f);
     f.state()
-        .map_window(StageWindow::Client(window), Point::from((400, 300)), true);
+        .map_window(StageWindow::Client(window), (400, 300), true);
 
     assert!(
         f.state()
@@ -779,11 +946,8 @@ fn a_wheel_zoom_during_an_edge_pan_drag_lets_both_carry_on() {
     map_window(&mut f, id, "a", (400, 300));
     let window = window_by_app_id(&mut f, "a").unwrap();
     origin_view(&mut f);
-    f.state().map_window(
-        StageWindow::Client(window.clone()),
-        Point::from((400, 300)),
-        true,
-    );
+    f.state()
+        .map_window(StageWindow::Client(window.clone()), (400, 300), true);
 
     let mouse = FakeDevice::mouse();
     key_press(&mut f, KEY_LEFTMETA);
@@ -1100,7 +1264,7 @@ fn a_camera_flight_armed_after_a_move_grab_still_carries_the_window() {
     );
     motion(&mut f, grab_at);
     assert_eq!(
-        f.state().stage.position_of(&element),
+        f.state().stage.position_of_i32(&element),
         Some(Point::from((400, 300))),
         "precondition: the grab itself moved nothing"
     );
@@ -1115,7 +1279,7 @@ fn a_camera_flight_armed_after_a_move_grab_still_carries_the_window() {
         travelled > 100.0,
         "precondition: the flight moved the camera a long way, not a hair"
     );
-    let position = f.state().stage.position_of(&element).unwrap();
+    let position = f.state().stage.position_of_i32(&element).unwrap();
     assert!(
         (position.x as f64 - (400.0 + travelled)).abs() <= 1.0,
         "the held window rode the camera to {travelled}, landing at {position:?}"
@@ -1595,11 +1759,8 @@ fn fullscreen_mid_pan_grab_freezes_the_camera_and_release_banks_no_fling() {
         os.camera = Point::from((120.3, 45.7));
         os.zoom = 1.0;
     });
-    f.state().map_window(
-        StageWindow::Client(window.clone()),
-        Point::from((3000, 3000)),
-        true,
-    );
+    f.state()
+        .map_window(StageWindow::Client(window.clone()), (3000, 3000), true);
     let pre_fullscreen_camera = f.state().camera();
 
     let device = FakeDevice::mouse();
@@ -1679,11 +1840,8 @@ fn a_live_pan_grabs_pointer_does_not_drift_once_fullscreen_locks_the_camera() {
     map_window(&mut f, id, "fs", (800, 600));
     let window = window_by_app_id(&mut f, "fs").unwrap();
     origin_view(&mut f);
-    f.state().map_window(
-        StageWindow::Client(window.clone()),
-        Point::from((3000, 3000)),
-        true,
-    );
+    f.state()
+        .map_window(StageWindow::Client(window.clone()), (3000, 3000), true);
 
     let device = FakeDevice::mouse();
     pointer_to(&mut f, &device, Point::from((500.0, 500.0)));
@@ -1745,7 +1903,7 @@ fn panning_output_b_still_works_while_output_a_is_fullscreen() {
         .seat
         .get_pointer()
         .unwrap()
-        .with_grab(|_, g| g.downcast_ref::<PanGrab>().map(|p| p.output.clone()))
+        .with_grab(|_, g| g.downcast_ref::<PanGrab>().map(|p| p.pan.output.clone()))
         .flatten();
     assert_eq!(
         grab_output,
@@ -1783,11 +1941,8 @@ fn a_touch_pan_in_flight_goes_inert_once_fullscreen_locks_the_camera() {
     map_window(&mut f, id, "fs", (800, 600));
     let window = window_by_app_id(&mut f, "fs").unwrap();
     origin_view(&mut f);
-    f.state().map_window(
-        StageWindow::Client(window.clone()),
-        Point::from((3000, 3000)),
-        true,
-    );
+    f.state()
+        .map_window(StageWindow::Client(window.clone()), (3000, 3000), true);
 
     touch_down(&mut f, Point::from((500.0, 500.0)), 0);
     // Clears the dead zone; the recognizer only baselines here, no pan yet.
@@ -1834,13 +1989,12 @@ fn a_touch_pinch_in_flight_goes_inert_once_fullscreen_locks_the_zoom() {
     map_window(&mut f, id, "fs", (800, 600));
     let window = window_by_app_id(&mut f, "fs").unwrap();
     origin_view(&mut f);
-    f.state().map_window(
-        StageWindow::Client(window.clone()),
-        Point::from((3000, 3000)),
-        true,
-    );
+    f.state()
+        .map_window(StageWindow::Client(window.clone()), (3000, 3000), true);
 
-    // A pinch-IN (fingers converging).
+    // A pinch-IN (fingers converging): the default `max` is 1.0 (the canvas's
+    // "actual pixels"), so a spreading pinch from zoom 1.0 clamps away to
+    // nothing — only a contraction can show a real, observable zoom change here.
     touch_down(&mut f, Point::from((300.0, 500.0)), 0);
     touch_down(&mut f, Point::from((900.0, 500.0)), 1);
     // A real pinch, still pre-fullscreen — proves the rig actually drives the
@@ -1944,7 +2098,7 @@ fn arming_a_zoom_target_on_a_fullscreen_output_gets_cleared_not_ignored() {
     f.state().enter_fullscreen(&window, Some(output.clone()));
 
     // `zoom_to_anchored` arms targets without consulting fullscreen; only the
-    // eventual camera/zoom write is guarded.
+    // eventual camera/zoom write is guarded. Zooming out since the default `max` is 1.0.
     f.state().zoom_to_anchored(0.5);
     assert!(
         f.state().zoom_target().is_some(),
@@ -1981,11 +2135,8 @@ fn a_fit_released_by_the_window_tick_moves_the_camera_in_that_same_tick() {
     let surface = map_window(&mut f, id, "a", (400, 300));
     let window = window_by_app_id(&mut f, "a").unwrap();
     origin_view(&mut f);
-    f.state().map_window(
-        StageWindow::Client(window.clone()),
-        Point::from((1500, 800)),
-        false,
-    );
+    f.state()
+        .map_window(StageWindow::Client(window.clone()), (1500, 800), false);
     tick_until_settled(&mut f);
     origin_view(&mut f);
 
@@ -2205,7 +2356,7 @@ fn window_drag_edge_pan_moves_the_camera_by_the_ramp_value_in_speed_units() {
     let window = window_by_app_id(&mut f, "a").unwrap();
     origin_view(&mut f);
     f.state()
-        .map_window(StageWindow::Client(window), Point::from((400, 300)), true);
+        .map_window(StageWindow::Client(window), (400, 300), true);
     assert!(
         f.state()
             .try_start_gesture_move(Point::from((600.0, 450.0)), false)
@@ -2239,7 +2390,7 @@ fn window_drag_held_in_the_left_edge_zone() -> Fixture {
     let window = window_by_app_id(&mut f, "a").unwrap();
     origin_view(&mut f);
     f.state()
-        .map_window(StageWindow::Client(window), Point::from((400, 300)), true);
+        .map_window(StageWindow::Client(window), (400, 300), true);
     assert!(
         f.state()
             .try_start_gesture_move(Point::from((600.0, 450.0)), false)
@@ -2258,7 +2409,7 @@ fn touch_drag_held_in_the_left_edge_zone() -> Fixture {
     let window = window_by_app_id(&mut f, "a").unwrap();
     origin_view(&mut f);
     f.state()
-        .map_window(StageWindow::Client(window), Point::from((400, 300)), true);
+        .map_window(StageWindow::Client(window), (400, 300), true);
 
     let slot = smithay::backend::input::TouchSlot::from(Some(0));
     let at = Point::from((600.0, 450.0));
@@ -2279,7 +2430,7 @@ fn touch_drag_held_in_the_left_edge_zone() -> Fixture {
         &smithay::input::touch::MotionEvent {
             slot,
             location: Point::from((50.0, 500.0)),
-            time: 0,
+            time: InputTime::from_millis(0),
         },
     );
     f
@@ -2500,6 +2651,62 @@ fn a_reload_turning_cursor_pan_off_leaves_a_window_drags_pan_running() {
     assert!(camera_x_travel(&mut f, &[TICK]) < 0.0);
 }
 
+/// Camera x travel over one frame of the shared tick at a fixed `TICK`, the
+/// cursor pan re-armed first from where the cursor rests.
+fn resting_cursor_frame(f: &mut Fixture) -> f64 {
+    let before = f.state().camera().x;
+    f.state().refresh_cursor_edge_pan();
+    f.state().tick_viewports(TICK);
+    f.state().camera().x - before
+}
+
+/// A pan key's flight under a bare cursor resting in the edge zone: the two
+/// add up. A target the edge-pan left behind would pull each step back, and
+/// the view would stall a few px past it.
+#[test]
+fn a_pan_key_flight_under_a_resting_cursor_pans_on_and_lands_shifted() {
+    const FRAMES: usize = 60;
+    let mut alone = bare_cursor_resting_at_the_left_edge(CURSOR_PAN_ON);
+    let edge_pan: f64 = (0..FRAMES).map(|_| resting_cursor_frame(&mut alone)).sum();
+
+    let mut f = bare_cursor_resting_at_the_left_edge(CURSOR_PAN_ON);
+    f.state()
+        .execute_action(&Action::PanViewport(Direction::Left));
+    let target = f
+        .state()
+        .camera_target()
+        .expect("precondition: the pan key flies");
+    assert!(
+        zoom_anchor(&mut f).is_none(),
+        "precondition: a flight with a target and no anchor"
+    );
+
+    for frame in 0..FRAMES {
+        let travel = resting_cursor_frame(&mut f);
+        assert!(
+            travel <= -1.0,
+            "frame {frame}: the camera moves a whole px: {travel}"
+        );
+    }
+    pointer_to_screen(&mut f, &FakeDevice::mouse(), Point::from((960.0, 500.0)));
+    assert!(
+        { output_state(&f.state().active_output().unwrap()).edge_pan_velocity }.is_none(),
+        "precondition: the cursor left the zone"
+    );
+    settle(&mut f);
+
+    assert!(
+        approx(
+            f.state().camera(),
+            target + Point::from((edge_pan, 0.0)),
+            1e-6
+        ),
+        "the flight lands shifted by the edge-pan: {:?}, wanted {:?} moved by {edge_pan}",
+        f.state().camera(),
+        target
+    );
+}
+
 fn bare_cursor_at_the_edge_with_a_button_held() -> Fixture {
     let mut f = bare_cursor_resting_at_the_left_edge(CURSOR_PAN_ON);
     press(&mut f, &FakeDevice::mouse(), BTN_LEFT);
@@ -2634,11 +2841,8 @@ fn a_pinned_window_move_in_the_zone_stops_a_bare_cursor_pan() {
     map_window(&mut f, id, "pin", (400, 300));
     let window = window_by_app_id(&mut f, "pin").unwrap();
     origin_view(&mut f);
-    f.state().map_window(
-        StageWindow::Client(window.clone()),
-        Point::from((0, 300)),
-        true,
-    );
+    f.state()
+        .map_window(StageWindow::Client(window.clone()), (0, 300), true);
     f.state().pin_window(&window).unwrap();
     motion(&mut f, Point::from((50.0, 450.0)));
     assert!(

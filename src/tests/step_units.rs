@@ -16,7 +16,8 @@ use crate::state::{StageWindow, output_state};
 use driftwm::config::{Action, Direction};
 
 /// Park the viewport at the origin at `zoom` with nothing in flight, so the
-/// landing zoom is `zoom` rather than the `Some(1.0)` a map leaves behind.
+/// landing zoom is `zoom` rather than the `Some(1.0)` a map leaves behind. A
+/// zoom above 1 is reachable only this way: input clamps to the default `max` of 1.
 fn park_view(f: &mut Fixture, zoom: f64) {
     f.state().with_output_state(|os| {
         os.camera = Point::from((0.0, 0.0));
@@ -45,7 +46,7 @@ fn window_at(
     let surface = map_window(f, id, "a", size);
     let window = window_by_app_id(f, "a").unwrap();
     f.state()
-        .map_window(StageWindow::Client(window.clone()), Point::from(loc), true);
+        .map_window(StageWindow::Client(window.clone()), loc, true);
     (window, surface)
 }
 

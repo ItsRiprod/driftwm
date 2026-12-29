@@ -21,11 +21,8 @@ fn cursor_on(f: &mut Fixture, output: &Output) -> Point<f64, Logical> {
 fn window_at_origin_view(f: &mut Fixture, id: ClientId) -> Window {
     map_window(f, id, "app", (400, 300));
     let window = window_by_app_id(f, "app").unwrap();
-    f.state().map_window(
-        StageWindow::Client(window.clone()),
-        Point::from((200, 100)),
-        false,
-    );
+    f.state()
+        .map_window(StageWindow::Client(window.clone()), (200, 100), false);
     f.state().with_output_state(|os| {
         os.camera = Point::from((0.0, 0.0));
         os.camera_target = None;

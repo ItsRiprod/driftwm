@@ -295,8 +295,8 @@ impl Generator {
 
     fn render(mut self) -> String {
         let contexts = self.choices_in_rejection(
-            "dl.bind(\"ALT + mouse:left\", dl.dsp.zoom(), { on = \"zz_probe\" })",
-            |on| format!("dl.bind(\"ALT + mouse:left\", dl.dsp.zoom(), {{ on = {on} }})"),
+            "dl.bind(\"ALT + mouse:left\", dl.dsp.pan_viewport(), { on = \"zz_probe\" })",
+            |on| format!("dl.bind(\"ALT + mouse:left\", dl.dsp.pan_viewport(), {{ on = {on} }})"),
         );
         let events = self.choices_in_rejection("dl.on(\"zz_probe\", function() end)", |event| {
             format!("dl.on({event}, function() end)")
@@ -382,11 +382,13 @@ impl Generator {
         let accepted = |marker: &str, touch: &str| -> Vec<String> {
             let found: Vec<String> = rows(REFERENCE, marker)
                 .into_iter()
-                .flat_map(|(head, _)| gesture_names(&head))
+                .flat_map(|(head, desc)| gesture_names(&head, &desc))
                 .filter(|name| {
                     actions.iter().any(|action| {
                         self.probe.clean(&format!(
-                            "dl.gesture({{ fingers = 3, direction = {}, action = dl.dsp.{action}{touch} }})",
+                            "dl.unbind({{ fingers = 3, direction = \"swipe\"{touch} }})\n\
+                             dl.unbind({{ fingers = 3, direction = \"pinch\"{touch} }})\n\
+                             dl.gesture({{ fingers = 3, direction = {}, action = dl.dsp.{action}{touch} }})",
                             lua_string(name)
                         ))
                     })
@@ -396,8 +398,8 @@ impl Generator {
             dedup(found)
         };
         (
-            accepted("Gesture types", ""),
-            accepted("Touch gesture types", ", touch = true"),
+            accepted("Gesture types (2", ""),
+            accepted("Gesture types (1", ", touch = true"),
         )
     }
 
@@ -428,7 +430,10 @@ impl Generator {
     fn dispatchers(&mut self, directions: &[String]) -> String {
         let mut catalog: Vec<(String, Vec<String>, String)> = Vec::new();
         for (marker, label) in [
-            ("Actions:", ""),
+            ("Program actions:", ""),
+            ("Window actions:", ""),
+            ("View actions:", ""),
+            ("Other actions:", ""),
             ("Mouse actions:", "Mouse: "),
             ("Continuous actions", "Gesture: "),
         ] {
@@ -465,12 +470,24 @@ impl Generator {
                 || ACTION_NAMES
                     .iter()
                     .any(|(n, sample)| n == name && sample.split_whitespace().count() > 1);
+            let placeholder = |arg: &str| {
+                arg.strip_prefix('<')
+                    .and_then(|a| a.strip_suffix('>'))
+                    .map(str::to_string)
+            };
+            let count = rows.iter().find_map(|(_, args, _)| match args.as_slice() {
+                [mode, count] if placeholder(mode).is_none() => placeholder(count),
+                _ => None,
+            });
+            let (sample, count) = match count {
+                Some(count) => (", 300", format!(", {count}: integer")),
+                None => ("", String::new()),
+            };
             let param = rows
                 .iter()
-                .flat_map(|(_, args, _)| args)
-                .find_map(|arg| arg.strip_prefix('<').and_then(|a| a.strip_suffix('>')))
-                .unwrap_or("arg")
-                .to_string();
+                .filter_map(|(_, args, _)| args.first())
+                .find_map(|arg| placeholder(arg))
+                .unwrap_or("arg".into());
             let literals = rows
                 .iter()
                 .flat_map(|(_, args, _)| args.iter().flat_map(|arg| arg.split('|')))
@@ -481,7 +498,7 @@ impl Generator {
                 .chain(described)
                 .collect();
             candidates.retain(|c| !c.starts_with('<'));
-            let takes = |arg: &str| self.binds(&format!("{lua}({arg})"));
+            let takes = |arg: &str| self.binds(&format!("{lua}({arg}{sample})"));
             let open = documented && takes(&lua_string(BOGUS));
             let integer = documented && (takes("0") || takes("2"));
             let mut ty: Vec<String> = Vec::new();
@@ -511,12 +528,16 @@ impl Generator {
             let params = if ty.is_empty() {
                 String::new()
             } else {
-                format!("{param}{}: {}", if bare { "?" } else { "" }, ty.join("|"))
+                format!(
+                    "{param}{}: {}{count}",
+                    if bare { "?" } else { "" },
+                    ty.join("|")
+                )
             };
             let doc = rows
                 .iter()
                 .map(|(_, args, desc)| match args.as_slice() {
-                    [arg] if !arg.starts_with('<') => format!("{arg}: {desc}"),
+                    [arg, ..] if !arg.starts_with('<') => format!("{arg}: {desc}"),
                     _ => desc.clone(),
                 })
                 .collect::<Vec<_>>()
@@ -930,17 +951,20 @@ fn rows(text: &str, marker: &str) -> Vec<(String, String)> {
     found
 }
 
-fn gesture_names(head: &str) -> Vec<String> {
-    let first = head.split_whitespace().next().unwrap_or_default();
-    let Some((_, name)) = first.split_once("-finger-") else {
+fn gesture_names(head: &str, desc: &str) -> Vec<String> {
+    let Some((_, name)) = head.split_once("-finger-") else {
         return Vec::new();
     };
-    let mut parts = name.split('/');
-    let base = parts.next().unwrap_or_default().to_string();
-    let prefix = base.rsplit_once('-').map(|(p, _)| p.to_string());
-    let mut names = vec![base];
-    if let Some(prefix) = prefix {
-        names.extend(parts.map(|part| format!("{prefix}-{part}")));
+    let mut names = vec![name.to_string()];
+    if let (Some((prefix, _)), Some((endings, _))) =
+        (name.rsplit_once('-'), desc.split_once(" at the end"))
+    {
+        names.extend(
+            endings
+                .split_whitespace()
+                .filter_map(|word| word.strip_prefix('-'))
+                .map(|ending| format!("{prefix}-{}", ending.trim_end_matches(','))),
+        );
     }
     names
 }

@@ -10,10 +10,7 @@ use smithay::{
         PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy, Window,
         find_popup_root_surface, get_popup_toplevel_coords, layer_map_for_output,
     },
-    input::{
-        pointer::{CursorIcon, CursorImageStatus, Focus, GrabStartData},
-        tablet::tool::TabletToolHandle,
-    },
+    input::pointer::{CursorIcon, CursorImageStatus, Focus, GrabStartData},
     output::Output,
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
@@ -51,19 +48,21 @@ impl XdgShellHandler for DriftWm {
             .map(|geo| {
                 let cam = self.camera();
                 let z = self.zoom();
-                (
-                    (cam.x + geo.size.w as f64 / (2.0 * z)) as i32,
-                    (cam.y + geo.size.h as f64 / (2.0 * z)) as i32,
-                )
+                driftwm::canvas::CanvasLoc::truncated(Point::from((
+                    cam.x + geo.size.w as f64 / (2.0 * z),
+                    cam.y + geo.size.h as f64 / (2.0 * z),
+                )))
             })
-            .unwrap_or((0, 0));
+            .unwrap_or_else(|| driftwm::canvas::CanvasLoc::rounded(self.config.home));
 
         // Snapshot the focus anchor so `auto_placement_pos` can anchor a new
         // window beside it once mapping steals focus; see `focused_anchor_element`.
         // Read before `map_window`: a focus intent still naming this wl_surface,
         // left by a toplevel that died on it, would then resolve to the new
         // window itself.
-        let anchor = self.focused_anchor_element();
+        let anchor = self
+            .focused_anchor_element()
+            .map(|a| self.placement_anchor(a));
 
         // Initial configure is deferred to the first commit, whose placement
         // pass (`place_if_pending`) sends it, so rule-resolved state (size,
@@ -71,7 +70,7 @@ impl XdgShellHandler for DriftWm {
         // Sending one here would produce a configure with unresolved state,
         // and a second on first commit — SDL2/SCTK clients have historically
         // desynced on back-to-back initial configures.
-        self.map_window(window.clone(), pos.into(), false);
+        self.map_window(window.clone(), pos, false);
         self.raise_window(&window, false);
         self.enforce_below_windows();
         // A new live window must land in the durable session: the debounced
@@ -96,6 +95,11 @@ impl XdgShellHandler for DriftWm {
         if let Err(err) = self.popups.track_popup(popup) {
             tracing::warn!("error tracking popup: {err}");
         }
+    }
+
+    fn popup_destroyed(&mut self, surface: PopupSurface) {
+        // A toolkit can hide a popover this way and show its surface again.
+        crate::state::end_popup_membership(surface.wl_surface(), self.space.outputs());
     }
 
     fn grab(&mut self, surface: PopupSurface, _seat: wl_seat::WlSeat, serial: Serial) {
@@ -278,9 +282,9 @@ impl XdgShellHandler for DriftWm {
         // the stand-in at the pre-fullscreen rect, not the fullscreen-sized
         // buffer parked at the camera origin.
         let fullscreen_restore_rect = fs_output.as_ref().and_then(|output| {
-            self.stage
-                .fullscreen_on(&output.name())
-                .map(|entry| Rectangle::new(entry.saved_location, entry.saved_size))
+            self.stage.fullscreen_on(&output.name()).map(|entry| {
+                driftwm::canvas::CanvasRect::new(entry.saved_location, entry.saved_size)
+            })
         });
         // Also captured before the teardown: the close fade is placed in screen
         // space and has to start where the picture was drawn, which for a window
@@ -298,6 +302,18 @@ impl XdgShellHandler for DriftWm {
         // Belt and suspenders: a dead window whose surface no longer resolves
         // can't match above; sweep any fullscreen entry it left behind.
         self.reap_dead_fullscreen();
+
+        // A young window that adopted a stand-in's slot gives it back, in place
+        // of the conversion below; a fullscreen one does not.
+        if let Some(window) = &window
+            && fs_output.is_none()
+            && self.give_back_slot(window, &wl_surface)
+        {
+            self.cleanup_surface_state(&wl_surface);
+            self.forget_young_window(&wl_surface);
+            self.forget_front_window(&wl_surface);
+            return;
+        }
 
         // A live suspend mark, or an eligible client-initiated close under
         // `suspend_on_close`, converts the window into a compositor-drawn
@@ -338,10 +354,27 @@ impl XdgShellHandler for DriftWm {
             }
             self.convert_to_suspended(window, &wl_surface, conv);
             self.cleanup_surface_state(&wl_surface);
+            self.forget_young_window(&wl_surface);
+            self.forget_front_window(&wl_surface);
             return;
         }
 
         if let Some(ref window) = window {
+            // Flatten the dying window into a fade-out snapshot before it leaves
+            // the stage (fullscreen closes fade screen-space on the home output),
+            // and before focus moves on, so its ring keeps the colour it was
+            // drawn in. Skip when the surface is already dead — `destroyed`
+            // (which fires first on a client disconnect) then owns the snapshot,
+            // so this can't stack a second double-alpha fade for the same window.
+            if wl_surface.alive() {
+                self.snapshot_closing_window(
+                    window,
+                    &wl_surface,
+                    fs_output.as_ref(),
+                    fullscreen_centre,
+                    false,
+                );
+            }
             self.tile_closing(window, fs_output.is_some());
             // Pick a window to follow when the destroyed one was focused.
             // Priority: explicit parent (xdg_toplevel.set_parent), then the
@@ -398,7 +431,22 @@ impl XdgShellHandler for DriftWm {
                 self.window_focus,
                 Some(crate::state::FocusIntent::Suspended(_))
             );
-            if !focus_is_suspended
+            if let Some(place) = self.visible_place_behind(window) {
+                // A front window hands its focus to what it stood in front of
+                // and leaves the camera alone.
+                let has_focus = self
+                    .window_focus_surface()
+                    .is_some_and(|t| focus_belongs_to_toplevel(&t.0, &wl_surface));
+                if has_focus {
+                    let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                    match place {
+                        StageWindow::Client(target) => self.raise_and_focus(&target, serial),
+                        StageWindow::Suspended(s) => self.set_suspended_focus(s.id, serial),
+                    }
+                    // As in `navigate_to_window_on`.
+                    self.hover_follows_camera = false;
+                }
+            } else if !focus_is_suspended
                 && (focus_on_this_toplevel || was_last_focused || no_keyboard_focus)
             {
                 if let Some(target) = follow {
@@ -445,8 +493,8 @@ impl XdgShellHandler for DriftWm {
                                 let loc = self.stage.position_of(window).unwrap_or_default();
                                 let size = window.geometry().size;
                                 Point::from((
-                                    loc.x as f64 + size.w as f64 / 2.0,
-                                    loc.y as f64 + size.h as f64 / 2.0,
+                                    loc.x() + size.w as f64 / 2.0,
+                                    loc.y() + size.h as f64 / 2.0,
                                 ))
                             });
                             self.nearest_visible_window_on(from, out, Some(window))
@@ -463,20 +511,6 @@ impl XdgShellHandler for DriftWm {
                     }
                 }
             }
-            // Flatten the dying window into a fade-out snapshot before it leaves
-            // the stage (fullscreen closes fade screen-space on the home output).
-            // Skip when the surface is already dead — `destroyed` (which fires
-            // first on a client disconnect) then owns the snapshot, so this
-            // can't stack a second double-alpha fade for the same window.
-            if wl_surface.alive() {
-                self.snapshot_closing_window(
-                    window,
-                    &wl_surface,
-                    fs_output.as_ref(),
-                    fullscreen_centre,
-                    false,
-                );
-            }
             self.unmap_window(window);
             // The window left the stage; the durable record must follow, or a
             // stale flush could re-save a window the user closed minutes ago.
@@ -486,6 +520,8 @@ impl XdgShellHandler for DriftWm {
         // window's snap rect from stable_snap_rects (and, on a cache miss, live
         // geometry reading its decorations/pinned entries), so clear last.
         self.cleanup_surface_state(&wl_surface);
+        self.forget_young_window(&wl_surface);
+        self.forget_front_window(&wl_surface);
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, serial: Serial) {
@@ -501,40 +537,23 @@ impl XdgShellHandler for DriftWm {
         // not its cluster neighbors. Clients don't know about clusters, so
         // always single-window.
         let pointer = self.seat.get_pointer().unwrap();
-        let pen = self.pointer_pen_tool();
-        if let Some(start_data) = check_grab(&pointer, pen.as_ref(), &wl_surface, serial) {
+        if let Some(start_data) = check_grab(&pointer, &wl_surface) {
             if pointer_moves_or_resizes(&pointer) {
                 return;
             }
-            // Pinned windows move in screen space. A canvas grab would only
-            // shuffle the loc-synced canvas position while the window keeps
-            // rendering at its fixed `screen_pos` — i.e. the drag would do nothing.
-            if self.stage.is_pinned(&window) {
-                self.start_pinned_move(
-                    &pointer,
-                    &window,
-                    start_data.location,
-                    start_data.button,
-                    serial,
-                );
-                return;
-            }
-            let Some(initial_window_location) = self.stage.position_of(&window) else {
+            // A pinned move starts focus-less, as from the compositor's own chrome.
+            let start = if self.stage.is_pinned(&window) {
+                GrabStartData {
+                    focus: None,
+                    ..start_data
+                }
+            } else {
+                start_data
+            };
+            let window = StageWindow::Client(window);
+            let Some(grab) = self.begin_move(&window, start, self.active_output(), false) else {
                 return;
             };
-            let Some(output) = self.active_output() else {
-                return;
-            };
-            // Moving re-anchors the window, invalidating any fill restore point.
-            self.stage.clear_fill(&window);
-            self.arm_interactive_move(&window);
-            let grab = MoveGrab::new(
-                start_data,
-                window,
-                initial_window_location,
-                output,
-                Vec::new(),
-            );
             pointer.set_grab(self, grab, serial, Focus::Clear);
             return;
         }
@@ -552,31 +571,15 @@ impl XdgShellHandler for DriftWm {
             {
                 return;
             }
-            // Stop any camera coast before building the grab — the offset
-            // converts the down-time canvas point with the live camera, so a
-            // coast between down and this request would skew it.
-            if self.stage.is_pinned(&window) {
-                self.cancel_animations();
-                let Some(grab) = self.build_touch_pinned_move_grab(&window, touch_start, 1) else {
-                    return;
-                };
-                // Revoke the client's in-flight touch sequence (see the canvas branch below).
-                self.cancel_unframed_touch();
-                self.arm_interactive_move(&window);
-                touch.set_grab(self, grab, serial);
-                return;
-            }
-            let Some(initial_window_location) = self.stage.position_of(&window) else {
-                return;
-            };
             // The finger's own panel: other input can move the focused output
             // between the touch-down and this request.
-            let Some(output) = self
+            let output = self
                 .touch_state
                 .output_of_seat_slot(touch_start.slot)
                 .cloned()
-                .or_else(|| self.active_output())
-            else {
+                .or_else(|| self.active_output());
+            let window = StageWindow::Client(window);
+            let Some(grab) = self.begin_touch_move(&window, touch_start, output, 1, false) else {
                 return;
             };
             // The finger's `down` was forwarded to the client (Forward mode), and
@@ -585,17 +588,6 @@ impl XdgShellHandler for DriftWm {
             // takes over the drag. What a frame already settled stays with the
             // client (`dev/docs/todo.md`).
             self.cancel_unframed_touch();
-            // Moving re-anchors the window, invalidating any fill restore point.
-            self.stage.clear_fill(&window);
-            self.arm_interactive_move(&window);
-            let grab = MoveGrab::new_touch(
-                touch_start,
-                window,
-                initial_window_location,
-                output,
-                1,
-                Vec::new(),
-            );
             touch.set_grab(self, grab, serial);
         }
     }
@@ -616,8 +608,7 @@ impl XdgShellHandler for DriftWm {
         };
 
         let pointer = self.seat.get_pointer().unwrap();
-        let pen = self.pointer_pen_tool();
-        let Some(start_data) = check_grab(&pointer, pen.as_ref(), &wl_surface, serial) else {
+        let Some(start_data) = check_grab(&pointer, &wl_surface) else {
             return;
         };
         if pointer_moves_or_resizes(&pointer) {
@@ -685,27 +676,12 @@ impl XdgShellHandler for DriftWm {
 /// Validate that the pointer has an active grab starting on the given surface.
 /// Returns the `GrabStartData` if the button click that started the grab
 /// originated on this surface (preventing a client from stealing another's grab).
-///
-/// A pen's press grabs the pointer with no focus when the client under it
-/// takes the tool, so the pen's own grab vouches instead, matched on the
-/// `serial` its tip carried. The pointer grab must hold that serial too,
-/// which only a press forwarded to the client gives it, not a binding's grab.
 fn check_grab(
     pointer: &smithay::input::pointer::PointerHandle<DriftWm>,
-    pen: Option<&TabletToolHandle<DriftWm>>,
     surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
-    serial: Serial,
 ) -> Option<GrabStartData<DriftWm>> {
     let start_data = pointer.grab_start_data()?;
-    let focus = match &start_data.focus {
-        Some((focus, _)) => focus.clone(),
-        None => {
-            pen.filter(|tool| tool.has_grab(serial) && pointer.has_grab(serial))?
-                .grab_start_data()?
-                .focus?
-                .0
-        }
-    };
+    let (focus, _) = start_data.focus.as_ref()?;
 
     // The button press must have been on this surface (or a child of it)
     if !focus.same_client_as(&surface.id()) {
@@ -812,21 +788,35 @@ impl DriftWm {
     }
 
     /// Canvas region currently shown by the output that displays a parent
-    /// centered at `center`. `None` when there are no outputs at all: nothing
-    /// to constrain against, so callers leave the popup's geometry alone.
+    /// centered at `center`, relative to the parent's `origin`. `None` when
+    /// there are no outputs at all: nothing to constrain against, so callers
+    /// leave the popup's geometry alone.
+    ///
+    /// Not the culling rect: its margin past the right and bottom edges would
+    /// let a popup end off screen. The origin is the camera rounded as outputs
+    /// are synced; the size counts only canvas pixels wholly inside the view.
     fn parent_visible_canvas_rect(
         &self,
         center: Point<f64, Logical>,
+        origin: driftwm::canvas::CanvasLoc,
     ) -> Option<Rectangle<i32, Logical>> {
         let output = self.output_showing_parent(center)?;
         let (camera, zoom) = {
             let os = output_state(&output);
             (os.camera, os.zoom)
         };
-        Some(driftwm::canvas::visible_canvas_rect(
-            camera.to_i32_round(),
-            output_logical_size(&output),
-            zoom,
+        let viewport = output_logical_size(&output);
+        let rel = Point::from((camera.x.round(), camera.y.round())) - origin.to_f64();
+        Some(Rectangle::new(
+            Point::from((
+                driftwm::canvas::rel_i32(rel.x),
+                driftwm::canvas::rel_i32(rel.y),
+            )),
+            (
+                (f64::from(viewport.w) / zoom).floor() as i32,
+                (f64::from(viewport.h) / zoom).floor() as i32,
+            )
+                .into(),
         ))
     }
 
@@ -861,21 +851,20 @@ impl DriftWm {
                 screen
             } else {
                 // Parent is an xdg window — target is the *visible canvas area* in
-                // window-relative coords. We must use visible_canvas_rect (not raw
-                // output_geo) because the screen is a (camera, zoom) viewport onto
-                // the canvas: when zoomed/panned, output_geo translated by window_loc
-                // describes a phantom screen far from the popup's anchor, and the
-                // positioner mis-flips the popup to "fit" it.
+                // window-relative coords, not the raw output_geo, because the screen
+                // is a (camera, zoom) viewport onto the canvas: when zoomed/panned,
+                // output_geo translated by window_loc describes a phantom screen far
+                // from the popup's anchor, and the positioner mis-flips the popup to
+                // "fit" it.
                 let window_loc = self.stage.position_of(window).unwrap_or_default();
                 let size = window.geometry().size;
                 let center = Point::from((
-                    window_loc.x as f64 + size.w as f64 / 2.0,
-                    window_loc.y as f64 + size.h as f64 / 2.0,
+                    window_loc.x() + size.w as f64 / 2.0,
+                    window_loc.y() + size.h as f64 / 2.0,
                 ));
-                let Some(mut visible) = self.parent_visible_canvas_rect(center) else {
+                let Some(visible) = self.parent_visible_canvas_rect(center, window_loc) else {
                     return;
                 };
-                visible.loc -= window_loc;
                 visible
             };
             target.loc -= get_popup_toplevel_coords(popup);
@@ -891,18 +880,17 @@ impl DriftWm {
             // scrolled off every viewport still resolves to the output showing it.
             // Uses bbox() rather than bbox_with_popups(): the latter would fold this
             // popup (and any open sibling) into the point deciding its own output.
-            let mut widget_bbox = cl.surface.bbox();
-            widget_bbox.loc += pos;
+            let mut widget_bbox = cl.surface.bbox().to_f64();
+            widget_bbox.loc += pos.to_f64();
             let center = Point::from((
-                widget_bbox.loc.x as f64 + widget_bbox.size.w as f64 / 2.0,
-                widget_bbox.loc.y as f64 + widget_bbox.size.h as f64 / 2.0,
+                widget_bbox.loc.x + widget_bbox.size.w / 2.0,
+                widget_bbox.loc.y + widget_bbox.size.h / 2.0,
             ));
-            // Constrain to the visible canvas area (accounts for zoom)
-            let Some(mut target) = self.parent_visible_canvas_rect(center) else {
+            // Constrain to the visible canvas area (accounts for zoom), in
+            // layer-surface-relative coordinates.
+            let Some(mut target) = self.parent_visible_canvas_rect(center, pos) else {
                 return;
             };
-            // Translate to layer-surface-relative coordinates
-            target.loc -= pos;
             target.loc -= get_popup_toplevel_coords(popup);
             target
         } else {

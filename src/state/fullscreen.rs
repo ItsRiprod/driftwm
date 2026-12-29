@@ -8,6 +8,8 @@ use smithay::{
 use super::window_animation::{AnimSpace, ContentPolicy, GeometryRole};
 use super::{DriftWm, FocusTarget, StageWindow};
 use crate::input::constraint::{deactivate_constraint, find_constraint};
+use crate::surface_tree::focus_belongs_to_toplevel;
+use driftwm::canvas::CanvasLoc;
 use driftwm::window_ext::WindowExt;
 
 impl DriftWm {
@@ -121,7 +123,7 @@ impl DriftWm {
 
         // This window is already fullscreen on a *different* output: tear that
         // down first, so `saved_size` below is captured from its windowed
-        // geometry (preferring the stored restore size) rather than the
+        // geometry (preferring the stored own size) rather than the
         // fullscreen viewport — same best-effort basis as the idempotent guard.
         if let Some(other) = window
             .wl_surface()
@@ -148,6 +150,7 @@ impl DriftWm {
             self.exit_fullscreen_on(&output);
         }
 
+        self.record_drawn_size(window);
         // The exit this supersedes can be the same-window cross-output one just
         // above, not only a prior fullscreen/fit/fill exit.
         self.drop_owed_recenter(window);
@@ -162,19 +165,17 @@ impl DriftWm {
         // Fit and fill membership both survive fullscreen, so the exit has to
         // hand the window back the rect the stage still believes it holds:
         // capture a size from the same era as the `saved_location` above, not
-        // the pre-fit/pre-fill `restore_size`, which would pair a stale size
-        // with a current position. Both read the size last *configured*, since
-        // both map to their new position without waiting for the ack: a
+        // the window's own size, which a fit leaves at the pre-fit size: a stale
+        // size with a current position. Both read the size last *configured*,
+        // since both map to their new position without waiting for the ack: a
         // fullscreen pressed into that gap still finds committed geometry at
         // the pre-fit/pre-fill size, at the fitted/filled position. Otherwise
-        // prefer the restore size over geometry to dodge Chromium's CSD shrink
+        // prefer the own size over geometry to dodge Chromium's CSD shrink
         // spiral.
         let saved_size = if self.stage.is_fill(window) || self.stage.is_fit(window) {
             super::configured_window_size(window)
         } else {
-            self.stage
-                .restore_size(window)
-                .unwrap_or_else(|| window.geometry().size)
+            self.own_size(window)
         };
 
         let (saved_camera, saved_zoom) = {
@@ -184,7 +185,7 @@ impl DriftWm {
 
         // A game that maps straight into fullscreen commits its first buffer at
         // a throwaway default before it learns it's fullscreen, and that size is
-        // frozen into the restore size (X11 clients via xwayland-satellite often map
+        // frozen into its own size (X11 clients via xwayland-satellite often map
         // 1x1 first). Restoring it verbatim on exit would shrink the window to
         // nothing, so a captured size below the client's min — or a floor, since
         // many clients declare none — falls back to a half-viewport default.
@@ -197,10 +198,11 @@ impl DriftWm {
                 (viewport_size.w / 2).max(cons.min.w),
                 (viewport_size.h / 2).max(cons.min.h),
             ));
-            let loc = Point::from((
-                (saved_camera.x + viewport_size.w as f64 / 2.0 / saved_zoom) as i32 - size.w / 2,
-                (saved_camera.y + viewport_size.h as f64 / 2.0 / saved_zoom) as i32 - size.h / 2,
-            ));
+            let loc = CanvasLoc::truncated(Point::from((
+                saved_camera.x + viewport_size.w as f64 / 2.0 / saved_zoom,
+                saved_camera.y + viewport_size.h as f64 / 2.0 / saved_zoom,
+            ))) - Point::from((size.w / 2, size.h / 2));
+            self.stage.set_drawn_size(window, None);
             (size, loc)
         } else {
             (saved_size, saved_location)
@@ -244,41 +246,34 @@ impl DriftWm {
         // output's state directly: `set_camera` refuses to move a fullscreen
         // output (the window is pinned to its camera-origin), and this output's
         // stage fullscreen entry is already set above.
-        let camera_i32 = super::output_state(&output).camera.to_i32_round();
-        super::output_state(&output).camera =
-            Point::from((camera_i32.x as f64, camera_i32.y as f64));
+        let park = CanvasLoc::rounded(super::output_state(&output).camera);
+        super::output_state(&output).camera = park.to_f64();
 
         // Place window at viewport origin and raise; activation already rode
         // the fullscreen configure staged above.
-        self.map_window(window.clone(), camera_i32, false);
+        self.map_window(window.clone(), park, false);
 
         // Grow from the pre-fullscreen visual rect, expressed in the now-locked
-        // viewport (camera = camera_i32, zoom 1). Entering fullscreen unpins, so
+        // viewport (camera = park, zoom 1). Entering fullscreen unpins, so
         // the entry is Canvas and chases the camera-origin target.
-        let (from_loc, from_size): (Point<i32, Logical>, Size<i32, Logical>) = if let Some(site) =
-            pre_pin_site.as_ref()
-        {
-            (
-                Point::from((
-                    camera_i32.x + site.screen_pos.x,
-                    camera_i32.y + site.screen_pos.y,
-                )),
-                Size::from((windowed_size.w.max(1), windowed_size.h.max(1))),
-            )
-        } else {
-            (
-                Point::from((
-                    camera_i32.x
-                        + ((saved_location.x as f64 - saved_camera.x) * saved_zoom).round() as i32,
-                    camera_i32.y
-                        + ((saved_location.y as f64 - saved_camera.y) * saved_zoom).round() as i32,
-                )),
-                Size::from((
-                    (windowed_size.w as f64 * saved_zoom).round().max(1.0) as i32,
-                    (windowed_size.h as f64 * saved_zoom).round().max(1.0) as i32,
-                )),
-            )
-        };
+        let (from_loc, from_size): (CanvasLoc, Size<i32, Logical>) =
+            if let Some(site) = pre_pin_site.as_ref() {
+                (
+                    park + site.screen_pos,
+                    Size::from((windowed_size.w.max(1), windowed_size.h.max(1))),
+                )
+            } else {
+                (
+                    park.moved_by(Point::from((
+                        ((saved_location.x() - saved_camera.x) * saved_zoom).round(),
+                        ((saved_location.y() - saved_camera.y) * saved_zoom).round(),
+                    ))),
+                    Size::from((
+                        (windowed_size.w as f64 * saved_zoom).round().max(1.0) as i32,
+                        (windowed_size.h as f64 * saved_zoom).round().max(1.0) as i32,
+                    )),
+                )
+            };
         self.begin_geometry_animation_seeded(
             window,
             Rectangle::new(from_loc.to_f64(), from_size.to_f64()),
@@ -291,7 +286,7 @@ impl DriftWm {
             // Where this chase lands, for a window fullscreened in the same
             // commit that mapped it: it fades in already fullscreen rather than
             // showing the placement rect it was never meant to have.
-            Some(camera_i32),
+            Some(park),
         );
 
         self.raise_window(window, false);
@@ -333,8 +328,8 @@ impl DriftWm {
                 && canvas_pos.y < saved_camera.y + viewport_size.h as f64 / saved_zoom;
             let new_pos = if in_saved_view {
                 Point::from((
-                    (canvas_pos.x - saved_camera.x) * saved_zoom + camera_i32.x as f64,
-                    (canvas_pos.y - saved_camera.y) * saved_zoom + camera_i32.y as f64,
+                    (canvas_pos.x - saved_camera.x) * saved_zoom + park.x(),
+                    (canvas_pos.y - saved_camera.y) * saved_zoom + park.y(),
                 ))
             } else {
                 canvas_pos
@@ -358,7 +353,7 @@ impl DriftWm {
             if let Some(old) = pointer.current_focus()
                 && let Some((constraining, _)) = find_constraint(&old.0, &pointer)
             {
-                deactivate_constraint(self, &constraining, &pointer);
+                deactivate_constraint(&constraining, &pointer);
             }
             // Surface origin, not the geometry origin the stage positions by:
             // smithay subtracts it to get surface-local coordinates.
@@ -371,12 +366,12 @@ impl DriftWm {
             // holding off the transient rect until then. Keep both.
             let origin =
                 crate::input::window_origin_for_surface(self, &wl_surface).unwrap_or_default();
-            let utime = crate::input::monotonic_usec();
+            let time = crate::input::monotonic_time();
             self.dispatch_compositor_pointer_motion(
                 Some((FocusTarget(wl_surface.into_owned()), origin)),
                 new_pos,
                 serial,
-                utime,
+                time,
             );
             pointer.frame(self);
             self.maybe_activate_pointer_constraint();
@@ -415,7 +410,7 @@ impl DriftWm {
         let parked_loc = self
             .stage
             .position_of(&entry.window)
-            .unwrap_or_else(|| parked_camera.to_i32_round());
+            .unwrap_or_else(|| CanvasLoc::rounded(parked_camera));
         let cur_screen: Option<(Point<f64, Logical>, Size<f64, Logical>)> =
             self.stage.id_of(&entry.window).map(|id| {
                 // The chase rect, never the drawn one: an open fade's shrink is
@@ -435,7 +430,12 @@ impl DriftWm {
 
         // Restore the window's position; the camera and zoom follow below.
         let bar = self.window_ssd_bar(&entry.window) as f64;
-        let target_center = super::visual_frame_center(entry.saved_location, entry.saved_size, bar);
+        // A fit or filled window keeps its corner, where the fit or fill placed
+        // it: a centre re-derived from a smaller committed size would shift it,
+        // and lose a fill its view.
+        let keeps_corner = self.stage.is_fill(&entry.window) || self.stage.is_fit(&entry.window);
+        let target_center = (!keeps_corner)
+            .then(|| super::visual_frame_center(entry.saved_location, entry.saved_size, bar));
         self.establish_exit_placement(
             &entry.window,
             entry.saved_location,
@@ -496,6 +496,54 @@ impl DriftWm {
         self.update_keyboard_focus(smithay::utils::SERIAL_COUNTER.next_serial());
     }
 
+    /// The output whose fullscreen hides `window`, a dialog, from view: its
+    /// parent's, or when no other output shows the parent, an ancestor's. Also
+    /// whether the keyboard intent is on the parent or an ancestor.
+    pub(crate) fn fullscreen_hiding_dialog(&self, window: &Window) -> Option<(Output, bool)> {
+        let chain = self.ancestors(window);
+        let parent = chain.first()?;
+        let fullscreen_of = |w: &Window| {
+            w.wl_surface()
+                .and_then(|s| self.find_fullscreen_output_for_surface(&s))
+        };
+        let shown_elsewhere = || {
+            self.space.outputs().any(|o| {
+                !self.is_output_fullscreen(o)
+                    && (self.window_intersects_viewport_on(parent, o)
+                        || self
+                            .stage
+                            .pin_of(parent)
+                            .is_some_and(|pin| pin.output == o.name()))
+            })
+        };
+        let output = fullscreen_of(parent).or_else(|| {
+            (!shown_elsewhere())
+                .then(|| chain.iter().find_map(fullscreen_of))
+                .flatten()
+        })?;
+        let intent = self.window_focus_surface();
+        let on_chain = chain.iter().any(|w| {
+            w.wl_surface()
+                .zip(intent)
+                .is_some_and(|(s, t)| focus_belongs_to_toplevel(&t.0, &s))
+        });
+        Some((output, on_chain))
+    }
+
+    /// End the fullscreen on `output` that hides a dialog. One that takes the
+    /// keyboard deactivates the fullscreen window first, so its exit configure
+    /// carries that too instead of a second configure behind it.
+    pub(crate) fn end_fullscreen_for_dialog(
+        &mut self,
+        output: &Output,
+        dialog_takes_keyboard: bool,
+    ) {
+        if dialog_takes_keyboard && let Some(window) = self.fullscreen_window_on(output) {
+            window.set_activated(false);
+        }
+        self.exit_fullscreen_on(output);
+    }
+
     /// Restore an output's camera/zoom after fullscreen ends. Drops any
     /// animation targets set while the camera was locked (e.g. an activation
     /// aimed at this output) — the per-tick fullscreen clear stops once the
@@ -523,7 +571,14 @@ impl DriftWm {
             let mut os = super::output_state(output);
             os.camera = camera;
             os.zoom = zoom;
+            // The view the fullscreen parked is back, at rest: the windows
+            // behind are told only what this zoom asks.
+            os.sharp_rest = driftwm::sharp_zoom::ZoomRest::seeded(zoom);
         }
+        // The seed's factor is the restored zoom's, which the fullscreen may
+        // have entered before any rest saw it. Redrawn as at a rest: not every
+        // exit comes with input or a request that asks for a frame.
+        self.recompute_canvas_density();
         // A coast's delta was measured against the parked viewport; carrying it
         // onto the restored one flings the camera off a throw the user never
         // made. This also drops the samples of a pan still in flight, so a
@@ -589,6 +644,40 @@ impl DriftWm {
             return;
         };
         fs.window.enter_fullscreen_configure(new_size);
+    }
+
+    /// Re-configure the output's lock surface (if any) to its new logical size:
+    /// it is sized once at creation, and a lock screen left at the old size
+    /// covers part of the output or reaches past it. smithay sends nothing when
+    /// the size is the one last configured.
+    pub fn resize_lock_surface_for_output(
+        &self,
+        output: &smithay::output::Output,
+        new_size: smithay::utils::Size<i32, smithay::utils::Logical>,
+    ) {
+        let Some(surface) = self.lock_surfaces.get(output) else {
+            return;
+        };
+        // A configure written into a destroyed role's state survives into the
+        // role the client takes on that surface next, whose own first configure
+        // then compares equal and is never sent.
+        let destroyed = smithay::wayland::compositor::with_states(surface.wl_surface(), |states| {
+            let marker = states.data_map.get::<crate::handlers::LockRoleMarker>();
+            let attributes = states
+                .data_map
+                .get::<smithay::wayland::session_lock::LockSurfaceData>();
+            // `new_surface` put both there before the surface entered the map.
+            marker
+                .unwrap()
+                .role_destroyed(&attributes.unwrap().lock().unwrap())
+        });
+        if destroyed {
+            return;
+        }
+        surface.with_pending_state(|state| {
+            state.size = Some((new_size.w as u32, new_size.h as u32).into());
+        });
+        surface.send_configure();
     }
 
     /// Sit a fullscreen window that committed smaller than its output in the

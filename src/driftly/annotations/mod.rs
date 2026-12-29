@@ -378,7 +378,7 @@ impl DriftWm {
     pub(crate) fn annotation_window(&self, id: u64) -> Option<(&StageWindow, Rect, f64)> {
         let element = self.stage.window_by_id(ElementId(id))?;
         let position = self.stage.position_of(element)?;
-        let (x, y) = (f64::from(position.x), f64::from(position.y));
+        let (x, y) = (position.x(), position.y());
         match element {
             StageWindow::Client(window) => {
                 if self.is_pinned(window) {
@@ -653,7 +653,6 @@ impl DriftWm {
             .is_some()
             || self.pinned_window_under(screen, canvas).is_some()
             || !matches!(self.pinned_decoration_under(screen), PinnedChrome::Miss)
-            || self.pinned_resize_margin_under(screen).is_some()
         {
             return false;
         }

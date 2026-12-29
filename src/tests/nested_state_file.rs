@@ -4,6 +4,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::time::Duration;
 
 use smithay::utils::Point;
@@ -28,14 +29,9 @@ fn lines_ready(stream: &mut UnixStream) -> usize {
     count
 }
 
-/// A fixture with one subscriber that has drained its acknowledgement and
-/// initial snapshot, so any line it reads next was pushed by a state change.
-fn subscribed_fixture(socket_dir: &TempDir) -> (Fixture, UnixStream) {
-    let mut f = Fixture::new();
-    f.add_output(1, (1920, 1080));
-    // The writer's camera baseline outlives the scenario by design.
-    f.skip_baseline_check();
-    let ipc = f.start_ipc(socket_dir.path());
+/// Connect a subscriber and drain its acknowledgement and initial snapshot, so
+/// any line it reads next was pushed afterwards.
+fn subscribe_and_drain(f: &mut Fixture, ipc: &Path) -> UnixStream {
     let mut subscriber = UnixStream::connect(ipc).expect("connect ipc socket");
     let mut line = serde_json::to_vec(&Request::Subscribe).unwrap();
     line.push(b'\n');
@@ -49,6 +45,18 @@ fn subscribed_fixture(socket_dir: &TempDir) -> (Fixture, UnixStream) {
         }
     }
     assert_eq!(drained, 2, "acknowledgement and initial snapshot");
+    subscriber
+}
+
+/// A fixture with one subscriber that has drained its acknowledgement and
+/// initial snapshot, so any line it reads next was pushed by a state change.
+fn subscribed_fixture(socket_dir: &TempDir) -> (Fixture, UnixStream) {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    // The writer's camera baseline outlives the scenario by design.
+    f.skip_baseline_check();
+    let ipc = f.start_ipc(socket_dir.path());
+    let subscriber = subscribe_and_drain(&mut f, &ipc);
     (f, subscriber)
 }
 
@@ -73,6 +81,65 @@ fn the_state_file_is_written_and_removed_in_the_directory_it_is_given() {
 
     f.state().remove_state_file();
     assert!(!state_dir.path().join("state").exists());
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_write_leaves_only_the_state_file_and_the_removal_leaves_nothing() {
+    let socket_dir = TempDir::new();
+    let state_dir = TempDir::new();
+    let (mut f, _subscriber) = subscribed_fixture(&socket_dir);
+    f.state().state_file.dir = Some(state_dir.path().to_path_buf());
+
+    change_state_and_write(&mut f);
+    assert_eq!(names_in(state_dir.path()), ["state"]);
+
+    // What an interrupted write of this process leaves behind.
+    std::fs::write(
+        state_dir
+            .path()
+            .join(format!("state.{}.tmp", std::process::id())),
+        "partial",
+    )
+    .unwrap();
+    f.state().remove_state_file();
+    assert!(names_in(state_dir.path()).is_empty());
+}
+
+#[test]
+fn another_instances_temp_file_is_neither_used_nor_deleted() {
+    let socket_dir = TempDir::new();
+    let state_dir = TempDir::new();
+    let (mut f, _subscriber) = subscribed_fixture(&socket_dir);
+    f.state().state_file.dir = Some(state_dir.path().to_path_buf());
+    let foreign = [
+        state_dir.path().join("state.tmp"),
+        state_dir.path().join("state.4000000000.tmp"),
+    ];
+    for path in &foreign {
+        std::fs::write(path, "half-written by someone else").unwrap();
+    }
+
+    change_state_and_write(&mut f);
+    let written = std::fs::read_to_string(state_dir.path().join("state")).unwrap();
+    assert!(written.contains("zoom="), "state file content: {written:?}");
+    f.state().remove_state_file();
+
+    for path in &foreign {
+        assert_eq!(
+            std::fs::read_to_string(path).as_deref().ok(),
+            Some("half-written by someone else"),
+            "{path:?}"
+        );
+    }
 }
 
 /// With nothing to write, the writer still records the change as written;
@@ -113,4 +180,24 @@ fn an_instance_with_no_state_directory_records_each_change_and_still_feeds_subsc
         Some(moved_to),
         "the writer must record the camera as written"
     );
+}
+
+/// A client that subscribes after the last broadcast, with nothing changed
+/// since, still gets the next broadcast: the repeat of an unchanged state is
+/// suppressed only between subscribers who already hold it.
+#[test]
+fn a_later_subscriber_gets_the_next_event_though_the_state_is_unchanged() {
+    let socket_dir = TempDir::new();
+    let (mut f, mut first) = subscribed_fixture(&socket_dir);
+    change_state_and_write(&mut f);
+    assert_eq!(
+        lines_ready(&mut first),
+        1,
+        "precondition: the change went out"
+    );
+
+    let mut second = subscribe_and_drain(&mut f, &socket_dir.path().join("ipc.sock"));
+    crate::ipc::broadcast_state_event(f.state());
+
+    assert_eq!(lines_ready(&mut second), 1);
 }

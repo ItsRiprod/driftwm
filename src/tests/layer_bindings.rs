@@ -9,7 +9,7 @@ use smithay::utils::{Logical, Point, Size};
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
-use crate::grabs::{NavigateGrab, PanGrab};
+use crate::grabs::{AdaptivePanGrab, NavigateGrab, PanGrab};
 use crate::state::StageWindow;
 
 use super::client::{ClientId, LayerConfigureProps};
@@ -17,7 +17,7 @@ use super::input_backend::{
     FakeDevice, key_press, key_release, pointer_to_screen, press, release, trackpad_scroll,
     wheel_notch_down,
 };
-use super::{Fixture, TICK, config, map_window, to_canvas, window_by_app_id};
+use super::{Fixture, PositionOfI32, TICK, config, map_window, to_canvas, window_by_app_id};
 
 /// evdev codes, the space `key_press` reports in. Super is the default
 /// `mod_key`.
@@ -131,7 +131,7 @@ fn window_under(f: &mut Fixture, screen: Point<f64, Logical>) -> smithay::deskto
         os.zoom_target = None;
     });
     let centre = to_canvas(f, screen);
-    let origin = Point::from((centre.x as i32 - 200, centre.y as i32 - 150));
+    let origin = (centre.x as i32 - 200, centre.y as i32 - 150);
     f.state()
         .map_window(StageWindow::Client(window.clone()), origin, false);
     window
@@ -381,7 +381,7 @@ fn an_on_window_binding_does_not_fire_over_a_bar_covering_a_window() {
         Some(window.clone()),
         "precondition: the hidden window is the focused one"
     );
-    let before = f.state().stage.position_of(&window).expect("staged");
+    let before = f.state().stage.position_of_i32(&window).expect("staged");
 
     key_press(&mut f, KEY_LEFTALT);
     press(&mut f, &FakeDevice::mouse(), BTN_LEFT);
@@ -398,7 +398,7 @@ fn an_on_window_binding_does_not_fire_over_a_bar_covering_a_window() {
     release(&mut f, &FakeDevice::mouse(), BTN_MIDDLE);
 
     assert_eq!(
-        f.state().stage.position_of(&window).expect("staged"),
+        f.state().stage.position_of_i32(&window).expect("staged"),
         before,
         "alt+left is an on-window binding, so it must not move the window under the bar"
     );
@@ -441,6 +441,40 @@ fn mod_ctrl_drag_over_a_layer_starts_focus_nearest() {
         assert!(
             navigating,
             "{layer:?}: mod+ctrl+left must start focus-nearest over a layer"
+        );
+        assert_eq!(
+            layer_buttons(&mut f, id),
+            Vec::new(),
+            "{layer:?}: the grab consumed the click, so the layer must see no button"
+        );
+    }
+}
+
+/// A mod+drag bound to adaptive-pan starts its grab over a layer too, and the
+/// grab owns the release.
+#[test]
+fn mod_drag_bound_to_adaptive_pan_over_a_layer_starts_its_grab() {
+    for layer in LAYERS {
+        let mut f = Fixture::with_config(config(
+            "[mouse.anywhere]\n\"mod+right\" = \"adaptive-pan center 0\"\n",
+        ));
+        let id = pointer_on_layer(&mut f, layer);
+
+        key_press(&mut f, KEY_LEFTMETA);
+        press(&mut f, &FakeDevice::mouse(), BTN_RIGHT);
+        let adaptive = f
+            .state()
+            .seat
+            .get_pointer()
+            .unwrap()
+            .with_grab(|_, g| g.is::<AdaptivePanGrab>())
+            .unwrap_or(false);
+        release(&mut f, &FakeDevice::mouse(), BTN_RIGHT);
+        key_release(&mut f, KEY_LEFTMETA);
+
+        assert!(
+            adaptive,
+            "{layer:?}: mod+right must start its adaptive drag over a layer"
         );
         assert_eq!(
             layer_buttons(&mut f, id),
@@ -524,7 +558,7 @@ fn a_bare_scroll_over_a_bar_covering_a_stand_in_reaches_the_bar() {
     let bar = f.add_client();
     map_layer(&mut f, bar, Layer::Top);
     let centre = to_canvas(&mut f, cursor_on(Layer::Top));
-    let origin = Point::from((centre.x as i32 - 200, centre.y as i32 - 150));
+    let origin = (centre.x as i32 - 200, centre.y as i32 - 150);
     let stand_in =
         f.state()
             .insert_suspended_for_test(1, origin, Size::from((400, 300)), "app", "App");

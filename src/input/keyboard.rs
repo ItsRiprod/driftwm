@@ -6,11 +6,11 @@ use smithay::{
         input::{Event, InputBackend, KeyState, KeyboardKeyEvent},
         session::Session,
     },
-    input::keyboard::{FilterResult, keysyms},
+    input::keyboard::{FilterResult, KeysymHandle, ModifiersState, keysyms},
     utils::SERIAL_COUNTER,
 };
 
-use driftwm::config::Modifiers;
+use driftwm::config::{Action, Modifiers};
 
 use crate::state::DriftWm;
 
@@ -33,9 +33,29 @@ impl DriftWm {
         self.tap.reset();
     }
 
+    /// The binding for this key press: the plain lookup, then the same chord on
+    /// the layout's Latin key when `layout_independent` is on.
+    fn key_binding(
+        &self,
+        modifiers: &ModifiersState,
+        handle: &KeysymHandle<'_>,
+    ) -> Option<&Action> {
+        let sym = handle.modified_sym();
+        self.config.lookup(modifiers, sym).or_else(|| {
+            if !self.config.layout_independent {
+                return None;
+            }
+            let raw_sym = handle.raw_latin_sym_or_raw_current_sym()?;
+            if raw_sym == sym {
+                return None;
+            }
+            self.config.lookup(modifiers, raw_sym)
+        })
+    }
+
     pub(super) fn on_keyboard<I: InputBackend>(&mut self, event: I::KeyboardKeyEvent) {
         let serial = SERIAL_COUNTER.next_serial();
-        let time = Event::time_msec(&event);
+        let time = Event::time(&event);
         let key_state = event.state();
         let keycode = event.key_code();
         let keycode_u32: u32 = keycode.into();
@@ -44,32 +64,87 @@ impl DriftWm {
         let seat = self.seat.clone();
         driftwm::protocols::virtual_keyboard::restore_seat_keymap(self, &seat);
 
-        // When session is locked, only allow VT switching — forward everything else
+        // While locked only the VT switch, `spawn-locked` bindings and
+        // `switch-layout`, as a tap or as a key binding, are acted on; every
+        // other key, bound or not, belongs to the lock surface.
         if self.session_lock.is_locked() {
             let keyboard = self.seat.get_keyboard().unwrap();
-            keyboard.input::<(), _>(
+            let mods_before = keyboard.modifier_state();
+            let intercepted = keyboard.input::<(), _>(
                 self,
                 keycode,
                 key_state,
                 serial,
                 time,
-                |state, _modifiers, handle| {
-                    if key_state == KeyState::Pressed {
-                        let raw = handle.modified_sym().raw();
-                        if (0x1008FE01..=0x1008FE0C).contains(&raw) {
-                            let vt = (raw - 0x1008FE01 + 1) as i32;
-                            state.reset_held_input_state();
-                            if let Some(ref mut session) = state.session
-                                && let Err(e) = session.change_vt(vt)
-                            {
-                                tracing::warn!("Failed to switch to VT{vt}: {e}");
-                            }
+                |state, modifiers, handle| {
+                    // A password may need another layout than the one the
+                    // lock found.
+                    let mods = Modifiers::from_state(modifiers);
+                    if let Some(peak) = state.tap.update(
+                        key_state,
+                        is_modifier_keysym(handle.modified_sym().raw()),
+                        &mods,
+                    ) && let Some(action @ Action::SwitchLayout(_)) =
+                        state.config.tap_lookup(&peak)
+                    {
+                        state.pending_tap_action = Some(action.clone());
+                    }
+                    if key_state == KeyState::Released {
+                        // The press was swallowed, so the lock surface must not
+                        // see a release without it.
+                        return if state.suppressed_keys.remove(&keycode_u32) {
+                            FilterResult::Intercept(())
+                        } else {
+                            FilterResult::Forward
+                        };
+                    }
+                    let raw = handle.modified_sym().raw();
+                    if (0x1008FE01..=0x1008FE0C).contains(&raw) {
+                        let vt = (raw - 0x1008FE01 + 1) as i32;
+                        state.reset_held_input_state();
+                        if let Some(ref mut session) = state.session
+                            && let Err(e) = session.change_vt(vt)
+                        {
+                            tracing::warn!("Failed to switch to VT{vt}: {e}");
                         }
+                        return FilterResult::Forward;
+                    }
+                    match state.key_binding(modifiers, &handle) {
+                        // The plain spawn path, with no repeat: a release missed
+                        // at the lock boundary would otherwise repeat the key
+                        // until the unlock.
+                        Some(Action::SpawnLocked(cmd)) => {
+                            let cmd = cmd.clone();
+                            tracing::info!("Spawning (locked): {cmd}");
+                            crate::state::spawn_command(&cmd, &state.config.child_env);
+                            state.suppressed_keys.insert(keycode_u32);
+                            return FilterResult::Intercept(());
+                        }
+                        // Run after the call, like the tap.
+                        Some(action @ Action::SwitchLayout(_)) => {
+                            state.pending_tap_action = Some(action.clone());
+                            state.suppressed_keys.insert(keycode_u32);
+                            return FilterResult::Intercept(());
+                        }
+                        _ => {}
                     }
                     FilterResult::Forward
                 },
             );
+            // As unlocked: an intercepted key that changed the modifiers (a
+            // lock key, AltGr) would leave the lock surface on the old state.
+            if intercepted.is_some() && keyboard.modifier_state() != mods_before {
+                keyboard.advertise_modifier_state(self);
+            }
+            if let Some(tap_action @ Action::SwitchLayout(_)) = self.pending_tap_action.take() {
+                self.execute_action(&tap_action);
+            }
             return;
+        }
+
+        // A key a binding consumes counts too.
+        if key_state == KeyState::Pressed {
+            self.touch_focused_young_window();
         }
 
         // Clear key repeat on release of the held key
@@ -87,6 +162,7 @@ impl DriftWm {
         // higher-priority owner holds the derived seat focus.
         let suspended_gate = self.gated_suspended_focus();
 
+        let mods_before = keyboard.modifier_state();
         let action = keyboard.input(
             self,
             keycode,
@@ -163,18 +239,9 @@ impl DriftWm {
                     }
                 }
 
-                if let Some(action) = state.config.lookup(modifiers, sym) {
+                if let Some(action) = state.key_binding(modifiers, &handle).cloned() {
                     state.suppressed_keys.insert(keycode_u32);
-                    return FilterResult::Intercept(Some(action.clone()));
-                }
-
-                if state.config.layout_independent
-                    && let Some(raw_sym) = handle.raw_latin_sym_or_raw_current_sym()
-                    && raw_sym != sym
-                    && let Some(action) = state.config.lookup(modifiers, raw_sym)
-                {
-                    state.suppressed_keys.insert(keycode_u32);
-                    return FilterResult::Intercept(Some(action.clone()));
+                    return FilterResult::Intercept(Some(action));
                 }
 
                 // Enter over a focused suspended window relaunches it (bindings
@@ -193,6 +260,13 @@ impl DriftWm {
                 FilterResult::Forward
             },
         );
+
+        // smithay sends modifiers only alongside a forwarded key, so a bound
+        // key that changes them (Caps_Lock, Num_Lock, Super_L) would leave the
+        // client on the old state until its next forwarded modifier change.
+        if action.is_some() && keyboard.modifier_state() != mods_before {
+            keyboard.advertise_modifier_state(self);
+        }
 
         // Update active layout name (may have changed via XKB group switch)
         let layout_name = keyboard.with_xkb_state(self, |ctx| {

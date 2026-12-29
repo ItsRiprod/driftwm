@@ -2,6 +2,7 @@
 //! plus per-member offsets / classifications for the motion loop. Only reads
 //! `stage`, `decorations`, and `config.snap_gap`.
 
+use driftwm::canvas::CanvasLoc;
 use driftwm::window_ext::WindowExt;
 use smithay::{
     desktop::Window,
@@ -76,7 +77,7 @@ impl From<SuspendedId> for ClusterMember {
 /// members). `None` means stationary unless cascade picks it up.
 pub struct ClusterResizeMember {
     pub window: ClusterMember,
-    pub initial_pos: Point<i32, Logical>,
+    pub initial_pos: CanvasLoc,
     pub initial_rect: driftwm::layout::snap::SnapRect,
     pub axis_x: Option<driftwm::layout::cluster::Side>,
     pub axis_y: Option<driftwm::layout::cluster::Side>,
@@ -191,11 +192,12 @@ impl ClusterResizeSnapshot {
             {
                 let by = new_pos - old;
                 stage.translate_fit_and_fill(&element, by);
-                if let Some(owed) = element
+                if let Some(center) = element
                     .wl_surface()
                     .and_then(|s| pending_recenter.get_mut(&s.id()))
+                    .and_then(|owed| owed.target_center.as_mut())
                 {
-                    owed.target_center += by.to_f64();
+                    *center += by;
                 }
             }
             stage.map(element, new_pos);
@@ -222,6 +224,24 @@ impl ClusterResizeSnapshot {
         height_delta: i32,
         gap: f64,
     ) -> HashMap<usize, (i32, i32)> {
+        let (shifts, new_bonds) = self.resolve_shifts(stage, width_delta, height_delta, gap);
+        for bond in new_bonds {
+            if self.bonds_set.insert(bond) {
+                self.bonds.push(bond);
+            }
+        }
+        shifts
+    }
+
+    /// [`Self::compute_shifts`] without recording the bonds it forms, which it
+    /// returns instead: for trying a size the grab may not take.
+    pub fn resolve_shifts(
+        &self,
+        stage: &driftwm::stage::Stage<StageWindow>,
+        width_delta: i32,
+        height_delta: i32,
+        gap: f64,
+    ) -> driftwm::layout::cluster::ShiftsAndBonds {
         use driftwm::layout::cluster::{ResizeClassification, resolve_cluster_shifts};
 
         // Dead windows get a degenerate rect that can't overlap in cascade,
@@ -263,20 +283,14 @@ impl ClusterResizeSnapshot {
         }
         let primary = Some((self.primary_rect, p_cur));
 
-        let (shifts, new_bonds) = resolve_cluster_shifts(
+        resolve_cluster_shifts(
             &classifications,
             width_delta,
             height_delta,
             gap,
             &self.bonds,
             primary,
-        );
-        for bond in new_bonds {
-            if self.bonds_set.insert(bond) {
-                self.bonds.push(bond);
-            }
-        }
-        shifts
+        )
     }
 }
 
@@ -284,7 +298,7 @@ impl ClusterResizeSnapshot {
 /// canvas offset from the primary. Members may be suspended stand-ins. The
 /// grab converts these into `Send`-safe [`ClusterMember`]s and derives the
 /// `snap_targets` exclude set from them each tick.
-pub type ClusterDragSnapshot = Vec<(StageWindow, Point<i32, Logical>)>;
+pub type ClusterDragSnapshot = Vec<(StageWindow, Point<f64, Logical>)>;
 
 impl DriftWm {
     /// Snap target rects for all windows except `primary` and
@@ -479,7 +493,7 @@ impl DriftWm {
     }
 
     /// Snapshot `w`'s current `SnapRect` into `stable_snap_rects`. Call on
-    /// settled events: initial map, grab end, post-unfit recenter, a deferred
+    /// settled events: initial map, post-unfit recenter, a deferred
     /// adopt's reveal, the commit that settles a relaunch adopt to the size it
     /// configured, fit/unfit-snapped cluster members. Fit/unfit primaries are
     /// cached by those paths directly (configure not yet acked, so
@@ -507,7 +521,7 @@ impl DriftWm {
     pub fn cache_stable_snap_rect(
         &mut self,
         window: &Window,
-        loc: Point<i32, Logical>,
+        loc: CanvasLoc,
         size: Size<i32, Logical>,
     ) {
         let Some(surface) = window.wl_surface() else {
@@ -517,6 +531,32 @@ impl DriftWm {
         let bw = self.window_border_width(&surface);
         self.stable_snap_rects
             .insert(surface.id(), super::fit::snap_rect_at(loc, size, bar, bw));
+    }
+
+    /// Cache `w`'s stable snap rect where the user moved it: at the configured
+    /// size while it owes a recenter, at the larger of configured and committed
+    /// per axis while a sized configure is unanswered (a smaller one would read
+    /// the answer as growth and the reflow would move the window), else at the
+    /// committed size. Windows `snap_rect_for` refuses and stand-ins keep none.
+    pub(crate) fn cache_moved_snap_rect(&mut self, w: &StageWindow) {
+        let Some(window) = w.client().filter(|_| self.snap_rect_for(w).is_some()) else {
+            return;
+        };
+        let owed = window
+            .wl_surface()
+            .is_some_and(|s| self.pending_recenter.contains_key(&s.id()));
+        let committed = window.geometry().size;
+        let configured = super::configured_window_size(window);
+        let size = if owed {
+            configured
+        } else if super::answered_configured_size(window) {
+            committed
+        } else {
+            Size::from((configured.w.max(committed.w), configured.h.max(committed.h)))
+        };
+        if let Some(loc) = self.stage.position_of(window) {
+            self.cache_stable_snap_rect(window, loc, size);
+        }
     }
 
     /// Snapshot the focused element's cluster for a move drag: each member with
@@ -531,7 +571,7 @@ impl DriftWm {
     pub fn cluster_snapshot_for_drag(
         &self,
         window: &StageWindow,
-        primary_pos: Point<i32, Logical>,
+        primary_pos: CanvasLoc,
     ) -> ClusterDragSnapshot {
         let rects = self.snap_rects_for_layer(window, true);
         let component = driftwm::layout::cluster::cluster_of(window, &rects, self.config.snap_gap);
@@ -752,12 +792,13 @@ fn window_snap_rect(
 mod tests {
     use std::rc::Rc;
 
+    use driftwm::canvas::CanvasLoc;
     use driftwm::desktop_entry::AppIdentity;
     use driftwm::layout::cluster::Side;
     use driftwm::layout::snap::SnapRect;
     use driftwm::session::Origin;
     use driftwm::stage::Stage;
-    use smithay::utils::{Point, Size};
+    use smithay::utils::Size;
 
     use super::{ClusterMember, ClusterResizeMember, ClusterResizeSnapshot};
     use crate::state::{StageWindow, SuspendedId, SuspendedWindow};
@@ -782,7 +823,7 @@ mod tests {
         let mut snap = ClusterResizeSnapshot::empty();
         snap.members.push(ClusterResizeMember {
             window: ClusterMember::Suspended(SuspendedId(id)),
-            initial_pos: Point::from((0, 0)),
+            initial_pos: CanvasLoc::from((0, 0)),
             initial_rect: SnapRect {
                 x_low: 0.0,
                 x_high: 100.0,
@@ -807,7 +848,7 @@ mod tests {
         // Alive: the stand-in is on the stage, so its Right-axis classification
         // yields the static shift.
         let mut stage: Stage<StageWindow> = Stage::new();
-        stage.map(stand_in(1), Point::from((0, 0)));
+        stage.map(stand_in(1), (0, 0));
         let shifts = snapshot_with_shifted_member(1).compute_shifts(&stage, 100, 0, 8.0);
         assert_eq!(
             shifts.get(&0),

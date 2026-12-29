@@ -11,7 +11,7 @@ use driftwm::config::{Action, Direction};
 
 use crate::state::StageWindow;
 
-use super::{Fixture, config, map_window, window_by_app_id};
+use super::{Fixture, PositionOfI32, config, map_window, window_by_app_id};
 
 /// A fullscreen window re-fullscreens on the target output; the source output
 /// loses its fullscreen entry and the client sees a Fullscreen configure at the
@@ -306,13 +306,9 @@ fn stand_in_moves_to_target_output() {
     // the stand-in landed.
     crate::state::output_state(&out2).camera = Point::from((5000.0, 5000.0));
 
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((400, 300)), "s", "S");
     f.state().focus_and_raise_suspended(sid);
     assert_eq!(
         f.state().gated_suspended_focus(),
@@ -332,7 +328,7 @@ fn stand_in_moves_to_target_output() {
     assert_eq!(
         f.state()
             .stage
-            .position_of(&StageWindow::Suspended(s.clone())),
+            .position_of_i32(&StageWindow::Suspended(s.clone())),
         Some(Point::from((5440, 5210 + bar / 2))),
         "the stand-in centers on the target output's usable area"
     );
@@ -358,13 +354,9 @@ fn stand_in_send_to_output_single_output_is_noop() {
     let mut f = Fixture::new();
     let _out1 = f.add_output(1, (1920, 1080));
 
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((400, 300)), "s", "S");
     f.state().focus_and_raise_suspended(sid);
 
     f.state()
@@ -372,7 +364,7 @@ fn stand_in_send_to_output_single_output_is_noop() {
 
     let s = f.state().find_suspended(sid).unwrap();
     assert_eq!(
-        f.state().stage.position_of(&StageWindow::Suspended(s)),
+        f.state().stage.position_of_i32(&StageWindow::Suspended(s)),
         Some(Point::from((400, 300))),
         "a single output leaves the stand-in in place"
     );

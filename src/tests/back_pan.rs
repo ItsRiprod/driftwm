@@ -9,11 +9,11 @@ use super::input_backend::{
     pointer_to, pointer_to_screen, press, relative_motion_event, release, tablet_added,
 };
 use super::{
-    Fixture, adopt_last_configure, config, end_grab, give_ssd, keyboard_focus, map_top_layer,
-    map_window, server_surface, window_by_app_id,
+    Fixture, PositionOfI32, adopt_last_configure, canvas_loc, config, end_grab, give_ssd,
+    keyboard_focus, map_top_layer, map_window, server_surface, window_by_app_id,
 };
 use crate::decorations::DecorationHit;
-use crate::grabs::{MoveGrab, NavigateGrab, PanGrab, ResizeGrab};
+use crate::grabs::{AdaptivePanGrab, MoveGrab, NavigateGrab, PanGrab, ResizeGrab};
 use crate::input::DecoTarget;
 use crate::state::{DriftWm, FocusTarget, StageWindow};
 use driftwm::config::{
@@ -43,6 +43,11 @@ const BACK_PANS: &str = r#"
 "back" = "pan-viewport"
 "#;
 
+const BACK_ADAPTIVE_PANS: &str = r#"
+[mouse.anywhere]
+"back" = "adaptive-pan center 0"
+"#;
+
 const MIDDLE_MOVES: &str = r#"
 [mouse.on-window]
 "middle" = "move-window"
@@ -63,7 +68,7 @@ fn window_at(f: &mut Fixture, app_id: &str, at: (i32, i32)) -> (ClientId, Window
     map_window(f, id, app_id, (400, 300));
     let window = window_by_app_id(f, app_id).unwrap();
     f.state()
-        .map_window(StageWindow::Client(window.clone()), Point::from(at), true);
+        .map_window(StageWindow::Client(window.clone()), at, true);
     (id, window)
 }
 
@@ -118,7 +123,7 @@ fn click(f: &mut Fixture, button: u32) {
 }
 
 fn window_pos(f: &mut Fixture, window: &Window) -> Point<i32, Logical> {
-    f.state().stage.position_of(window).expect("staged")
+    f.state().stage.position_of_i32(window).expect("staged")
 }
 
 #[test]
@@ -363,6 +368,7 @@ fn a_bare_drag_bindings_click_reaches_the_client() {
         "pan-viewport",
         "center-nearest",
         "focus-nearest",
+        "adaptive-pan center 400",
     ] {
         let toml = format!("[mouse.on-window]\n\"middle\" = \"{action}\"\n");
         let (mut f, id, _) = browser(&toml, 1.0);
@@ -383,11 +389,12 @@ fn a_bare_drag_bindings_click_reaches_the_client() {
 #[test]
 fn a_bare_drag_binding_starts_its_grab_past_the_slop() {
     type GrabIs = fn(&mut Fixture) -> bool;
-    let cases: [(&str, GrabIs); 4] = [
+    let cases: [(&str, GrabIs); 5] = [
         ("move-snapped-windows", grab_is::<MoveGrab>),
         ("resize-window", grab_is::<ResizeGrab>),
         ("center-nearest", grab_is::<NavigateGrab>),
         ("focus-nearest", grab_is::<NavigateGrab>),
+        ("adaptive-pan center 400", grab_is::<AdaptivePanGrab>),
     ];
     for (action, grab_is_expected) in cases {
         let toml = format!("[mouse.on-window]\n\"middle\" = \"{action}\"\n");
@@ -609,14 +616,16 @@ fn pick_mode(toml: &str) -> (Fixture, ClientId, Window) {
 /// Panning while zoomed out is what a Back drag is for.
 #[test]
 fn a_back_drag_over_a_window_pans_in_pick_mode() {
-    let (mut f, _, window) = pick_mode(BACK_PANS);
+    for toml in [BACK_PANS, BACK_ADAPTIVE_PANS] {
+        let (mut f, _, window) = pick_mode(toml);
 
-    press(&mut f, &FakeDevice::mouse(), BTN_SIDE);
-    nudge(&mut f, 20.0);
-    release(&mut f, &FakeDevice::mouse(), BTN_SIDE);
+        press(&mut f, &FakeDevice::mouse(), BTN_SIDE);
+        nudge(&mut f, 20.0);
+        release(&mut f, &FakeDevice::mouse(), BTN_SIDE);
 
-    assert!((f.state().camera().x + 20.0 / 0.3).abs() < 1e-6);
-    assert_eq!(window_pos(&mut f, &window), Point::from((0, 0)));
+        assert!((f.state().camera().x + 20.0 / 0.3).abs() < 1e-6, "{toml}");
+        assert_eq!(window_pos(&mut f, &window), Point::from((0, 0)), "{toml}");
+    }
 }
 
 /// A pick target takes no pointer input, so the click is the compositor's:
@@ -671,13 +680,9 @@ fn a_left_drag_still_moves_the_window_in_pick_mode() {
 /// A 400x300 stand-in at canvas (600, 400), with the pointer resting on `at`.
 fn stand_in(toml: &str, at: (f64, f64)) -> (Fixture, crate::state::SuspendedId) {
     let (mut f, _, _) = browser(toml, 1.0);
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((600, 400)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (600, 400), Size::from((400, 300)), "s", "S");
     hold_view(&mut f, 1.0);
     pointer_to(&mut f, &FakeDevice::mouse(), at.into());
     (f, sid)
@@ -687,14 +692,16 @@ fn stand_in(toml: &str, at: (f64, f64)) -> (Fixture, crate::state::SuspendedId) 
 /// pans over it.
 #[test]
 fn a_back_drag_over_a_stand_in_pans() {
-    let (mut f, sid) = stand_in(BACK_PANS, (800.0, 550.0));
+    for toml in [BACK_PANS, BACK_ADAPTIVE_PANS] {
+        let (mut f, sid) = stand_in(toml, (800.0, 550.0));
 
-    press(&mut f, &FakeDevice::mouse(), BTN_SIDE);
-    nudge(&mut f, 20.0);
-    release(&mut f, &FakeDevice::mouse(), BTN_SIDE);
+        press(&mut f, &FakeDevice::mouse(), BTN_SIDE);
+        nudge(&mut f, 20.0);
+        release(&mut f, &FakeDevice::mouse(), BTN_SIDE);
 
-    assert_eq!(f.state().camera(), Point::from((-20.0, 0.0)));
-    f.state().dismiss_suspended(sid);
+        assert_eq!(f.state().camera(), Point::from((-20.0, 0.0)), "{toml}");
+        f.state().dismiss_suspended(sid);
+    }
 }
 
 #[test]
@@ -715,13 +722,9 @@ fn closing_a_stand_in_over_a_window_sends_that_window_no_release() {
     let (mut f, id, _) = browser("", 1.0);
     // 400x200 over the browser's lower part: the bar's close button covers
     // x in [367, 392), y in [75, 100), on the browser's content.
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((0, 100)),
-        Size::from((400, 200)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (0, 100), Size::from((400, 200)), "s", "S");
     hold_view(&mut f, 1.0);
     let close = Point::from((380.0, 88.0));
     assert!(
@@ -866,11 +869,8 @@ fn a_stale_swallow_leaves_a_click_under_another_buttons_click_whole() {
 #[test]
 fn the_title_bar_moves_on_the_press_under_a_bare_left_move_binding() {
     let (mut f, id, window) = browser("[mouse.on-window]\n\"left\" = \"move-window\"\n", 1.0);
-    f.state().map_window(
-        StageWindow::Client(window.clone()),
-        Point::from((100, 100)),
-        true,
-    );
+    f.state()
+        .map_window(StageWindow::Client(window.clone()), (100, 100), true);
     hold_view(&mut f, 1.0);
     give_ssd(&mut f, &window);
     let bar = f.state().config.decorations.title_bar_height as f64;
@@ -1175,8 +1175,11 @@ fn a_bare_left_pan_on_a_pin_over_a_title_bar_stays_with_the_pin() {
             give_ssd(&mut f, &under);
             let bar = f.state().config.decorations.title_bar_height;
             let origin = site + Point::from((0, 150 + bar / 2));
-            f.state()
-                .map_window(StageWindow::Client(under.clone()), origin, false);
+            f.state().map_window(
+                StageWindow::Client(under.clone()),
+                canvas_loc(origin),
+                false,
+            );
             hold_view(&mut f, 1.0);
             let at = f.state().seat.get_pointer().unwrap().current_location();
             assert!(
@@ -1229,7 +1232,7 @@ fn fullscreen_over_a_pinned_widget(kind: &str) -> (Fixture, [ClientId; 2], Windo
         .expect("precondition: the rule pinned the widget")
         .screen_pos;
     f.state()
-        .map_window(StageWindow::Client(browser.clone()), site, true);
+        .map_window(StageWindow::Client(browser.clone()), canvas_loc(site), true);
     let output = f.state().active_output().unwrap();
     f.state().enter_fullscreen(&browser, Some(output));
     f.double_roundtrip(id);

@@ -17,15 +17,16 @@ pub(crate) mod touch;
 
 pub(crate) use hit_test::{DecoTarget, HitKind, PinnedChrome};
 pub(crate) use motion::{
-    PointerDevices, PointerMotionKind, pointer_motion_kind, zero_relative_motion_armed,
+    PointerDevices, PointerMotionKind, RelativeMotionCarry, pointer_motion_kind,
+    zero_relative_motion_armed,
 };
 #[cfg(test)]
 pub(crate) use pointer_focus::PointerGrabKind;
 
 use smithay::{
     backend::input::{
-        AbsolutePositionEvent, Axis, ButtonState, Event, InputBackend, InputEvent, KeyState,
-        KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+        AbsolutePositionEvent, Axis, ButtonState, Event, InputBackend, InputEvent, InputTime,
+        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
     },
     utils::{Point, SERIAL_COUNTER, Transform},
 };
@@ -35,21 +36,17 @@ use smithay::wayland::seat::WaylandFocus;
 use crate::state::{DriftWm, StageWindow};
 use driftwm::protocols::output_power::OutputPowerHandler;
 
-/// Milliseconds on the clock libinput stamps its events with, for the motions
-/// the compositor synthesises: a client that differences motion times must
-/// not see the compositor's own uptime interleaved with the kernel's.
-pub(crate) fn monotonic_msec() -> u32 {
-    smithay::utils::Clock::<smithay::utils::Monotonic>::new()
-        .now()
-        .as_millis()
-}
-
-/// Microseconds on the same clock as [`monotonic_msec`], for a
-/// `relative_motion` stamp that must agree with the motion beside it.
-pub(crate) fn monotonic_usec() -> u64 {
-    smithay::utils::Clock::<smithay::utils::Monotonic>::new()
-        .now()
-        .as_micros()
+/// The time on the clock libinput stamps its events with, for the events the
+/// compositor synthesises: a client that differences motion times must not
+/// see the compositor's own uptime interleaved with the kernel's. Read to the
+/// microsecond, unlike `InputTime::now()`, so a synthesised `relative_motion`
+/// agrees with the motion beside it.
+pub(crate) fn monotonic_time() -> InputTime {
+    InputTime::from_micros(
+        smithay::utils::Clock::<smithay::utils::Monotonic>::new()
+            .now()
+            .as_micros(),
+    )
 }
 
 /// Map an absolute-position event into `output`-local screen space, honouring
@@ -112,7 +109,7 @@ pub(crate) fn window_origin_for_surface(
     let position = state
         .stage
         .position_of(&StageWindow::Client(window.clone()))?;
-    let toplevel_origin = (position - window.geometry().loc).to_f64();
+    let toplevel_origin = position.to_f64() - window.geometry().loc.to_f64();
     if window.wl_surface().as_deref() == Some(surface) {
         return Some(toplevel_origin);
     }
@@ -256,6 +253,24 @@ impl DriftWm {
             }
         }
 
+        // Active pointer/gesture input on top of a held modifier chord makes it
+        // a binding prefix, not a tap — cancel any pending tap binding. Motion is
+        // passive (the cursor can drift mid-chord), so it's deliberately excluded.
+        // Before the lock's branch: a tap runs on the lock screen too.
+        if matches!(
+            event,
+            InputEvent::PointerButton { .. }
+                | InputEvent::PointerAxis { .. }
+                | InputEvent::GestureSwipeBegin { .. }
+                | InputEvent::GesturePinchBegin { .. }
+                | InputEvent::GestureHoldBegin { .. }
+                | InputEvent::TouchDown { .. }
+                | InputEvent::TouchMotion { .. }
+                | InputEvent::TabletToolTip { .. }
+        ) {
+            self.tap.taint();
+        }
+
         // When locked, forward keyboard (VT switch + lock surface input) and
         // pointer events directly to smithay — no compositor grabs or gestures.
         // Device add/remove is bookkeeping, not input delivery: a tablet plugged
@@ -290,16 +305,15 @@ impl DriftWm {
                             button: PointerButtonEvent::button_code(&event),
                             state: PointerButtonEvent::state(&event),
                             serial: SERIAL_COUNTER.next_serial(),
-                            time: Event::time_msec(&event),
+                            time: Event::time(&event),
                         },
                     );
                     pointer.frame(self);
                 }
                 InputEvent::PointerAxis { event } => {
                     let pointer = self.seat.get_pointer().unwrap();
-                    let mut frame =
-                        smithay::input::pointer::AxisFrame::new(Event::time_msec(&event))
-                            .source(event.source());
+                    let mut frame = smithay::input::pointer::AxisFrame::new(Event::time(&event))
+                        .source(self.axis_source::<I>(&event));
                     for axis in [Axis::Horizontal, Axis::Vertical] {
                         if let Some(amount) = event.amount(axis) {
                             frame = frame
@@ -321,23 +335,6 @@ impl DriftWm {
                 _ => {}
             }
             return;
-        }
-
-        // Active pointer/gesture input on top of a held modifier chord makes it
-        // a binding prefix, not a tap — cancel any pending tap binding. Motion is
-        // passive (the cursor can drift mid-chord), so it's deliberately excluded.
-        if matches!(
-            event,
-            InputEvent::PointerButton { .. }
-                | InputEvent::PointerAxis { .. }
-                | InputEvent::GestureSwipeBegin { .. }
-                | InputEvent::GesturePinchBegin { .. }
-                | InputEvent::GestureHoldBegin { .. }
-                | InputEvent::TouchDown { .. }
-                | InputEvent::TouchMotion { .. }
-                | InputEvent::TabletToolTip { .. }
-        ) {
-            self.tap.taint();
         }
 
         let pointer_driven = matches!(

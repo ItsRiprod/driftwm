@@ -1,7 +1,9 @@
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use driftly_config::{Bind, Error, Loaded};
+
+use crate::canvas::ZOOM_MAX_LIMIT;
 
 use super::toml::ConfigFile;
 use super::{
@@ -10,14 +12,16 @@ use super::{
     parse_touch_trigger,
 };
 
-static FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+thread_local! {
+    static FILES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
 
 pub fn default_path() -> PathBuf {
     driftly_config::default_path()
 }
 
 pub fn files() -> Vec<PathBuf> {
-    FILES.lock().unwrap().clone()
+    FILES.with_borrow(Vec::clone)
 }
 
 pub(super) fn load(path: &Path) -> Result<Option<ConfigFile>, String> {
@@ -41,13 +45,14 @@ pub(super) fn load(path: &Path) -> Result<Option<ConfigFile>, String> {
     for bind in &loaded.binds {
         validate(bind, mod_key).map_err(|e| format!("{}: {}: {e}", bind.site, bind.trigger))?;
     }
-    serde_path_to_error::deserialize(loaded.compositor())
-        .map(Some)
-        .map_err(|e| describe(&loaded, e))
+    let mut config: ConfigFile =
+        serde_path_to_error::deserialize(loaded.compositor()).map_err(|e| describe(&loaded, e))?;
+    config.zoom.max.get_or_insert(ZOOM_MAX_LIMIT);
+    Ok(Some(config))
 }
 
 fn remember(files: Vec<PathBuf>) {
-    *FILES.lock().unwrap() = files;
+    FILES.set(files);
 }
 
 fn describe(loaded: &Loaded, error: serde_path_to_error::Error<serde_json::Error>) -> String {

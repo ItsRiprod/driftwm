@@ -204,7 +204,7 @@ def driftly_binds():
         verb, _, argument = action.partition(" ")
         if comment:
             description = comment
-        elif verb in ("exec", "spawn"):
+        elif verb in ("exec", "spawn", "spawn-locked"):
             description = "Run " + argument
         else:
             description = humanize(action)

@@ -10,20 +10,23 @@ use smithay::utils::Transform;
 
 use super::parse::{parse_key_combo, parse_mouse_binding};
 use super::toml::{
-    BackendFileConfig, DecorationFileConfig, EffectsFileConfig, HotCornersFile,
+    BackendFileConfig, CanvasSizeFile, DecorationFileConfig, EffectsFileConfig, HotCornersFile,
     OutputOutlineConfig, OutputRuleFile, PassListFile, RestoreWindowsFile, WidgetFile,
-    WindowRuleFile,
+    WindowRuleFile, ZoomMinFile,
 };
 use super::types::{
-    BackendConfig, DecorationConfig, DecorationMode, EffectsConfig, FocusPlacement, FontWeight,
-    GpuScope, HotCorners, ModKey, OutputConfig, OutputMode, OutputOutlineSettings, OutputPosition,
-    PassList, Pattern, RenderGpu, RestoreWindows, TitleAlign, WidgetKind, WindowRule,
+    BackendConfig, CanvasSize, DecorationConfig, DecorationMode, EffectsConfig, FocusPlacement,
+    FontWeight, GpuScope, HotCorners, ModKey, OutputConfig, OutputMode, OutputOutlineSettings,
+    OutputPosition, PassList, Pattern, RenderGpu, RestoreWindows, TitleAlign, WidgetKind,
+    WindowRule, ZoomMin,
 };
+use crate::canvas::{CanvasBounds, POSITION_LIMIT};
 
 /// How actionable a config warning is. The error bar has room for one message,
 /// so `Rejected` (a value the compositor couldn't use) sorts ahead of
-/// `Corrected` (a value it auto-clamped to something usable). Declaration order
-/// is the sort order.
+/// `Corrected` (a notice on a config that loads and works: a value clamped to
+/// something usable, or one kept as written that can never take effect).
+/// Declaration order is the sort order.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Severity {
     Rejected,
@@ -42,6 +45,12 @@ fn push_warn(errors: &mut Warnings, severity: Severity, msg: String) {
 /// opposed to one it auto-clamped; see [`Severity`].
 pub(super) fn collect_warn(errors: &mut Warnings, msg: String) {
     push_warn(errors, Severity::Rejected, msg);
+}
+
+/// Warn about a value the compositor kept as written but that can never take
+/// effect; see [`Severity`].
+pub(super) fn corrected_warn(errors: &mut Warnings, msg: String) {
+    push_warn(errors, Severity::Corrected, msg);
 }
 
 /// Clamp into `[min, max]`, warning when out of range so invalid numeric
@@ -220,8 +229,10 @@ pub(super) fn parse_color(s: &str) -> Option<[u8; 4]> {
     }
 }
 
+/// `section` is the table's dotted name, which every warning carries.
 pub(super) fn parse_output_outline(
     raw: OutputOutlineConfig,
+    section: &str,
     errors: &mut Warnings,
 ) -> OutputOutlineSettings {
     let defaults = OutputOutlineSettings::default();
@@ -229,7 +240,7 @@ pub(super) fn parse_output_outline(
         Some(s) => parse_color(&s).unwrap_or_else(|| {
             collect_warn(
                 errors,
-                format!("config: invalid output outline color '{s}', using default"),
+                format!("config: invalid {section} color '{s}', using default"),
             );
             defaults.color
         }),
@@ -241,14 +252,14 @@ pub(super) fn parse_output_outline(
             raw.thickness.unwrap_or(defaults.thickness),
             0,
             i32::MAX,
-            "output.outline.thickness",
+            &format!("{section}.thickness"),
             errors,
         ),
         opacity: clamp_warn(
             raw.opacity.unwrap_or(defaults.opacity),
             0.0,
             1.0,
-            "output.outline.opacity",
+            &format!("{section}.opacity"),
             errors,
         ),
     }
@@ -528,6 +539,19 @@ pub(super) fn parse_window_rule(
     });
     let app_id = r.app_id.map(|s| parse_pattern(s, errors));
     let title = r.title.map(|s| parse_pattern(s, errors));
+    let position = r.position.and_then(|[x, y]| {
+        let limit = crate::canvas::POSITION_LIMIT;
+        let range = -limit..=limit;
+        if range.contains(&x) && range.contains(&y) {
+            Some((x, y))
+        } else {
+            collect_warn(
+                errors,
+                format!("config: window rule position must be within ±{limit}, got [{x}, {y}]"),
+            );
+            None
+        }
+    });
     let size = r.size.and_then(|[w, h]| {
         if w > 0 && h > 0 {
             Some((w, h))
@@ -571,7 +595,7 @@ pub(super) fn parse_window_rule(
     Some(WindowRule {
         app_id,
         title,
-        position: r.position.map(|[x, y]| (x, y)),
+        position,
         size,
         fullscreen: r.fullscreen,
         focus_on_open: r.focus_on_open,
@@ -593,6 +617,60 @@ pub(super) fn parse_window_rule(
         output: r.output,
         layer_order: r.layer_order,
     })
+}
+
+/// The floor a `zoom.min` value names, or the unknown name back for the caller
+/// to warn about.
+pub(super) fn parse_zoom_min(raw: ZoomMinFile) -> Result<ZoomMin, String> {
+    match raw {
+        ZoomMinFile::Number(n) => Ok(ZoomMin::Fixed(n)),
+        ZoomMinFile::Name(name) if name == "fit" => Ok(ZoomMin::Fit),
+        ZoomMinFile::Name(name) => Err(name),
+    }
+}
+
+/// The extent a `canvas.size` value gives. A value the canvas cannot take
+/// warns and leaves it infinite; a fraction or one past the position limit is
+/// corrected with a notice.
+pub(super) fn parse_canvas_size(raw: Option<CanvasSizeFile>, errors: &mut Warnings) -> CanvasSize {
+    match raw {
+        None => CanvasSize::Infinite,
+        Some(CanvasSizeFile::Name(name)) => match name.as_str() {
+            "infinite" => CanvasSize::Infinite,
+            "windows" => CanvasSize::Windows,
+            other => {
+                collect_warn(
+                    errors,
+                    format!("config: unknown canvas.size '{other}', using \"infinite\""),
+                );
+                CanvasSize::Infinite
+            }
+        },
+        Some(CanvasSizeFile::Fixed(dims)) => {
+            if let Some(bad) = dims.into_iter().find(|v| !v.is_finite() || *v < 1.0) {
+                collect_warn(
+                    errors,
+                    format!(
+                        "config: canvas.size {bad} must be a finite number of at least 1, \
+                         using \"infinite\""
+                    ),
+                );
+                return CanvasSize::Infinite;
+            }
+            let [w, h] = dims.map(|v| {
+                let v = clamp_warn(v, 1.0, POSITION_LIMIT as f64, "canvas.size", errors);
+                let whole = v.round();
+                if whole != v {
+                    corrected_warn(
+                        errors,
+                        format!("config: canvas.size {v} is not a whole number, using {whole}"),
+                    );
+                }
+                whole
+            });
+            CanvasSize::Fixed(CanvasBounds::fixed(w, h))
+        }
+    }
 }
 
 /// The mode a `restore_windows` value names, or the unknown name back for the
@@ -666,7 +744,6 @@ pub(super) fn parse_backend_config(raw: BackendFileConfig, errors: &mut Warnings
     BackendConfig {
         render_gpu,
         gpus,
-        keep_secondary_gpu_awake: raw.keep_secondary_gpu_awake.unwrap_or(false),
         wait_for_frame_completion: raw.wait_for_frame_completion.unwrap_or(false),
         disable_direct_scanout: raw.disable_direct_scanout.unwrap_or(false),
         disable_hardware_cursor: raw.disable_hardware_cursor.unwrap_or(false),

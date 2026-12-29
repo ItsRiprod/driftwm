@@ -7,16 +7,16 @@ use crate::decorations::DecorationHit;
 use crate::grabs::{MoveGrab, ResizeGrab, TouchGestureGrab, edge_from_origin};
 use crate::input::{DecoTarget, PinnedChrome};
 use crate::state::{
-    ClusterMember, DriftWm, FocusTarget, NavZoom, PointerOver, StageWindow, SuspendedWindow,
-    output_state,
+    DriftWm, FocusTarget, NavZoom, PointerOver, StageWindow, SuspendedWindow, output_state,
 };
-use driftwm::canvas::{CanvasPos, ScreenPos, canvas_to_screen, screen_to_canvas};
+use driftwm::canvas::{ScreenPos, screen_to_canvas};
 use driftwm::window_ext::WindowExt;
 use smithay::{
-    backend::input::{Device, Event, InputBackend, TouchEvent, TouchSlot},
+    backend::input::{Device, Event, InputBackend, InputTime, TouchEvent, TouchSlot},
     desktop::Window,
     input::{
         dnd::DnDGrab,
+        pointer::GrabStartData,
         touch::{
             DownEvent, GrabStartData as TouchGrabStartData, MotionEvent, TouchHandle, UpEvent,
         },
@@ -53,16 +53,16 @@ pub enum HeldTouchEvent {
         /// Minted at the hardware down and replayed as is: drag admission
         /// compares against it.
         serial: Serial,
-        time: u32,
+        time: InputTime,
     },
     Motion {
         slot: TouchSlot,
         location: Point<f64, Logical>,
-        time: u32,
+        time: InputTime,
     },
     Up {
         slot: TouchSlot,
-        time: u32,
+        time: InputTime,
     },
 }
 
@@ -532,7 +532,7 @@ impl DriftWm {
     ) -> Option<ResizeGrab> {
         let element = self.draggable_element_under(origin)?;
         let loc = self.stage.position_of(&element)?;
-        let edges = edge_from_origin(origin, loc, element.geometry().size);
+        let edges = edge_from_origin(origin, loc.to_f64(), element.geometry().size);
         let grab =
             self.build_touch_resize_grab(&element, edges, touch_start, output, slots, snapped)?;
         let serial = SERIAL_COUNTER.next_serial();
@@ -657,7 +657,7 @@ impl DriftWm {
             .touch_state
             .claim_seat_slot(event.device().id(), event.slot());
         self.touch_state.land_finger(slot, &output, screen_pos);
-        let time = Event::time_msec(&event);
+        let time = Event::time(&event);
         let serial = SERIAL_COUNTER.next_serial();
 
         // Locked session: forward straight to the lock surface, no gestures.
@@ -716,6 +716,12 @@ impl DriftWm {
         let under_layer = self
             .layer_above_windows_under(screen_pos, canvas_pos)
             .is_some();
+        if !under_layer
+            && self.pinned_owner_under(screen_pos).is_none()
+            && let Some(window) = self.topmost_client_under(canvas_pos)
+        {
+            self.touch_young_window(&window);
+        }
         match self.pinned_decoration_under(screen_pos) {
             // A bar or on-screen keyboard drawn over the chrome takes the touch,
             // as the pointer cascade gives it the click: the content pick below
@@ -737,11 +743,15 @@ impl DriftWm {
                 });
                 return;
             }
-            // The pin owns this point but offers no touch-draggable band — a
-            // resize border (the only other hit this walk builds, and 8px is far
-            // under a fingertip), its content, or its popup. Skip the canvas
-            // decoration walk, which would answer for a window behind the pin,
-            // and fall to the canvas-gesture grab below.
+            // A drawn border is its window's: a finger there focuses it as on
+            // its content and starts nothing. Touch never resizes by an edge.
+            PinnedChrome::Hit(window, DecorationHit::Border(_)) => {
+                self.touch_focus_window(&window, serial);
+                return;
+            }
+            // The pin owns this point but offers nothing to drag (invisible
+            // band, content, popup). Skip the canvas decoration walk, which
+            // would answer for a window behind the pin.
             PinnedChrome::Hit(..) | PinnedChrome::Covered => {}
             PinnedChrome::Miss => match self.decoration_under(canvas_pos) {
                 // `widget = "movable"` is what makes a widget draggable, here as on
@@ -782,8 +792,13 @@ impl DriftWm {
                     self.touch_suspended_hit(&s, hit, slot, canvas_pos, serial, output);
                     return;
                 }
-                // Resize borders aren't touch-draggable (8px ≪ a fingertip); fall
-                // through to the canvas-gesture grab.
+                // As on a pin's border above.
+                Some((DecoTarget::Client(window), DecorationHit::Border(_))) => {
+                    self.touch_focus_window(&window, serial);
+                    return;
+                }
+                // A finger on an invisible band means the canvas it sees
+                // there; fall through to the canvas-gesture grab.
                 _ => {}
             },
         }
@@ -791,6 +806,9 @@ impl DriftWm {
         // Otherwise start the canvas-gesture grab. A content touch focuses +
         // raises (same as click-to-focus); empty canvas stops any coast.
         let under = self.pointer_focus_under(screen_pos, canvas_pos);
+        // Read before the cancel below ends a flight: a pinch starts from where
+        // the view was heading.
+        let heading_zoom = self.landing_view_on(&output).1;
         if let Some((ref target, _)) = under {
             // The hit may be a subsurface; windows are keyed by their root.
             let mut root = target.0.clone();
@@ -798,16 +816,7 @@ impl DriftWm {
                 root = parent;
             }
             if let Some(window) = self.window_for_surface(&root) {
-                // Mirror the pointer click branch: a widget takes keyboard
-                // focus without a raise (or MRU entry).
-                if window.is_widget() {
-                    self.set_window_focus(
-                        window.wl_surface().map(|s| FocusTarget(s.into_owned())),
-                        serial,
-                    );
-                } else {
-                    self.raise_and_focus(&window, serial);
-                }
+                self.touch_focus_window(&window, serial);
             } else {
                 // Layer surface: mirror the pointer path — keyboard focus only
                 // if it asks (on-demand). A `none` layer (e.g. an OSK) must not
@@ -826,7 +835,7 @@ impl DriftWm {
             location: canvas_pos,
         };
         let device_mm = touch_device_size_mm::<I>(&event.device());
-        let grab = TouchGestureGrab::new(start_data, output, device_mm);
+        let grab = TouchGestureGrab::new(start_data, output, device_mm, heading_zoom);
         let touch = self.seat.get_touch().unwrap();
         touch.set_grab(self, grab, serial);
         self.seat.get_touch().unwrap().down(
@@ -841,35 +850,39 @@ impl DriftWm {
         );
     }
 
-    /// Build a screen-space move grab for a pinned `window`, anchored by the
-    /// finger's offset to the pin site — converted with the site output's own
-    /// camera, so every pinned-touch-move entry point shares one offset
-    /// convention. `None` if the window lost its pin or output.
-    pub(crate) fn build_touch_pinned_move_grab(
-        &self,
-        window: &Window,
-        touch_start: TouchGrabStartData<DriftWm>,
-        slots: usize,
-    ) -> Option<MoveGrab> {
-        let site = self.stage.pin_of(window).cloned()?;
-        let output = self.output_by_name(&site.output)?;
-        let (camera, zoom) = {
-            let os = output_state(&output);
-            (os.camera, os.zoom)
-        };
-        let finger_screen = canvas_to_screen(CanvasPos(touch_start.location), camera, zoom).0;
-        let grab_offset = site.screen_pos.to_f64() - finger_screen;
-        Some(MoveGrab::new_pinned_touch(
-            touch_start,
-            window.clone(),
-            output,
-            grab_offset,
-            slots,
-        ))
+    /// Focus the window a finger landed on. As on a pointer click, a widget
+    /// takes keyboard focus without a raise (or MRU entry).
+    fn touch_focus_window(&mut self, window: &Window, serial: Serial) {
+        if window.is_widget() {
+            self.set_window_focus(
+                window.wl_surface().map(|s| FocusTarget(s.into_owned())),
+                serial,
+            );
+        } else {
+            self.raise_and_focus(window, serial);
+        }
     }
 
-    /// Touch analogue of `start_pinned_move`: drag a screen-pinned window by a
-    /// fixed screen-space offset from the finger.
+    /// [`Self::begin_move`] for a finger, with `slots` fingers down.
+    pub(crate) fn begin_touch_move(
+        &mut self,
+        element: &StageWindow,
+        touch_start: TouchGrabStartData<DriftWm>,
+        output: Option<Output>,
+        slots: usize,
+        cluster: bool,
+    ) -> Option<MoveGrab> {
+        let start = GrabStartData {
+            focus: None,
+            button: 0,
+            location: touch_start.location,
+        };
+        let grab = self.begin_move(element, start, output, cluster)?;
+        Some(grab.on_touch(touch_start, slots))
+    }
+
+    /// Drag a screen-pinned window by its title bar, by a fixed screen-space
+    /// offset from the finger.
     fn start_touch_pinned_move(
         &mut self,
         window: &Window,
@@ -882,11 +895,11 @@ impl DriftWm {
             slot,
             location,
         };
-        let Some(grab) = self.build_touch_pinned_move_grab(window, start, 1) else {
+        let element = StageWindow::Client(window.clone());
+        let Some(grab) = self.begin_touch_move(&element, start, None, 1, false) else {
             return;
         };
         self.raise_and_focus(window, serial);
-        self.arm_interactive_move(window);
         self.seat.get_touch().unwrap().set_grab(self, grab, serial);
     }
 
@@ -902,46 +915,23 @@ impl DriftWm {
         cluster: bool,
     ) -> Option<MoveGrab> {
         let element = self.draggable_element_under(at)?;
-        self.build_touch_move_grab_for(&element, touch_start, output, slots, cluster)
+        self.build_touch_move_grab_for(&element, touch_start, Some(output), slots, cluster)
     }
 
-    /// [`Self::build_touch_move_grab`] for an already-resolved element — the
-    /// title-bar drag knows its target from the decoration hit. Takes the side
-    /// effects a move implies (raise + focus, fill invalidation, the
-    /// interactive-move arm); callers only install the grab.
-    fn build_touch_move_grab_for(
+    /// [`Self::begin_touch_move`] for an already-resolved element — the
+    /// title-bar drag knows its target from the decoration hit — raising and
+    /// focusing it once the move can start; callers only install the grab.
+    pub(crate) fn build_touch_move_grab_for(
         &mut self,
         element: &StageWindow,
         touch_start: TouchGrabStartData<DriftWm>,
-        output: Output,
+        output: Option<Output>,
         slots: usize,
         cluster: bool,
     ) -> Option<MoveGrab> {
-        let initial = self.stage.position_of(element)?;
-        let serial = SERIAL_COUNTER.next_serial();
-        self.raise_and_focus_element(element, serial);
-        // Moving re-anchors the element, invalidating any fill restore point.
-        self.stage.clear_fill(element);
-        let members = if cluster {
-            self.cluster_snapshot_for_drag(element, initial)
-        } else {
-            Vec::new()
-        };
-        // Members ride along with the primary, so their fill restore points go
-        // stale too.
-        for (member, _) in &members {
-            self.stage.clear_fill(member);
-        }
-        let target = ClusterMember::from_element(element);
-        self.arm_interactive_move(&target);
-        Some(MoveGrab::new_touch(
-            touch_start,
-            target,
-            initial,
-            output,
-            slots,
-            members,
-        ))
+        let grab = self.begin_touch_move(element, touch_start, output, slots, cluster)?;
+        self.raise_and_focus_element(element, SERIAL_COUNTER.next_serial());
+        Some(grab)
     }
 
     fn start_touch_move(
@@ -959,7 +949,8 @@ impl DriftWm {
         };
         // One finger down (the titlebar press); the grab intercepts its motion
         // and up directly, so no `down` forward is needed.
-        let Some(grab) = self.build_touch_move_grab_for(element, start, output, 1, false) else {
+        let Some(grab) = self.build_touch_move_grab_for(element, start, Some(output), 1, false)
+        else {
             return;
         };
         self.seat.get_touch().unwrap().set_grab(self, grab, serial);
@@ -993,8 +984,7 @@ impl DriftWm {
                     output,
                 );
             }
-            // Resize borders aren't touch-draggable (8px ≪ a fingertip), so the
-            // body and the border alike are focus-only.
+            // Body, drawn border and band focus the stand-in and drag nothing.
             _ => self.focus_and_raise_suspended(id),
         }
     }
@@ -1028,7 +1018,7 @@ impl DriftWm {
             (os.camera, os.zoom)
         };
         let canvas_pos = screen_to_canvas(ScreenPos(screen_pos), camera, zoom).0;
-        let time = Event::time_msec(&event);
+        let time = Event::time(&event);
 
         if self.session_lock.is_locked() {
             // A finger that was already down goes to the window it landed on,
@@ -1093,7 +1083,7 @@ impl DriftWm {
         else {
             return;
         };
-        let time = Event::time_msec(&event);
+        let time = Event::time(&event);
         let serial = SERIAL_COUNTER.next_serial();
 
         if self.session_lock.is_locked() {

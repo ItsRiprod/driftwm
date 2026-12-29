@@ -141,7 +141,8 @@ fn background_structure_changed(
 /// The view velocity belongs to it too: a background that reads it draws
 /// another picture at another reading, and the frame that settles the reading
 /// to zero leaves the camera where it was. Zero for any other background, so a
-/// reading it never draws re-blurs nothing.
+/// reading it never draws re-blurs nothing. The canvas rect likewise: the
+/// windows' box moves with a window under a still view.
 ///
 /// The seed is NaN so a never-captured backdrop compares unequal to every view.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -150,6 +151,7 @@ pub struct ViewStamp {
     pub zoom: f64,
     pub camera_velocity: Point<f64, Logical>,
     pub zoom_velocity: f64,
+    pub canvas_rect: [f32; 4],
 }
 
 impl ViewStamp {
@@ -159,6 +161,7 @@ impl ViewStamp {
             zoom: f64::NAN,
             camera_velocity: Point::from((f64::NAN, f64::NAN)),
             zoom_velocity: f64::NAN,
+            canvas_rect: [f32::NAN; 4],
         }
     }
 }
@@ -189,11 +192,15 @@ fn padded_rect(win_rect: Rectangle<i32, Physical>, pad: i32) -> Rectangle<i32, P
 
 /// What a captured mask is only valid for. The mask is the window's alpha
 /// shape rasterized at the live on-screen extent, so it goes stale on anything
-/// that moves that shape — geometry, the extent itself (i.e. zoom), and the
-/// client's blur region, which lives in the mask and nowhere else.
+/// that moves that shape — geometry, the extent itself, the window's whole
+/// on-screen size (i.e. zoom: a clipped extent can stay one size through it),
+/// the part of the window a magnified request is clipped to, and the client's
+/// blur region, which lives in the mask and nowhere else.
 pub struct MaskStamp {
     geometry_generation: u64,
     live: Size<i32, Physical>,
+    full: Size<i32, Physical>,
+    clip_offset: Point<i32, Physical>,
     regions: Option<Vec<Rectangle<i32, Physical>>>,
 }
 
@@ -202,10 +209,14 @@ impl MaskStamp {
         &self,
         geometry_generation: u64,
         live: Size<i32, Physical>,
+        full: Size<i32, Physical>,
+        clip_offset: Point<i32, Physical>,
         regions: Option<&[Rectangle<i32, Physical>]>,
     ) -> bool {
         self.geometry_generation == geometry_generation
             && self.live == live
+            && self.full == full
+            && self.clip_offset == clip_offset
             && self.regions.as_deref() == regions
     }
 }
@@ -1012,6 +1023,75 @@ pub(crate) struct BlurRequestData {
     /// Empty list = client opted out (handled at the trigger site, never
     /// constructed here).
     pub region_rects: Option<Arc<Vec<Rectangle<i32, Physical>>>>,
+    /// The size of the window's full on-screen rect: `screen_rect`'s own unless
+    /// [`Self::clipped_to_output`] cut it down.
+    pub full_size: Size<i32, Physical>,
+    /// Where `screen_rect` starts inside the window's full on-screen rect:
+    /// zero unless [`Self::clipped_to_output`] cut it down.
+    pub clip_offset: Point<i32, Physical>,
+}
+
+/// How far past each output edge a magnified window's frost reaches, and the
+/// grid its clip moves on.
+const FROST_CLIP_STEP: i32 = 64;
+
+impl BlurRequestData {
+    /// The request cut down to the part of the window near the output, so a
+    /// magnified window's frost textures stop growing with the zoom. `None`
+    /// when nothing of the window is left, or nothing of the blur region it
+    /// asked for: an emptied region list would read as the whole window.
+    pub fn clipped_to_output(self, output_size: Size<i32, Physical>) -> Option<Self> {
+        let full = self.screen_rect;
+        let clip = frost_clip(full, output_size)?;
+        let clip_offset = clip.loc - full.loc;
+        let region_rects = match self.region_rects {
+            None => None,
+            Some(rects) => {
+                let bounds = Rectangle::from_size(clip.size);
+                let visible: Vec<_> = rects
+                    .iter()
+                    .filter_map(|r| {
+                        Rectangle::new(r.loc - clip_offset, r.size).intersection(bounds)
+                    })
+                    .collect();
+                if visible.is_empty() {
+                    return None;
+                }
+                Some(Arc::new(visible))
+            }
+        };
+        Some(Self {
+            screen_rect: clip,
+            clip_offset,
+            region_rects,
+            ..self
+        })
+    }
+}
+
+/// The part of `full` a magnified frost is drawn for: the output grown by
+/// [`FROST_CLIP_STEP`] a side, its origin moved down onto the grid of that
+/// step that starts at `full`'s own origin, then clamped to `full`. Its size
+/// only changes where an edge of `full` is inside it, so a pan reallocates
+/// nothing, and the mask is re-captured once per step. Snapping both ends
+/// outward instead would alternate the width between two values.
+fn frost_clip(
+    full: Rectangle<i32, Physical>,
+    output_size: Size<i32, Physical>,
+) -> Option<Rectangle<i32, Physical>> {
+    let step = i64::from(FROST_CLIP_STEP);
+    let snap = |full_edge: i32| {
+        let full_edge = i64::from(full_edge);
+        (full_edge + (-step - full_edge).div_euclid(step) * step) as i32
+    };
+    Rectangle::new(
+        Point::from((snap(full.loc.x), snap(full.loc.y))),
+        Size::from((
+            output_size.w + 2 * FROST_CLIP_STEP,
+            output_size.h + 2 * FROST_CLIP_STEP,
+        )),
+    )
+    .intersection(full)
 }
 
 /// Commit counters of the elements a mask is rendered from: the signal for
@@ -1069,11 +1149,7 @@ pub(crate) fn process_blur_requests<R: DriftRenderer>(
     if state.render.frame_is_cross_gpu {
         static CROSS_GPU_BLUR: std::sync::Once = std::sync::Once::new();
         CROSS_GPU_BLUR.call_once(|| {
-            tracing::info!(
-                "blur is not implemented for outputs on a secondary GPU; windows on {} render \
-                 without it",
-                output.name()
-            );
+            tracing::info!("blur is unavailable on outputs driven by a secondary GPU");
         });
         return;
     }
@@ -1113,6 +1189,7 @@ pub(crate) fn process_blur_requests<R: DriftRenderer>(
         zoom,
         camera_velocity,
         zoom_velocity,
+        canvas_rect: super::background::background_canvas_rect(state),
     };
 
     // Where each request's own elements sit in `all_elements`, before any
@@ -1782,9 +1859,9 @@ pub(crate) fn process_blur_requests<R: DriftRenderer>(
         let regions = req.region_rects.as_deref().map(|v| v.as_slice());
         let mask_stale = mask_forced[i]
             || state.render.blur_cache.get(&key).is_none_or(|c| {
-                c.mask_stamp
-                    .as_ref()
-                    .is_none_or(|s| !s.matches(geom_gen, win_size, regions))
+                c.mask_stamp.as_ref().is_none_or(|s| {
+                    !s.matches(geom_gen, win_size, req.full_size, req.clip_offset, regions)
+                })
             });
 
         let (surf_start, surf_end) = surface_ranges[i];
@@ -1886,6 +1963,8 @@ pub(crate) fn process_blur_requests<R: DriftRenderer>(
             cache.mask_stamp = Some(MaskStamp {
                 geometry_generation: geom_gen,
                 live: win_size,
+                full: req.full_size,
+                clip_offset: req.clip_offset,
                 regions: regions.map(|r| r.to_vec()),
             });
         }
@@ -2058,6 +2137,22 @@ mod tests {
 
         assert!(!any_overlap(&outside, &region));
         assert_eq!(area(&outside), 200 * 100 - 2 * 40 * 50);
+    }
+
+    #[test]
+    fn overlapping_region_rects_zero_exactly_what_none_of_them_covers() {
+        let win: Size<i32, Physical> = (200, 100).into();
+        let region = [
+            rect(0, 40, 200, 20),
+            rect(90, 0, 20, 100),
+            rect(50, 0, 100, 100),
+        ];
+        let outside = mask_region_complement(win, Some(&region));
+
+        assert!(!any_overlap(&outside, &region));
+        // The union is the 100-wide band plus the two 50 x 20 stubs of the
+        // wide rect either side of it, so the rest is what is left over.
+        assert_eq!(area(&outside), 200 * 100 - (100 * 100 + 2 * 50 * 20));
     }
 
     #[test]
@@ -2617,18 +2712,22 @@ mod tests {
         MaskStamp {
             geometry_generation: 7,
             live: (400, 300).into(),
+            full: (400, 300).into(),
+            clip_offset: Point::default(),
             regions: None,
         }
     }
 
     #[test]
     fn an_unchanged_mask_is_reused() {
-        assert!(captured_mask().matches(7, (400, 300).into(), None));
+        let size = (400, 300).into();
+        assert!(captured_mask().matches(7, size, size, Point::default(), None));
     }
 
     #[test]
     fn a_geometry_change_restages_the_mask() {
-        assert!(!captured_mask().matches(8, (400, 300).into(), None));
+        let size = (400, 300).into();
+        assert!(!captured_mask().matches(8, size, size, Point::default(), None));
     }
 
     /// Zoom moves the live extent without touching the geometry generation, and
@@ -2637,7 +2736,8 @@ mod tests {
     /// texture updates — an alpha multiply misaligned by the zoom step.
     #[test]
     fn a_zoom_step_inside_one_allocation_restages_the_mask() {
-        assert!(!captured_mask().matches(7, (399, 300).into(), None));
+        let size = (399, 300).into();
+        assert!(!captured_mask().matches(7, size, size, Point::default(), None));
     }
 
     /// A client can change its blur region without moving or resizing. The
@@ -2650,11 +2750,155 @@ mod tests {
         };
         let live = (400, 300).into();
 
-        assert!(stamp.matches(7, live, Some(&[rect(0, 0, 100, 100)])));
-        assert!(!stamp.matches(7, live, Some(&[rect(0, 0, 100, 200)])));
-        assert!(!stamp.matches(7, live, Some(&[])));
-        assert!(!stamp.matches(7, live, None));
-        assert!(!captured_mask().matches(7, live, Some(&[rect(0, 0, 100, 100)])));
+        let at = Point::default();
+        assert!(stamp.matches(7, live, live, at, Some(&[rect(0, 0, 100, 100)])));
+        assert!(!stamp.matches(7, live, live, at, Some(&[rect(0, 0, 100, 200)])));
+        assert!(!stamp.matches(7, live, live, at, Some(&[])));
+        assert!(!stamp.matches(7, live, live, at, None));
+        assert!(!captured_mask().matches(7, live, live, at, Some(&[rect(0, 0, 100, 100)])));
+    }
+
+    /// The same mask captured for another part of a clipped window is a
+    /// different picture: a rounded corner panning into view would otherwise
+    /// stay unclipped.
+    #[test]
+    fn a_clip_moved_inside_the_window_restages_the_mask() {
+        let live = (400, 300).into();
+        assert!(!captured_mask().matches(7, live, live, Point::from((64, 0)), None));
+    }
+
+    /// A magnified window whose top-left edge is inside its clip keeps its clip
+    /// where it is and one size through a zoom anchored on that edge, while the
+    /// window and its rounded corners grow under it.
+    #[test]
+    fn a_zoom_that_keeps_the_clipped_extent_restages_the_mask() {
+        let clip = Size::from((1600, 1200));
+        let stamp = MaskStamp {
+            live: clip,
+            full: (2400, 1600).into(),
+            ..captured_mask()
+        };
+        assert!(stamp.matches(7, clip, (2400, 1600).into(), Point::default(), None));
+        assert!(!stamp.matches(7, clip, (3600, 2400).into(), Point::default(), None));
+    }
+
+    #[test]
+    fn a_clipped_request_keeps_its_windows_full_size() {
+        let full = rect(40, 40, 3600, 2400);
+        let req = clipped(full).unwrap();
+        assert_ne!(req.screen_rect.size, full.size, "test setup bug: clipped");
+        assert_eq!(req.full_size, full.size);
+    }
+
+    const OUTPUT: (i32, i32) = (1600, 1200);
+
+    fn request(
+        full: Rectangle<i32, Physical>,
+        regions: Option<Vec<Rectangle<i32, Physical>>>,
+    ) -> BlurRequestData {
+        BlurRequestData {
+            surface_id: smithay::reexports::wayland_server::backend::ObjectId::null(),
+            screen_rect: full,
+            elem_start: 0,
+            elem_count: 1,
+            trailing_chrome: 0,
+            layer: BlurLayer::Normal,
+            region_rects: regions.map(Arc::new),
+            full_size: full.size,
+            clip_offset: Point::default(),
+        }
+    }
+
+    fn clipped(full: Rectangle<i32, Physical>) -> Option<BlurRequestData> {
+        request(full, None).clipped_to_output(OUTPUT.into())
+    }
+
+    /// A window many outputs wide keeps one frost size however it pans, covers
+    /// the output and a margin past it, and moves its clip in whole steps.
+    #[test]
+    fn a_magnified_frost_keeps_one_size_while_it_pans() {
+        let output = rect(0, 0, OUTPUT.0, OUTPUT.1);
+        let mut offsets = Vec::new();
+        for pan in (0..256).step_by(7) {
+            let full = rect(-5000 + pan, -3000, 20_000, 15_000);
+            let req = clipped(full).expect("the window covers the output");
+            assert_eq!(
+                req.screen_rect.size,
+                Size::from((OUTPUT.0 + 128, OUTPUT.1 + 128)),
+                "pan {pan}"
+            );
+            assert!(
+                req.screen_rect.contains_rect(output),
+                "pan {pan}: {:?} covers the output",
+                req.screen_rect
+            );
+            assert_eq!(req.clip_offset, req.screen_rect.loc - full.loc);
+            assert_eq!(
+                (req.clip_offset.x % 64, req.clip_offset.y % 64),
+                (0, 0),
+                "pan {pan}"
+            );
+            if offsets.last() != Some(&req.clip_offset) {
+                offsets.push(req.clip_offset);
+            }
+        }
+        assert!(
+            offsets.len() <= 5,
+            "a 256 px pan moves the clip once per 64 px: {offsets:?}"
+        );
+    }
+
+    /// Where an edge of the window is inside the clip, the clip ends there: a
+    /// window inside the output is left whole, one over its edge keeps what is
+    /// on it, and one well past it has no frost.
+    #[test]
+    fn a_magnified_frost_is_clamped_to_its_window() {
+        let inside = rect(100, 200, 300, 200);
+        let req = clipped(inside).unwrap();
+        assert_eq!(req.screen_rect, inside);
+        assert_eq!(req.clip_offset, Point::default());
+
+        let wide = rect(400, -10, 5000, 300);
+        let req = clipped(wide).unwrap();
+        assert_eq!(req.screen_rect.loc, wide.loc);
+        assert!(
+            req.screen_rect
+                .contains_rect(rect(400, 0, OUTPUT.0 - 400, 290))
+        );
+
+        let over_the_edge = rect(OUTPUT.0 - 10, 0, 300, 200);
+        let req = clipped(over_the_edge).unwrap();
+        assert!(
+            req.screen_rect
+                .contains_rect(rect(OUTPUT.0 - 10, 0, 10, 200))
+        );
+
+        assert!(clipped(rect(OUTPUT.0 + 200, 0, 300, 200)).is_none());
+        assert!(clipped(rect(-500, 0, 300, 200)).is_none());
+    }
+
+    /// Client regions are measured from the clip's origin, cut to what it
+    /// shows, and a list the clip empties skips the request rather than
+    /// frosting the whole slice.
+    #[test]
+    fn a_magnified_frost_moves_and_clips_its_client_regions() {
+        let full = rect(-5000, 0, 20_000, 300);
+        let on_screen = rect(5100, 10, 400, 100);
+        let off_screen = rect(100, 10, 400, 100);
+        let req = request(full, Some(vec![on_screen, off_screen]))
+            .clipped_to_output(OUTPUT.into())
+            .unwrap();
+        let offset = req.clip_offset;
+        assert_eq!(
+            req.region_rects.as_deref().map(|v| v.as_slice()),
+            Some(&[rect(on_screen.loc.x - offset.x, 10, 400, 100)][..])
+        );
+
+        assert!(
+            request(full, Some(vec![off_screen]))
+                .clipped_to_output(OUTPUT.into())
+                .is_none()
+        );
     }
 
     /// The pad pair holds exactly what the blur runs over, while the textures
@@ -2680,6 +2924,7 @@ mod tests {
             zoom,
             camera_velocity: Point::default(),
             zoom_velocity: 0.0,
+            canvas_rect: [0.0; 4],
         }
     }
 

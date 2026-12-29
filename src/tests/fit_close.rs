@@ -16,8 +16,8 @@ use crate::state::StageWindow;
 use super::client::ClientId;
 use super::real::TempDir;
 use super::{
-    Fixture, adopt_last_configure, end_grab, install_client_resize_grab, map_window, motion,
-    park_view, settle, tick_until_settled, window_by_app_id,
+    Fixture, PositionOfI32, adopt_last_configure, end_grab, install_client_resize_grab, map_window,
+    motion, park_view, settle, tick_until_settled, window_by_app_id,
 };
 
 /// Map `app_id` at `size` and park it at canvas `pos`.
@@ -31,7 +31,7 @@ fn map_at(
     let surface = map_window(f, id, app_id, size);
     let window = window_by_app_id(f, app_id).unwrap();
     f.state()
-        .map_window(StageWindow::Client(window.clone()), Point::from(pos), false);
+        .map_window(StageWindow::Client(window.clone()), pos, false);
     (surface, window)
 }
 
@@ -43,7 +43,7 @@ fn client_close(f: &mut Fixture, id: ClientId, surface: &WlSurface) {
 }
 
 fn position(f: &mut Fixture, window: &Window) -> Point<i32, Logical> {
-    f.state().stage.position_of(window).unwrap()
+    f.state().stage.position_of_i32(window).unwrap()
 }
 
 /// `primary` (400x300) with `neighbour` (300x300) docked a gap to its right.

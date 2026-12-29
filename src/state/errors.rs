@@ -14,6 +14,21 @@ pub fn summarize_config_errors(warnings: &[String]) -> Option<String> {
     })
 }
 
+/// The error bar's line when xkb rejects the layout the system gave and
+/// `in_use` is loaded instead. Start-up and reload both take it from here, so
+/// a reload that meets the same rejected layout says what start-up said.
+pub fn system_layout_error(in_use: &str) -> String {
+    format!(
+        "keyboard: the system's keyboard layout is not valid, using {in_use}; \
+         [input.keyboard] layout in the config replaces it"
+    )
+}
+
+/// The error bar's line when the system's layouts have nothing to switch them
+/// and `[keybindings]` names the chord a tap would take. No value from the
+/// system goes into it.
+pub const UNSWITCHED_LAYOUTS_ERROR: &str = "keyboard: the system's layouts have no key to switch them; bind switch-layout in [keybindings] or set layout in [input.keyboard]";
+
 /// Source of a compositor-generated error shown in the on-screen error bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ErrorSource {
@@ -24,6 +39,8 @@ pub enum ErrorSource {
     /// Invalid keyboard layout/variant/options/model (falls back to the default
     /// layout at startup, or keeps the previous layout on reload).
     Keyboard,
+    /// An automatic output scale cut two outputs apart (the layout stays as is).
+    Outputs,
 }
 
 impl DriftWm {

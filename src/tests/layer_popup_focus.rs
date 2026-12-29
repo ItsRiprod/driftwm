@@ -22,8 +22,8 @@ use super::input_backend::{
 };
 use super::popups::{grow_popup, keyboard_enter_serial, open_grabbed_popup};
 use super::{
-    Fixture, adopt_last_configure, config, keyboard_focus, map_window, pointer_focus,
-    server_surface, tick_until_settled, to_canvas, window_by_app_id,
+    Fixture, PositionOfI32, adopt_last_configure, config, keyboard_focus, map_window,
+    pointer_focus, server_surface, tick_until_settled, to_canvas, window_by_app_id,
 };
 
 /// evdev code of Super, the default `mod_key`.
@@ -1641,7 +1641,7 @@ pub(super) fn window_at_600_400(
     let window = window_by_app_id(f, app_id).unwrap();
     f.state().map_window(
         crate::state::StageWindow::Client(window.clone()),
-        Point::from((600, 400)),
+        (600, 400),
         true,
     );
     f.state().with_output_state(|os| {
@@ -1710,7 +1710,7 @@ fn moving_a_window_dismisses_an_open_tray_menu() {
     f.double_roundtrip(bid);
 
     assert_eq!(
-        f.state().stage.position_of(&window),
+        f.state().stage.position_of_i32(&window),
         Some(Point::from((700, 450))),
         "the window must move with the drag"
     );
@@ -1745,7 +1745,7 @@ fn moving_a_window_dismisses_its_own_menu_and_returns_it_the_keyboard() {
     f.double_roundtrip(id);
 
     assert_eq!(
-        f.state().stage.position_of(&window),
+        f.state().stage.position_of_i32(&window),
         Some(Point::from((700, 450))),
         "the window must move with the drag"
     );
@@ -2061,7 +2061,7 @@ fn hover_from_a_windows_menu_onto_another_clients_window(mut f: Fixture) {
     let (surface, window) = window_at_600_400(&mut f, id, "app");
     f.state().map_window(
         crate::state::StageWindow::Client(other.clone()),
-        Point::from((1200, 400)),
+        (1200, 400),
         false,
     );
     f.double_roundtrip(other_id);

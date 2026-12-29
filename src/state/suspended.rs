@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use smithay::utils::{IsAlive, Point, Rectangle, SERIAL_COUNTER};
+use smithay::utils::{IsAlive, Point, SERIAL_COUNTER};
 
 use crate::decorations::DecorationKey;
 use crate::state::{DriftWm, NavZoom, StageWindow, SuspendedId, SuspendedWindow};
@@ -31,6 +31,7 @@ impl DriftWm {
         // Go through the `DriftWm` wrapper (not `stage` directly) so the previous
         // client's xdg `activated` hint clears when focus moves to the stand-in.
         self.raise_with_children(&element);
+        self.raise_covered_front_windows();
         self.enforce_below_windows();
         let serial = SERIAL_COUNTER.next_serial();
         self.set_suspended_focus(id, serial);
@@ -86,10 +87,13 @@ impl DriftWm {
             Some(crate::state::FocusIntent::Suspended(sid)) if sid == id
         );
 
+        self.leave_relaunch_command(id);
+
         // Fade the stand-in out like a real window close. The chrome textures
         // live on the Rc, so retaining it here — before the cache evictions
         // below — keeps them renderable after the stage entry is gone. Skipped
-        // when it would never be seen (headless, or off every drawable output).
+        // when it would never be seen (headless, or off every drawable output),
+        // and with a splash in front, which the fade would be drawn over.
         let element = StageWindow::Suspended(s.clone());
         // Resolved while the stand-in is still on the stage — its rect is what
         // the cluster/overlap and nearest-visible queries below are relative to.
@@ -115,10 +119,12 @@ impl DriftWm {
         // other size would answer a question the frame composer never poses.
         let loc = self
             .departing_standin_rect(&element)
-            .map(|r| r.loc.to_i32_round());
+            .map(|r| driftwm::canvas::CanvasLoc::rounded(r.loc));
         if self.backend.is_some()
+            && !self.has_front_window(id)
             && let Some(loc) = loc
-            && self.canvas_rect_drawable(Rectangle::new(loc, s.size.get()))
+            && self
+                .canvas_rect_drawable(driftwm::canvas::CanvasRect::new(loc, s.size.get()).to_f64())
         {
             let focused = self.gated_suspended_focus() == Some(id);
             self.standin_fades.push(crate::render::StandInFade {
@@ -205,7 +211,7 @@ impl DriftWm {
     pub fn insert_suspended_for_test(
         &mut self,
         id: u64,
-        pos: smithay::utils::Point<i32, smithay::utils::Logical>,
+        pos: impl Into<driftwm::canvas::CanvasLoc>,
         size: smithay::utils::Size<i32, smithay::utils::Logical>,
         app_id: &str,
         display_name: &str,
@@ -233,7 +239,7 @@ impl DriftWm {
     pub fn insert_suspended_csd_for_test(
         &mut self,
         id: u64,
-        pos: smithay::utils::Point<i32, smithay::utils::Logical>,
+        pos: impl Into<driftwm::canvas::CanvasLoc>,
         size: smithay::utils::Size<i32, smithay::utils::Logical>,
         app_id: &str,
         display_name: &str,
@@ -270,7 +276,9 @@ impl DriftWm {
         crate::render::ensure_label(
             &s,
             size,
+            self.canvas_decoration_scale,
             self.decoration_scale,
+            self.texture_limit,
             launching,
             fonts_ready,
             &self.config.decorations,

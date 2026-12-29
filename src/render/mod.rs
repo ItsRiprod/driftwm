@@ -5,6 +5,7 @@ mod annotations;
 mod background;
 mod blur;
 mod bridge;
+mod canvas_edge;
 mod capture;
 mod capture_background;
 mod chrome;
@@ -27,10 +28,14 @@ mod window;
 pub use background::{
     BackgroundElement, init_background, prepare_background_frame, update_background_element,
 };
+#[cfg(test)]
+pub(crate) use background::{SHADER_COMPILE_ERROR, references_uniform};
 pub(crate) use blur::compile_blur_shaders;
 pub use blur::{BlurCache, BlurScratchPool, SharedBlur};
+pub(crate) use bridge::CROSS_GPU_FRAME;
 pub use capture::{
-    capture_work_pending, render_capture_frames, render_screencopy, render_toplevel_captures,
+    capture_work_pending, promote_output_captures, render_capture_frames, render_screencopy,
+    render_toplevel_captures,
 };
 pub(crate) use chrome::WindowChrome;
 pub(crate) use closing::{
@@ -40,8 +45,8 @@ pub(crate) use closing::{
 };
 pub use cursor::build_cursor_elements;
 pub use elements::{
-    OutputRenderElements, PixelSnapRescaleElement, RoundedCornerElement, TileShaderElement,
-    TrimmedElement, WindowTransformElement, painted_rect, painted_size,
+    Nudged, OutputRenderElements, PixelSnapRescaleElement, RoundedCornerElement, TileShaderElement,
+    TrimmedElement, WindowTransformElement, painted_rect, painted_size, zoom_pixel_offset,
 };
 pub use error_bar::ErrorBarCache;
 pub use lifecycle::{
@@ -50,19 +55,29 @@ pub use lifecycle::{
 };
 pub use renderer::{AsGlesRenderer, DriftRenderer};
 pub use screenshot::capture_region_to_png;
+#[cfg(test)]
+pub(crate) use screenshot::{MAX_DIM, MAX_TILE, PngStream, render_bands, render_region};
 pub use shader_chunks::ShaderChunkCache;
+#[cfg(test)]
+pub(crate) use shaders::{BG_TEX_UNIFORMS, BG_UNIFORMS};
 pub use shaders::{
     BorderPhysKey, FillCacheEntry, ShadowPhysKey, compile_border_shader,
     compile_corner_clip_shader, compile_fill_shader, compile_shadow_shader,
 };
+#[cfg(test)]
+pub(crate) use suspended::launching_label;
 pub use tile_chunks::BgChunkCache;
+#[cfg(test)]
+pub(crate) use tile_chunks_tiff::MAX_WHOLE_LOD_DIM;
 
 #[cfg(test)]
 pub(crate) use capture::render_elements_to_rgba;
+pub(crate) use closing::max_texture_size;
 #[cfg(test)]
 pub(crate) use suspended::ensure_label;
 
 use blur::{BlurLayer, BlurRequestData, process_blur_requests};
+use canvas_edge::build_canvas_edge_elements;
 use layers::{build_canvas_layer_elements, build_layer_elements};
 use window::{WindowPlacement, push_window};
 
@@ -94,7 +109,7 @@ pub(super) fn texel_src(texels: Size<i32, Physical>) -> Rectangle<f64, Logical> 
 /// per-fade mutable borrows. `focused`/`launching` are frozen at fade creation.
 struct FadeRender {
     suspended: std::rc::Rc<crate::state::SuspendedWindow>,
-    loc: Point<i32, Logical>,
+    loc: canvas::CanvasLoc,
     focused: bool,
     launching: bool,
     alpha: f32,
@@ -127,6 +142,74 @@ impl WindowRenderAnimation {
             )),
         )
     }
+}
+
+/// Where an animated window's picture is, against where the stage holds it.
+struct Picture {
+    /// What `target` and `visual` are measured from: the camera, or the
+    /// output's corner for a pin.
+    view_origin: Point<f64, Logical>,
+    /// The destination's content origin.
+    target: Point<f64, Logical>,
+    /// The picture's content origin.
+    visual: Point<f64, Logical>,
+    scale: Scale<f64>,
+}
+
+/// The surface origin a window's elements are built at, pre-zoom and relative
+/// to the view, and the transform that carries them to its picture. Placed
+/// here before the position turns into i32 pixels.
+///
+/// Built at the destination when that fits; otherwise at the whole px nearest
+/// the picture, which lands the picture where the far destination would have.
+/// `None` when neither fits, so nothing of the window can reach the output.
+fn drawn_placement(
+    render_loc: Point<f64, Logical>,
+    geom_loc: Point<i32, Logical>,
+    picture: Option<Picture>,
+    output_scale: f64,
+    zoom: f64,
+) -> Option<(Point<f64, Logical>, Option<WindowRenderAnimation>)> {
+    let geom = geom_loc.to_f64();
+    // The chrome rounds logical px to i32 as well, so a scale below 1 buys no
+    // room. The zoom multiplies only after that narrowing, so above 1 the
+    // zoomed position has to fit as well.
+    let bound = canvas::REL_I32_BOUND / (output_scale.max(1.0) * zoom.max(1.0));
+    let fits = |surface: Point<f64, Logical>| {
+        [surface, surface + geom]
+            .iter()
+            .all(|p| p.x.abs() <= bound && p.y.abs() <= bound)
+    };
+    let Some(picture) = picture else {
+        return fits(render_loc).then_some((render_loc, None));
+    };
+    let anchor: Point<f64, Logical> =
+        Point::from((picture.visual.x.round(), picture.visual.y.round()));
+    let at_picture = Point::from((
+        anchor.x - geom.x - picture.view_origin.x,
+        anchor.y - geom.y - picture.view_origin.y,
+    ));
+    if !fits(at_picture) {
+        return None;
+    }
+    let (surface, target) = if fits(render_loc) {
+        (render_loc, picture.target)
+    } else {
+        (at_picture, anchor)
+    };
+    let physical_zoom = output_scale * zoom;
+    let animation = WindowRenderAnimation {
+        origin: Point::from((
+            (surface.x + geom_loc.x as f64) * physical_zoom,
+            (surface.y + geom_loc.y as f64) * physical_zoom,
+        )),
+        offset: Point::from((
+            (picture.visual.x - target.x) * physical_zoom,
+            (picture.visual.y - target.y) * physical_zoom,
+        )),
+        scale: picture.scale,
+    };
+    Some((surface, Some(animation)))
 }
 
 use std::collections::HashMap;
@@ -207,7 +290,6 @@ fn push_corner_clipped_elements<R: DriftRenderer>(
     output_scale: f64,
     animation: Option<WindowRenderAnimation>,
 ) {
-    let aa_scale = (output_scale * zoom) as f32;
     // Clamp radii so a tiny window doesn't get corners wider than half its
     // side. `max_r` is guarded against ≤0 since a degenerate window can
     // briefly have zero size and `clamp(lo, hi)` panics if `lo > hi`.
@@ -220,14 +302,7 @@ fn push_corner_clipped_elements<R: DriftRenderer>(
     ];
     for elem in elems {
         let elem = PixelSnapRescaleElement::from_element(
-            RoundedCornerElement::new(
-                elem,
-                shader.clone(),
-                geometry,
-                clamped,
-                output_scale,
-                aa_scale,
-            ),
+            RoundedCornerElement::new(elem, shader.clone(), geometry, clamped, output_scale, zoom),
             Point::<i32, Physical>::from((0, 0)),
             zoom,
         );
@@ -268,15 +343,24 @@ fn push_plain_elements<R: DriftRenderer>(
     }));
 }
 
-/// Compose windows + SSD chrome + background for a *virtual* viewport at
-/// top-left canvas coord `camera`, `dpi_scale` pixels per canvas unit. DPI is
-/// folded into the render scale with zoom fixed at 1.0, so elements need no
-/// rescale.
+/// Move one placement's whole run by `by` (see [`zoom_pixel_offset`]).
+fn nudge_run<R: DriftRenderer>(run: &mut [OutputRenderElements<R>], by: Point<i32, Physical>) {
+    if by == Point::default() {
+        return;
+    }
+    for elem in run {
+        elem.nudge(by);
+    }
+}
+
+/// Compose windows + SSD chrome for a *virtual* viewport at top-left canvas
+/// coord `camera`, `dpi_scale` pixels per canvas unit; the caller adds the void
+/// and the background beneath. DPI is folded into the render scale with zoom
+/// fixed at 1.0, so elements need no rescale.
 ///
 /// Draws each window through the same `push_window` as `compose_frame`, but
 /// omits blur (the one framebuffer-sampling effect, which would seam across
-/// capture tiles), window animations, coverage (there is no output) and the
-/// live per-output background caches (uses `capture_bg` instead). Everything
+/// capture tiles), window animations and coverage (there is no output). Everything
 /// emitted is a deterministic function of canvas position, so adjacent tiles
 /// stitch with no overlap margin. Layer surfaces, cursor, output outlines, and
 /// the error bar are excluded.
@@ -297,13 +381,12 @@ pub(crate) fn compose_capture_elements(
     camera: Point<f64, Logical>,
     dpi_scale: f64,
     viewport_logical: Size<i32, Logical>,
-    capture_bg: &capture_background::CaptureBackground,
     isolate: Option<&crate::state::StageWindow>,
 ) -> Vec<OutputRenderElements> {
     let zoom = 1.0;
     let output_scale = dpi_scale;
     let scale = Scale::from(dpi_scale);
-    let visible_rect = canvas::visible_canvas_rect(camera.to_i32_round(), viewport_logical, zoom);
+    let visible_rect = canvas::visible_canvas_rect(camera, viewport_logical, zoom);
 
     let focused_window = state.focus_root_window();
 
@@ -326,24 +409,34 @@ pub(crate) fn compose_capture_elements(
                 let Some(loc) = state.stage.position_of(element) else {
                     continue;
                 };
+                // Captures and screenshots want the settled frame, never a
+                // mid-slide one — deliberately un-animated, like the client
+                // arm below.
+                let Some((render_loc, _)) = drawn_placement(
+                    loc.to_f64() - camera,
+                    Point::default(),
+                    None,
+                    output_scale,
+                    zoom,
+                ) else {
+                    continue;
+                };
                 let focused = state.gated_suspended_focus() == Some(s.id);
                 let launching = state.is_suspended_launching(s.id);
                 suspended::push_suspended_element(
                     renderer,
                     s,
-                    loc,
+                    render_loc,
                     focused,
                     launching,
                     1.0,
-                    // Captures and screenshots want the settled frame, never a
-                    // mid-slide one — deliberately un-animated, like the client
-                    // arm below.
                     None,
                     &state.config.decorations,
+                    state.canvas_decoration_scale,
                     state.decoration_scale,
+                    state.texture_limit,
                     &mut state.decorations,
                     &mut state.render,
-                    camera,
                     zoom,
                     scale,
                     &mut normal,
@@ -376,8 +469,8 @@ pub(crate) fn compose_capture_elements(
             )
         };
 
-        let mut bbox = window.bbox_with_popups();
-        bbox.loc += loc - geom_loc;
+        let mut bbox = window.bbox_with_popups().to_f64();
+        bbox.loc += (loc - geom_loc).to_f64();
         let bbox = chrome.reach_around(bbox);
         if !visible_rect.overlaps(bbox) {
             continue;
@@ -399,6 +492,10 @@ pub(crate) fn compose_capture_elements(
                 continue;
             };
             render_loc
+        };
+        let Some((render_loc, _)) = drawn_placement(render_loc, geom_loc, None, output_scale, zoom)
+        else {
+            continue;
         };
         let target = if is_widget { &mut widgets } else { &mut normal };
         // Reuse the bar the live frame rasterized (no re-`update`): keeps
@@ -431,16 +528,10 @@ pub(crate) fn compose_capture_elements(
     } else {
         build_canvas_layer_elements(state, renderer, output_scale, camera, zoom, visible_rect)
     };
-    let bg = capture_bg.tile_elements(
-        camera,
-        viewport_logical,
-        state.start_time.elapsed().as_secs_f32(),
-    );
-    let mut all = Vec::with_capacity(normal.len() + canvas_layers.len() + widgets.len() + bg.len());
+    let mut all = Vec::with_capacity(normal.len() + canvas_layers.len() + widgets.len());
     all.extend(normal);
     all.extend(canvas_layers);
     all.extend(widgets);
-    all.extend(bg);
     all
 }
 
@@ -509,8 +600,8 @@ where
         && !state.render.cached_shader_chunks.contains_key(&name)
     {
         // Reachable while fullscreen, when the window is translucent: anything
-        // that drops the caches outright (config reload, scale or transform
-        // change — see `remove_background_chunks`) rebuilds them here, inside
+        // that drops the caches outright (config reload, or a scale change for
+        // a `cache_shader` background) rebuilds them here, inside
         // the fullscreen frame, instead of deferring the cost to the exit frame.
         // For a gigapixel TIFF that is a whole-LOD decode and six thread spawns
         // on a frame the user is watching a fullscreen window in. Inherent to
@@ -555,7 +646,7 @@ where
     }
 
     let viewport_size = crate::state::output_logical_size(output);
-    let visible_rect = canvas::visible_canvas_rect(camera.to_i32_round(), viewport_size, zoom);
+    let visible_rect = canvas::visible_canvas_rect(camera, viewport_size, zoom);
     let output_scale = output.current_scale().fractional_scale();
     let scale = Scale::from(output_scale);
 
@@ -595,29 +686,31 @@ where
                 let size = s.size.get();
                 let bbox = suspended::cull_rect(&state.config.decorations, s, loc);
                 let element_id = state.stage.id_of(element);
-                if !visible_rect.overlaps(state.window_cull_rect(element_id, bbox)) {
+                let cull = state.window_cull_rect(element_id, bbox);
+                if !visible_rect.overlaps(cull) {
                     continue;
                 }
                 // A stand-in's entry is position-only, so the whole slide lives
                 // in `offset` and there is no stretch: its visual size always
                 // equals the live size, both being `StageElement::size`.
-                let animation = element_id.and_then(|id| {
+                let picture = element_id.and_then(|id| {
                     let v = state.animated_visual(id, loc.to_f64(), size.to_f64());
-                    (v.loc != loc.to_f64()).then(|| {
-                        let physical_zoom = output_scale * zoom;
-                        WindowRenderAnimation {
-                            origin: Point::from((
-                                (loc.x as f64 - camera.x) * physical_zoom,
-                                (loc.y as f64 - camera.y) * physical_zoom,
-                            )),
-                            offset: Point::from((
-                                (v.loc.x - loc.x as f64) * physical_zoom,
-                                (v.loc.y - loc.y as f64) * physical_zoom,
-                            )),
-                            scale: Scale::from(1.0),
-                        }
+                    (v.loc != loc.to_f64()).then_some(Picture {
+                        view_origin: camera,
+                        target: loc.to_f64(),
+                        visual: v.loc,
+                        scale: Scale::from(1.0),
                     })
                 });
+                let Some((render_loc, animation)) = drawn_placement(
+                    loc.to_f64() - camera,
+                    Point::default(),
+                    picture,
+                    output_scale,
+                    zoom,
+                ) else {
+                    continue;
+                };
                 let content = element_id
                     .and_then(|id| state.annotation_window(id.0))
                     .map(|(_, content, _)| content);
@@ -642,16 +735,17 @@ where
                 suspended::push_suspended_element(
                     renderer,
                     s,
-                    loc,
+                    render_loc,
                     focused,
                     launching,
                     1.0,
                     animation,
                     &state.config.decorations,
+                    state.canvas_decoration_scale,
                     state.decoration_scale,
+                    state.texture_limit,
                     &mut state.decorations,
                     &mut state.render,
-                    camera,
                     zoom,
                     scale,
                     &mut zoomed_normal,
@@ -703,10 +797,11 @@ where
         let is_focused = focused_window.as_ref() == Some(window);
         let has_ssd = chrome.frame().ssd_bar;
 
-        let mut bbox = window.bbox_with_popups();
-        bbox.loc += loc - geom_loc;
+        let mut bbox = window.bbox_with_popups().to_f64();
+        bbox.loc += (loc - geom_loc).to_f64();
         let bbox = chrome.reach_around(bbox);
-        if !visible_rect.overlaps(state.window_cull_rect(element_id, bbox)) {
+        let cull = state.window_cull_rect(element_id, bbox);
+        if !visible_rect.overlaps(cull) {
             continue;
         }
 
@@ -746,8 +841,6 @@ where
             || frame_chrome.shadow
             || frame_chrome.border_width > 0
         {
-            let bw = frame_chrome.border_width as f64;
-            let bar = chrome.bar() as f64;
             // A fullscreen entry parks the window on the output at the action,
             // long before the chrome has finished fading out, so through the
             // ramp coverage is judged on the rect it is growing out of — where
@@ -758,29 +851,24 @@ where
             let leaving = (entering_fullscreen.as_ref() == Some(window))
                 .then(|| state.stage.fullscreen_on(&name))
                 .flatten();
-            let (origin, content, scale) = match leaving {
+            let (origin, content, scale, frame_camera) = match leaving {
                 Some(fs) => (
                     Point::from((
-                        fs.saved_location.x as f64 - world_camera.x,
-                        fs.saved_location.y as f64 - world_camera.y,
+                        fs.saved_location.x() - world_camera.x,
+                        fs.saved_location.y() - world_camera.y,
                     )),
                     fs.saved_size,
                     world_zoom,
+                    Some(world_camera),
                 ),
                 None => (
                     render_loc + geom_loc.to_f64(),
                     crate::state::configured_window_size(window),
                     zoom,
+                    (!is_pinned).then_some(view_camera),
                 ),
             };
-            let frame = Rectangle::new(
-                Point::from(((origin.x - bw) * scale, (origin.y - bar - bw) * scale)),
-                Size::from((
-                    (content.w as f64 + 2.0 * bw) * scale,
-                    (content.h as f64 + bar + 2.0 * bw) * scale,
-                )),
-            );
-            canvas::coverage(frame, usable)
+            chrome.coverage(origin, content, scale, frame_camera, usable)
         } else {
             canvas::Coverage::None
         };
@@ -801,29 +889,33 @@ where
         };
         let target_size = geom_size.to_f64();
         let visual = element_id.map(|id| state.animated_visual(id, anim_ref, target_size));
-        let (visual_alpha, window_animation) = match visual {
-            Some(v) if v.loc != anim_ref || v.size != target_size || v.alpha != 1.0 => {
-                let physical_zoom = output_scale * zoom;
-                let content_origin = Point::from((
-                    (render_loc.x + geom_loc.x as f64) * physical_zoom,
-                    (render_loc.y + geom_loc.y as f64) * physical_zoom,
-                ));
-                let animation = WindowRenderAnimation {
-                    origin: content_origin,
-                    offset: Point::from((
-                        (v.loc.x - anim_ref.x) * physical_zoom,
-                        (v.loc.y - anim_ref.y) * physical_zoom,
-                    )),
+        let (visual_alpha, picture) = match visual {
+            Some(v) if v.loc != anim_ref || v.size != target_size || v.alpha != 1.0 => (
+                v.alpha,
+                Some(Picture {
+                    view_origin: if is_pinned {
+                        Point::default()
+                    } else {
+                        view_camera
+                    },
+                    target: anim_ref,
+                    visual: v.loc,
                     // Never magnifies a buffer the client has not redrawn yet.
                     scale: Scale::from(crate::state::window_animation::content_scale(
                         v.size,
                         target_size,
                         v.cap_content,
                     )),
-                };
-                (v.alpha, Some(animation))
-            }
+                }),
+            ),
             _ => (1.0, None),
+        };
+        // From here on the window is placed where it is drawn; the coverage
+        // above stays measured on the destination.
+        let Some((render_loc, window_animation)) =
+            drawn_placement(render_loc, geom_loc, picture, output_scale, zoom)
+        else {
+            continue;
         };
 
         #[cfg(feature = "profile-with-tracy")]
@@ -912,12 +1004,21 @@ where
                 .window_title()
                 .or_else(|| window.app_id_or_class())
                 .unwrap_or_default();
+            // A pinned bar is drawn at zoom 1, where a buffer as dense as the
+            // canvas wants would be shrunk without mipmaps.
+            let bar_scale = if shows_pinned {
+                state.decoration_scale
+            } else {
+                state.canvas_decoration_scale
+            };
             if let Some(deco) = state.decorations.get_mut(chrome.key()) {
                 deco.update(
                     geom_size.w,
                     is_focused,
                     shows_pinned,
+                    bar_scale,
                     state.decoration_scale,
+                    state.texture_limit,
                     &deco_title,
                     chrome.drawn().corner_radius,
                     &state.config.decorations,
@@ -944,33 +1045,39 @@ where
         );
 
         if wants_blur && run.head > 0 {
-            let screen_loc: Point<i32, Logical> =
-                Point::from(((render_loc.x * zoom) as i32, (render_loc.y * zoom) as i32));
-            let screen_size: Size<i32, Logical> = (
-                (geom_size.w as f64 * zoom).ceil() as i32,
-                ((geom_size.h + chrome.bar()) as f64 * zoom).ceil() as i32,
-            )
-                .into();
-            let screen_rect = painted_rect(
-                Rectangle::new(
-                    if has_ssd {
-                        Point::from((
-                            screen_loc.x,
-                            screen_loc.y - (chrome.bar() as f64 * zoom) as i32,
-                        ))
-                    } else {
-                        // CSD: geometry starts at render_loc + geo.loc.
-                        let geo = window.geometry();
-                        Point::from((
-                            ((render_loc.x + geo.loc.x as f64) * zoom) as i32,
-                            ((render_loc.y + geo.loc.y as f64) * zoom) as i32,
-                        ))
-                    },
-                    screen_size,
+            let screen_rect = if zoom > 1.0 {
+                // Magnified, the frost covers what the run shows: the zoomed
+                // logical rect lands up to `zoom` px off the window.
+                run.shown
+            } else {
+                let screen_loc: Point<i32, Logical> =
+                    Point::from(((render_loc.x * zoom) as i32, (render_loc.y * zoom) as i32));
+                let screen_size: Size<i32, Logical> = (
+                    (geom_size.w as f64 * zoom).ceil() as i32,
+                    ((geom_size.h + chrome.bar()) as f64 * zoom).ceil() as i32,
                 )
-                .to_f64(),
-                Scale::from(output_scale),
-            );
+                    .into();
+                painted_rect(
+                    Rectangle::new(
+                        if has_ssd {
+                            Point::from((
+                                screen_loc.x,
+                                screen_loc.y - (chrome.bar() as f64 * zoom) as i32,
+                            ))
+                        } else {
+                            // CSD: geometry starts at render_loc + geo.loc.
+                            let geo = window.geometry();
+                            Point::from((
+                                ((render_loc.x + geo.loc.x as f64) * zoom) as i32,
+                                ((render_loc.y + geo.loc.y as f64) * zoom) as i32,
+                            ))
+                        },
+                        screen_size,
+                    )
+                    .to_f64(),
+                    Scale::from(output_scale),
+                )
+            };
             // Frost tracks the animated window's visual rect, not its instant
             // logical position (accepted cost: a frosted animation re-blurs at
             // frame rate, throttled by `animate_blur_fps` like a drag).
@@ -1021,7 +1128,7 @@ where
             let skip_clipped_out = client_blur && region_rects.is_none() && !window_blur;
 
             if !skip_clipped_out {
-                blur_requests.push(BlurRequestData {
+                let request = BlurRequestData {
                     surface_id: wl_surface.id(),
                     screen_rect,
                     elem_start: run.start,
@@ -1043,7 +1150,19 @@ where
                         BlurLayer::Normal
                     },
                     region_rects,
-                });
+                    full_size: screen_rect.size,
+                    clip_offset: Point::default(),
+                };
+                // Magnified, the full rect outgrows the output by the zoom. At
+                // or below 1 it stays whole: clipping a window that overhangs
+                // an edge would move its blur's sampling and change pixels.
+                if zoom > 1.0 {
+                    let output_size = crate::state::output_logical_size(output)
+                        .to_physical_precise_round(output_scale);
+                    blur_requests.extend(request.clipped_to_output(output_size));
+                } else {
+                    blur_requests.push(request);
+                }
             }
         }
     }
@@ -1067,7 +1186,10 @@ where
         let fades: Vec<FadeRender> = state
             .standin_fades
             .iter()
-            .filter(|f| visible_rect.overlaps(Rectangle::new(f.loc, f.suspended.size.get())))
+            .filter(|f| {
+                visible_rect
+                    .overlaps(canvas::CanvasRect::new(f.loc, f.suspended.size.get()).to_f64())
+            })
             .map(|f| {
                 let shrink = f.shrink_scale();
                 let size = f.suspended.size.get();
@@ -1075,8 +1197,8 @@ where
                 // Shrink toward the centre of the frame the stand-in occupied
                 // (its body plus the bar strip above it).
                 let centre = Point::<f64, Physical>::from((
-                    (f.loc.x as f64 - camera.x + size.w as f64 / 2.0) * zoom * output_scale,
-                    (f.loc.y as f64 - camera.y - bar as f64 / 2.0 + size.h as f64 / 2.0)
+                    (f.loc.x() - camera.x + size.w as f64 / 2.0) * zoom * output_scale,
+                    (f.loc.y() - camera.y - bar as f64 / 2.0 + size.h as f64 / 2.0)
                         * zoom
                         * output_scale,
                 ));
@@ -1098,16 +1220,17 @@ where
             suspended::push_suspended_element(
                 renderer,
                 &fade.suspended,
-                fade.loc,
+                fade.loc.to_f64() - camera,
                 fade.focused,
                 fade.launching,
                 fade.alpha,
                 fade.animation,
                 &state.config.decorations,
+                state.canvas_decoration_scale,
                 state.decoration_scale,
+                state.texture_limit,
                 &mut state.decorations,
                 &mut state.render,
-                camera,
                 zoom,
                 scale,
                 &mut zoomed_closing,
@@ -1164,14 +1287,22 @@ where
         build_output_outline_elements(state, renderer, output, camera, zoom, viewport_size)
     };
 
+    let (canvas_line_elements, canvas_void_elements) = if fullscreen_conceals {
+        (Vec::new(), Vec::new())
+    } else {
+        build_canvas_edge_elements(state, output, camera, zoom)
+    };
+
     let bg_elements: Vec<OutputRenderElements<R>> = if fullscreen_conceals {
         vec![]
     } else if let Some(cache) = state.render.cached_shader_chunks.get_mut(&output.name()) {
-        cache
-            .render_elements(visible_rect, renderer.as_gles_renderer(), camera, zoom)
-            .into_iter()
-            .map(OutputRenderElements::TileBgChunk)
-            .collect()
+        cache.render_elements(
+            visible_rect,
+            renderer.as_gles_renderer(),
+            camera,
+            zoom,
+            scale,
+        )
     } else if let Some(cache) = state.render.cached_tile_chunks.get_mut(&output.name()) {
         // 8 GLES uploads/frame: decode is off-thread, so render-time per
         // blob is the only constraint. import_memory of a 256×256 RGBA8 is
@@ -1179,7 +1310,7 @@ where
         // the slow path and drains a worker burst in one frame on fast
         // hardware. Coarser-LOD overlays + fallback plane cover undrained.
         cache.ensure_visible_loaded(visible_rect, renderer.as_gles_renderer(), zoom, 8);
-        tile_chunks::chunk_render_elements(cache, visible_rect, camera, zoom)
+        tile_chunks::chunk_render_elements(cache, visible_rect, camera, zoom, scale)
             .into_iter()
             .map(OutputRenderElements::TileBgChunk)
             .collect()
@@ -1249,7 +1380,9 @@ where
             + zoomed_widgets.len()
             + annotations_below.len()
             + bottom_elements.len()
+            + canvas_line_elements.len()
             + outline_elements.len()
+            + canvas_void_elements.len()
             + bg_elements.len()
             + background_layer_elements.len(),
     );
@@ -1257,7 +1390,9 @@ where
     // Everything from bottom_elements down is scene background for the
     // shared animated blur (below all windows and widgets).
     let background_suffix = bottom_elements.len()
+        + canvas_line_elements.len()
         + outline_elements.len()
+        + canvas_void_elements.len()
         + bg_elements.len()
         + background_layer_elements.len();
     all_elements.extend(cursor_elements);
@@ -1271,7 +1406,9 @@ where
     all_elements.extend(zoomed_widgets);
     all_elements.extend(annotations_below);
     all_elements.extend(bottom_elements);
+    all_elements.extend(canvas_line_elements);
     all_elements.extend(outline_elements);
+    all_elements.extend(canvas_void_elements);
     all_elements.extend(bg_elements);
     all_elements.extend(background_layer_elements);
     let background_start = all_elements.len() - background_suffix;
@@ -1431,17 +1568,26 @@ fn build_output_outline_elements<R: DriftRenderer>(
         let (other_camera, other_zoom) = state.world_view(other);
         let other_size = crate::state::output_logical_size(other);
 
-        let other_canvas =
-            canvas::visible_canvas_rect(other_camera.to_i32_round(), other_size, other_zoom);
+        let other_canvas = canvas::visible_canvas_rect(other_camera, other_size, other_zoom);
 
         // Transform to screen coords on *this* output.
-        let screen_x = ((other_canvas.loc.x as f64 - camera.x) * zoom) as i32;
-        let screen_y = ((other_canvas.loc.y as f64 - camera.y) * zoom) as i32;
-        let screen_w = (other_canvas.size.w as f64 * zoom) as i32;
-        let screen_h = (other_canvas.size.h as f64 * zoom) as i32;
-
+        let screen = Rectangle::<f64, Logical>::new(
+            Point::from((
+                (other_canvas.loc.x - camera.x) * zoom,
+                (other_canvas.loc.y - camera.y) * zoom,
+            )),
+            Size::from((other_canvas.size.w * zoom, other_canvas.size.h * zoom)),
+        );
         let vp = Rectangle::from_size(viewport_size);
-        let outline_rect = Rectangle::new((screen_x, screen_y).into(), (screen_w, screen_h).into());
+        // Skipped in f64 first: an outline far off this view would not survive
+        // the i32 conversion below.
+        if !vp.to_f64().overlaps(screen) {
+            continue;
+        }
+        let outline_rect = Rectangle::new(
+            (screen.loc.x as i32, screen.loc.y as i32).into(),
+            (screen.size.w as i32, screen.size.h as i32).into(),
+        );
         if !vp.overlaps(outline_rect) {
             continue;
         }

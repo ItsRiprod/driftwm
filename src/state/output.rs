@@ -1,19 +1,25 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
+use calloop::timer::{TimeoutAction, Timer};
+use smithay::backend::drm::DrmError;
 use smithay::desktop::Window;
-use smithay::output::Output;
+use smithay::output::{Mode, Output, Scale};
 use smithay::utils::{Logical, Point};
 use smithay::wayland::seat::WaylandFocus;
 
-use driftwm::canvas::{ScreenPos, clamp_to_output};
+use driftwm::canvas::{CanvasLoc, ScreenPos, clamp_to_output};
 use driftwm::config::OutputPosition;
+use driftwm::output_scale::{LayoutRect, OutputRects, guess_scale, scale_gap};
+use driftwm::protocols::output_management::{ModeInfo, OutputHeadState};
+use driftwm::sharp_zoom::{ZoomRest, sharp_scale};
 use driftwm::stage::StageElement;
 
 #[cfg(test)]
 use super::OutputState;
 use super::{
-    CameraSeed, DriftWm, SessionLock, StageWindow, canvas_render_loc, init_output_state,
-    output_logical_size, output_state,
+    CameraSeed, DriftWm, ErrorSource, SessionLock, StageWindow, canvas_render_loc,
+    init_output_state, output_logical_size, output_state,
 };
 
 impl DriftWm {
@@ -23,6 +29,14 @@ impl DriftWm {
         self.space.outputs().find(|o| o.name() == name).cloned()
     }
 
+    /// `output` is this very mapped output, not a placeholder. Identity, never
+    /// the name: a handle a client kept from before an output went off and on
+    /// again carries the name of the output that replaced it.
+    pub fn output_is_live(&self, output: &Output) -> bool {
+        self.space.outputs().any(|o| o == output)
+            && !self.disconnected_outputs.contains(&output.name())
+    }
+
     /// The output the pointer is currently on; falls back to the first output.
     pub fn active_output(&self) -> Option<Output> {
         self.focused_output
@@ -30,10 +44,17 @@ impl DriftWm {
             .or_else(|| self.space.outputs().next().cloned())
     }
 
-    /// Output whose viewport contains the element's center, or the active
-    /// output if it isn't visible on any. Element-generic: a stand-in resolves
-    /// by center containment exactly like a client (it never pins, so the
-    /// pin short-circuit is simply inert for it).
+    /// The output an element is on: its pin's, the one it is fullscreen on, the
+    /// active output if no fullscreen window covers it and its viewport contains
+    /// the element's center, else the first uncovered output whose viewport
+    /// does, else the first output whose viewport does, else the active output.
+    /// Viewports overlap by default, so the pointer's output has to win over
+    /// registration order or every per-output decision about the element would
+    /// follow the first-plugged monitor. A covered output's parked view shows
+    /// nothing the user sees, so it is the answer only when no uncovered
+    /// output shows the element: otherwise an activation would exit a
+    /// fullscreen window for an element in plain view elsewhere.
+    /// Element-generic: a stand-in resolves by center containment like a client.
     pub fn output_for_window<Q>(&self, window: &Q) -> Option<Output>
     where
         StageWindow: PartialEq<Q>,
@@ -43,14 +64,32 @@ impl DriftWm {
         if let Some(site) = self.stage.pin_of(window) {
             return self.output_by_name(&site.output);
         }
+        // A fullscreen window is parked at its output's camera origin, which
+        // another output with an overlapping view can show too.
+        if let Some(name) = self.stage.fullscreen_output_of(window) {
+            return self.output_by_name(name);
+        }
         let loc = self.stage.position_of(window)?;
         let size = window.size();
-        let center: Point<f64, Logical> = Point::from((
-            loc.x as f64 + size.w as f64 / 2.0,
-            loc.y as f64 + size.h as f64 / 2.0,
-        ));
-        self.output_showing_canvas_point(center)
+        let center: Point<f64, Logical> =
+            Point::from((loc.x() + size.w as f64 / 2.0, loc.y() + size.h as f64 / 2.0));
+        self.active_output()
+            .filter(|active| {
+                !self.is_output_fullscreen(active) && self.output_shows_canvas_point(active, center)
+            })
+            .or_else(|| self.uncovered_output_showing_canvas_point(center))
+            .or_else(|| self.output_showing_canvas_point(center))
             .or_else(|| self.active_output())
+    }
+
+    /// `output_showing_canvas_point`, skipping outputs a fullscreen window covers.
+    fn uncovered_output_showing_canvas_point(&self, point: Point<f64, Logical>) -> Option<Output> {
+        self.space
+            .outputs()
+            .find(|output| {
+                !self.is_output_fullscreen(output) && self.output_shows_canvas_point(output, point)
+            })
+            .cloned()
     }
 
     /// True if `output`'s viewport currently shows the canvas point.
@@ -59,19 +98,16 @@ impl DriftWm {
             let os = output_state(output);
             (os.camera, os.zoom)
         };
-        let visible = driftwm::canvas::visible_canvas_rect(
-            camera.to_i32_round(),
-            output_logical_size(output),
-            zoom,
-        );
-        visible.contains(Point::from((point.x as i32, point.y as i32)))
+        let visible =
+            driftwm::canvas::visible_canvas_rect(camera, output_logical_size(output), zoom);
+        visible.contains(CanvasLoc::truncated(point).to_f64())
     }
 
     /// First output whose viewport shows the canvas point. Callers that have a
     /// preferred output (the pointer's, say) should test it with
-    /// `output_shows_canvas_point` first: viewports overlap by default — every
-    /// output starts centered on the canvas origin — so the first match is
-    /// registration order, not proximity.
+    /// `output_shows_canvas_point` first, as `output_for_window` does: viewports
+    /// overlap by default — every output starts centered on `[navigation] home`
+    /// — so the first match is registration order, not proximity.
     pub fn output_showing_canvas_point(&self, point: Point<f64, Logical>) -> Option<Output> {
         self.space
             .outputs()
@@ -172,9 +208,18 @@ impl DriftWm {
         };
         output.change_current_state(None, None, None, Some(position));
 
-        // Each new output gets its own camera centered on its viewport.
+        // Each new output gets its own camera, its viewport centered on home,
+        // or on the canvas point nearest it so a fresh monitor does not open
+        // on the void.
         let logical = output_logical_size(output);
-        let camera = Point::from((-(logical.w as f64) / 2.0, -(logical.h as f64) / 2.0));
+        let home = match self.canvas_bounds_connecting(Some(logical)) {
+            Some(rect) => rect.nearest_inside(self.config.home),
+            None => self.config.home,
+        };
+        let camera = Point::from((
+            home.x - logical.w as f64 / 2.0,
+            home.y - logical.h as f64 / 2.0,
+        ));
         init_output_state(output, camera, self.config.drift, position);
 
         // Restore per-output camera/zoom from the state file if available. The
@@ -188,13 +233,27 @@ impl DriftWm {
         // output the retire above has just refreshed it.
         let held = self.unplugged_cameras.get(&output.name()).copied();
         if let Some((seed, saved_zoom)) = held.or_else(|| saved.get(&output.name()).copied()) {
-            let saved_cam = seed.resolve(saved_zoom, logical);
-            if super::session_store::valid_camera_seed(saved_cam, saved_zoom) {
+            // A zoom outside the configured range is clamped on the view's
+            // centre, not discarded; only one no config could allow is.
+            let zoom = if (driftwm::canvas::MIN_ZOOM_FLOOR..=driftwm::canvas::ZOOM_MAX_LIMIT)
+                .contains(&saved_zoom)
+            {
+                let lower = self
+                    .config
+                    .zoom_min
+                    .fixed_floor()
+                    .unwrap_or(driftwm::canvas::MIN_ZOOM_FLOOR);
+                saved_zoom.clamp(lower, self.config.zoom_max)
+            } else {
+                saved_zoom
+            };
+            let saved_cam = seed.resolve_rezoomed(saved_zoom, zoom, logical);
+            if super::session_store::valid_camera_seed(saved_cam, zoom) {
                 let mut os = output_state(output);
                 os.camera = saved_cam;
-                os.zoom = saved_zoom;
+                os.zoom = zoom;
                 tracing::info!(
-                    "output {}: restored camera ({:.1}, {:.1}) zoom {saved_zoom:.2}",
+                    "output {}: restored camera ({:.1}, {:.1}) zoom {zoom:.2}",
                     output.name(),
                     saved_cam.x,
                     saved_cam.y,
@@ -225,19 +284,27 @@ impl DriftWm {
         }
 
         // Map at the potentially-restored camera.
-        let effective_camera = output_state(output).camera;
+        let effective_camera = {
+            let mut os = output_state(output);
+            os.synced_camera = CanvasLoc::rounded(os.camera);
+            os.synced_zoom = os.zoom;
+            // A restored view is at rest: windows that kept a sharp scale
+            // across the unplug are not told plain, then sharp again.
+            os.sharp_rest = ZoomRest::seeded(os.zoom);
+            os.camera
+        };
         self.space
             .map_output(output, effective_camera.to_i32_round());
-        self.recompute_decoration_scale();
+        self.recompute_canvas_density();
 
-        // Both are no-ops when no windows exist, so this is safe at boot too.
+        // A no-op when no windows exist, so this is safe at boot too.
         self.reassign_orphaned_pinned(output);
-        driftwm::protocols::foreign_toplevel::send_output_enter_all(
-            &mut self.foreign_toplevel_state,
-            output,
-        );
-        // ext-workspace output_enter follows once the client binds the new
-        // wl_output global (`OutputHandler::output_bound`), which it hasn't yet.
+        self.update_scale_gap_error();
+        // No client has bound the new wl_output global yet: none may be
+        // dispatched between its creation and here. Foreign-toplevel and
+        // ext-workspace output_enter follow each bind
+        // (`OutputHandler::output_bound`), the former only for an output
+        // already mapped.
     }
 
     /// Backend-independent disconnect policy for an output. Runs whether the
@@ -315,7 +382,11 @@ impl DriftWm {
         // per-output state on every motion. Cancel before the output goes away.
         if let Some(pointer) = self.seat.get_pointer() {
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-            pointer.unset_grab(self, serial, 0);
+            pointer.unset_grab(
+                self,
+                serial,
+                smithay::backend::input::InputTime::from_millis(0),
+            );
         }
         if self.gesture_output.as_ref().is_some_and(|go| go == output) {
             self.gesture_output = None;
@@ -331,11 +402,13 @@ impl DriftWm {
         self.lock_surfaces.remove(output);
         self.redraws_needed.remove(output);
         self.stop_awaiting_lock_frame(output);
+        self.dpms_off_outputs.remove(output);
+        self.pending_dpms.remove(output);
 
         if is_last {
             // Keep the Output mapped as a virtual placeholder so active_output()
-            // and other queries stay Some while no monitor is attached. The DRM
-            // surface and wl_output global are already gone, so it's purely an
+            // and other queries stay Some while no monitor is attached. It has no
+            // DRM surface and its wl_output global is retired, so it's purely an
             // input-routing/coordinate-system anchor.
             tracing::warn!(
                 "Last output disconnected — keeping virtual output '{}'",
@@ -352,8 +425,6 @@ impl DriftWm {
             self.recompute_decoration_scale();
             output_state(output).fullscreen_return = None;
             self.stage.take_fullscreen(&output.name());
-            self.dpms_off_outputs.remove(output);
-            self.pending_dpms.remove(output);
             self.hot_corner_latch.take_if(|(o, _)| o == output);
 
             if self.focused_output.as_ref().is_some_and(|fo| fo == output) {
@@ -384,6 +455,9 @@ impl DriftWm {
                 }
             }
         }
+        self.update_scale_gap_error();
+        // Its output-power objects fail once it is unmapped or a placeholder.
+        driftwm::protocols::output_power::OutputPowerState::refresh(self);
 
         // Last, so neither this output's lock surface nor the active output
         // still naming this one can steer the pick.
@@ -401,6 +475,227 @@ impl DriftWm {
                     self.update_keyboard_focus(serial);
                 }
             }
+        }
+    }
+
+    /// Disable and schedule removal of a `wl_output` global.
+    pub fn remove_output_global(
+        &mut self,
+        global: smithay::reexports::wayland_server::backend::GlobalId,
+    ) {
+        self.display_handle
+            .disable_global::<DriftWm>(global.clone());
+        let dh = self.display_handle.clone();
+        let timer = Timer::from_duration(Duration::from_secs(10));
+        if let Err(e) = self
+            .loop_handle
+            .insert_source(timer, move |_, _, _: &mut DriftWm| {
+                dh.remove_global::<DriftWm>(global.clone());
+                TimeoutAction::Drop
+            })
+        {
+            tracing::warn!("Failed to schedule wl_output global removal: {e:?}");
+        }
+    }
+
+    /// Disables an output at runtime through the disconnect machinery.
+    /// `Err` if the DRM surface could not be cleared; the head stays enabled.
+    pub fn disable_output(&mut self, output: &Output) -> Result<(), DrmError> {
+        let name = output.name();
+        // A placeholder is a mapped output too.
+        let is_last = self.space.outputs().count() <= 1;
+
+        // Stop scanout before the policy can keep this output as a placeholder,
+        // which has no DRM surface. The global's teardown stays after
+        // output_disconnected so the client-facing leaves reach a valid global.
+        if let Some(device) = self
+            .udev_devices
+            .values()
+            .find(|device| device.crtc_for_output(output).is_some())
+            .cloned()
+        {
+            match device.clear_surface_for_output(output) {
+                // Only a successful clear drops smithay's pending_frame; after a
+                // failed one a flip is still in the air, and forgetting the
+                // CRTC's frame state would miscount the next VBlank.
+                Ok(Some(crtc)) => {
+                    self.frames_pending.remove(&crtc);
+                    self.rejected_flip_retried.remove(&crtc);
+                    self.fence_failures.remove(&crtc);
+                    self.forget_lock_frame(crtc);
+                    if let Some(token) = self.estimated_vblank_timers.remove(&crtc) {
+                        self.loop_handle.remove(token);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    // Nothing is unmapped yet; keep rendering and let Apply report it.
+                    self.redraws_needed.insert(output.clone());
+                    return Err(e);
+                }
+            }
+        }
+
+        self.output_disconnected(output, is_last);
+        self.active_outputs.remove(output);
+        self.disabled_outputs.insert(name.clone(), output.clone());
+        self.redraws_needed.remove(output);
+        self.pending_mode_changes.remove(&name);
+        if let Some(global) = self.output_globals.remove(&name) {
+            self.remove_output_global(global);
+        }
+        Ok(())
+    }
+
+    /// Turns `off` back on as a new `Output`, the way a replug comes back: a
+    /// client that kept a `wl_output` of the old one, which it cannot release
+    /// below version 3, must hear no `wl_surface.enter` on it.
+    /// Returns the new output, in `mode` if given, and at the scale for that
+    /// mode if `off`'s scale follows its mode.
+    pub fn enable_output(&mut self, off: &Output, mode: Option<Mode>) -> Output {
+        let name = off.name();
+        let mode = mode.or(off.current_mode());
+        let scale = mode
+            .and_then(|mode| self.scale_for_new_mode(off, mode))
+            .unwrap_or(off.current_scale());
+        let fresh = Output::new(name.clone(), off.physical_properties());
+        fresh.change_current_state(mode, Some(off.current_transform()), Some(scale), None);
+        if let Some(mode) = mode {
+            fresh.set_preferred(mode);
+        }
+        let device = self
+            .udev_devices
+            .values()
+            .find(|device| device.crtc_for_output(off).is_some())
+            .cloned();
+        if let Some(device) = &device {
+            device.replace_output(off, &fresh);
+        }
+        self.disabled_outputs.remove(&name);
+        self.redraws_needed.remove(off);
+
+        // The view comes from `unplugged_cameras`, which the off filled.
+        self.output_connected(&fresh, &HashMap::new());
+        {
+            let (backend_owned_mode, render_only_transform) = {
+                let os = output_state(off);
+                (os.backend_owned_mode, os.render_only_transform)
+            };
+            let mut os = output_state(&fresh);
+            os.backend_owned_mode = backend_owned_mode;
+            os.render_only_transform = render_only_transform;
+        }
+
+        let global = fresh.create_global::<DriftWm>(&self.display_handle);
+        self.output_globals.insert(name, global);
+        // Only the udev backend reports the lock frames a member is awaited for.
+        if device.is_some() {
+            self.active_outputs.insert(fresh.clone());
+        }
+        self.redraws_needed.insert(fresh.clone());
+        fresh
+    }
+
+    /// The scale `output`, just made in `mode`, connects at: its config
+    /// entry's, else the one its physical size and `mode` call for.
+    pub fn connect_scale(&self, output: &Output, mode: Mode) -> f64 {
+        let (scale, automatic) = self.wanted_scale(output, Some(mode));
+        if automatic {
+            log_auto_scale(output, mode, scale);
+        }
+        scale
+    }
+
+    /// The scale `output` takes in `mode`: its config entry's, else the one its
+    /// physical size and `mode` call for (1 with no mode), with `true` for the
+    /// latter.
+    pub(super) fn wanted_scale(&self, output: &Output, mode: Option<Mode>) -> (f64, bool) {
+        match self
+            .config
+            .output_config(&output.name())
+            .and_then(|c| c.scale)
+        {
+            Some(scale) => (scale, false),
+            None => (mode.map_or(1.0, |mode| auto_scale(output, mode)), true),
+        }
+    }
+
+    /// `output`'s scale is automatic, so a new mode brings the scale for it:
+    /// the backend does not own its mode, its config entry gives no scale, and
+    /// its scale is the one its current mode calls for. A scale a client set
+    /// to that same value counts, as the rule picks it anyway.
+    fn scale_follows_mode(&self, output: &Output) -> bool {
+        let backend_owned = output_state(output).backend_owned_mode;
+        !backend_owned
+            && self
+                .config
+                .output_config(&output.name())
+                .and_then(|c| c.scale)
+                .is_none()
+            && output.current_scale().fractional_scale() == current_auto_scale(output)
+    }
+
+    /// The scale `output` takes with `mode`, where its scale follows its mode
+    /// and `mode` calls for another one. Reads the old mode, so callers ask
+    /// before writing the new one.
+    fn scale_for_new_mode(&self, output: &Output, mode: Mode) -> Option<Scale> {
+        if !self.scale_follows_mode(output) {
+            return None;
+        }
+        let scale = auto_scale(output, mode);
+        if scale == output.current_scale().fractional_scale() {
+            return None;
+        }
+        log_auto_scale(output, mode, scale);
+        Some(Scale::Fractional(scale))
+    }
+
+    /// Writes `mode`, which the backend has just staged, into `output`, with
+    /// the scale for it where the scale follows the mode.
+    pub fn mode_landed(&mut self, output: &Output, mode: Mode) {
+        let scale = self.scale_for_new_mode(output, mode);
+        output.change_current_state(Some(mode), None, scale, None);
+        output.set_preferred(mode);
+        self.output_geometry_changed(output);
+    }
+
+    /// The head an output-management client sees for `output`. An enabled
+    /// head's current mode is appended when `modes` lacks it (a CVT mode this
+    /// compositor made), so something is marked current.
+    pub fn output_head_state(&self, output: &Output, mut modes: Vec<ModeInfo>) -> OutputHeadState {
+        let name = output.name();
+        let enabled = !self.disabled_outputs.contains_key(&name);
+        let current_mode_index = output.current_mode().filter(|_| enabled).map(|mode| {
+            modes
+                .iter()
+                .position(|m| {
+                    m.width == mode.size.w && m.height == mode.size.h && m.refresh == mode.refresh
+                })
+                .unwrap_or_else(|| {
+                    modes.push(ModeInfo {
+                        width: mode.size.w,
+                        height: mode.size.h,
+                        refresh: mode.refresh,
+                        preferred: false,
+                    });
+                    modes.len() - 1
+                })
+        });
+        let physical = output.physical_properties();
+        let position = output_state(output).layout_position;
+        OutputHeadState {
+            description: format!("{} {} ({name})", physical.make, physical.model),
+            name,
+            make: physical.make,
+            model: physical.model,
+            serial_number: physical.serial_number,
+            physical_size: (physical.size.w, physical.size.h),
+            modes,
+            enabled,
+            current_mode_index,
+            position: (position.x, position.y),
+            transform: output.current_transform(),
+            scale: output.current_scale().fractional_scale(),
         }
     }
 
@@ -552,27 +847,161 @@ impl DriftWm {
     pub fn update_output_from_camera(&mut self) {
         let mut changed = false;
         for output in self.space.outputs().cloned().collect::<Vec<_>>() {
-            let cam = output_state(&output).camera.to_i32_round();
-            if self.space.output_geometry(&output).map(|g| g.loc) != Some(cam) {
-                changed = true;
-            }
-            self.space.map_output(&output, cam);
+            // An output with no mode has no geometry, and counts as changed on
+            // every sync.
+            let has_geometry = self.space.output_geometry(&output).is_some();
+            let camera = {
+                let mut os = output_state(&output);
+                let synced = CanvasLoc::rounded(os.camera);
+                if !has_geometry || os.synced_camera != synced || os.synced_zoom != os.zoom {
+                    changed = true;
+                }
+                os.synced_camera = synced;
+                os.synced_zoom = os.zoom;
+                os.camera
+            };
+            self.space.map_output(&output, camera.to_i32_round());
         }
         if changed {
             self.sync_pinned_locs();
         }
     }
 
-    /// Recompute `decoration_scale` from current outputs. Call after output
-    /// add/remove/scale change so SSD buffers re-render at the right density.
+    /// Recompute `decoration_scale` and `canvas_decoration_scale` from current
+    /// outputs. Call after output add/remove/scale change, and whenever an
+    /// output's sharp factor changes, so SSD buffers re-render at the right
+    /// density. With every factor at 1 the two are equal.
+    ///
+    /// An output holding a fullscreen return view counts with the factor it
+    /// rested at, which its settle keeps: entering and leaving a fullscreen
+    /// that restores the same zoom redraws no bar.
     pub fn recompute_decoration_scale(&mut self) {
-        let max_scale = self
+        let (mut plain, mut canvas) = (1.0_f64, 1.0_f64);
+        for output in self.space.outputs() {
+            let scale = output.current_scale().fractional_scale();
+            let factor = output_state(output).sharp_rest.factor();
+            plain = plain.max(scale);
+            canvas = canvas.max(sharp_scale(scale, factor));
+        }
+        self.decoration_scale = plain.ceil() as i32;
+        self.canvas_decoration_scale = canvas.ceil() as i32;
+    }
+
+    /// Everything that follows a change of `output`'s mode, scale, transform or
+    /// layout position. Call after the `change_current_state` that made it.
+    pub fn output_geometry_changed(&mut self, output: &Output) {
+        // First: the usable area is the old one until the layers are arranged.
+        smithay::desktop::layer_map_for_output(output).arrange();
+        self.recompute_decoration_scale();
+        self.tell_output_scale(output);
+        let size = output_logical_size(output);
+        self.resize_fullscreen_for_output(output, size);
+        self.resize_lock_surface_for_output(output, size);
+        self.render
+            .output_geometry_changed(&output.name(), output.current_scale().fractional_scale());
+        // Every output: the decoration scale is shared, and the others draw an
+        // outline of this one's viewport.
+        self.mark_all_dirty();
+        self.output_config_dirty = true;
+        self.update_scale_gap_error();
+    }
+
+    /// Shows in the error bar when an automatic scale has cut two outputs
+    /// apart: they would touch with those outputs at scale 1, and are not
+    /// connected now. Run wherever the outputs, their positions, their scales
+    /// or the config's say over them change, never per frame.
+    pub fn update_scale_gap_error(&mut self) {
+        let rects: Vec<_> = self
             .space
             .outputs()
-            .map(|o| o.current_scale().fractional_scale())
-            .fold(1.0_f64, f64::max);
-        self.decoration_scale = max_scale.ceil() as i32;
+            .filter(|o| !self.disconnected_outputs.contains(&o.name()))
+            .map(|o| {
+                let position = output_state(o).layout_position;
+                let size = output_logical_size(o);
+                let now = LayoutRect {
+                    x: position.x,
+                    y: position.y,
+                    w: size.w,
+                    h: size.h,
+                };
+                let at_one = match o.current_mode() {
+                    Some(mode) if self.scale_follows_mode(o) => {
+                        let size = o.current_transform().transform_size(mode.size);
+                        LayoutRect {
+                            w: size.w,
+                            h: size.h,
+                            ..now
+                        }
+                    }
+                    _ => now,
+                };
+                (o.name(), o.current_scale().fractional_scale(), now, at_one)
+            })
+            .collect();
+        let outputs: Vec<_> = rects
+            .iter()
+            .map(|(name, _, now, at_one)| OutputRects {
+                name,
+                now: *now,
+                at_one: *at_one,
+            })
+            .collect();
+        match scale_gap(&outputs) {
+            Some((scaled, other)) => {
+                let scale = rects
+                    .iter()
+                    .find(|(name, ..)| name == scaled)
+                    .map_or(1.0, |(_, scale, ..)| *scale);
+                self.set_error(
+                    ErrorSource::Outputs,
+                    format!(
+                        "outputs: {scaled} at scale {scale} leaves a gap to {other}, \
+                         the pointer cannot cross. Set scale or position in [[outputs]]"
+                    ),
+                );
+            }
+            None => self.clear_error(ErrorSource::Outputs),
+        }
     }
+
+    /// Tell `output`'s screen-anchored layers and its lock surface the output's
+    /// scale. Call after the scale may have changed: they hear it otherwise
+    /// only at creation or on a commit, and a layer whose size the change
+    /// leaves alone makes none. Windows and canvas layers follow through the
+    /// membership pass, which reads the scale anew each time.
+    pub fn tell_output_scale(&self, output: &Output) {
+        for layer in smithay::desktop::layer_map_for_output(output).layers() {
+            crate::handlers::layer_shell::send_layer_preferred_scale(layer, output);
+        }
+        if let Some(lock) = self.lock_surfaces.get(output) {
+            crate::handlers::send_lock_preferred_scale(lock, output);
+        }
+    }
+}
+
+/// The scale `output`'s physical size calls for in `mode`.
+fn auto_scale(output: &Output, mode: Mode) -> f64 {
+    let size_mm = output.physical_properties().size;
+    guess_scale((size_mm.w, size_mm.h), (mode.size.w, mode.size.h))
+}
+
+/// [`auto_scale`] in `output`'s current mode, 1 with none.
+fn current_auto_scale(output: &Output) -> f64 {
+    output
+        .current_mode()
+        .map_or(1.0, |mode| auto_scale(output, mode))
+}
+
+pub(super) fn log_auto_scale(output: &Output, mode: Mode, scale: f64) {
+    let size_mm = output.physical_properties().size;
+    tracing::info!(
+        "output {}: scale {scale} from {}x{} mm at {}x{} px",
+        output.name(),
+        size_mm.w,
+        size_mm.h,
+        mode.size.w,
+        mode.size.h,
+    );
 }
 
 #[cfg(test)]
@@ -594,12 +1023,17 @@ mod tests {
             overview_return: None,
             camera_target: None,
             last_scroll_pan: None,
+            zoom_step_detent: None,
+            wheel_zoom_msec: None,
+            wheel_zoom_flight: None,
             momentum: MomentumState::new(0.96),
             panning: false,
             edge_pan_velocity: None,
             edge_pan_screen_pos: None,
             edge_pan_delay: None,
             last_rendered_camera: Point::from(camera),
+            synced_camera: CanvasLoc::default(),
+            synced_zoom: 1.0,
             layout_position: Point::from(layout_position),
             home_return: None,
             fullscreen_return: None,
@@ -607,6 +1041,8 @@ mod tests {
             backend_owned_mode: false,
             render_only_transform: false,
             view_velocity: ViewVelocity::default(),
+            sharp_rest: ZoomRest::seeded(zoom),
+            touch_hand_on: false,
         }
     }
 

@@ -1,6 +1,8 @@
 //! Compositor state constructor. Wires every smithay protocol state,
 //! creates the seat, and initializes all runtime bookkeeping fields.
 
+mod system_keyboard;
+
 use crate::input::PointerDevices;
 use driftwm::protocols::virtual_keyboard::VirtualKeyboardManagerState;
 use smithay::{
@@ -56,28 +58,78 @@ use super::{
     TapTracker, client_is_unrestricted,
 };
 
+/// Asks systemd-localed for the keyboard layout. Private to start-up: it blocks
+/// for up to two seconds, and must run before SIGCHLD is ignored, after which
+/// the child could not be waited on. A late or broken answer is a warning only
+/// for a config that leaves the layout to the system.
+fn ask_system(config: &driftwm::config::Config) -> Option<driftwm::config::KeyboardLayout> {
+    let args = [
+        "--system",
+        "--json=short",
+        "get-property",
+        "org.freedesktop.locale1",
+        "/org/freedesktop/locale1",
+        "org.freedesktop.locale1",
+    ]
+    .into_iter()
+    .chain(driftwm::config::LOCALE1_PROPERTIES)
+    .collect::<Vec<_>>();
+    system_keyboard::query(
+        "busctl",
+        &args,
+        std::time::Duration::from_secs(2),
+        config.keyboard_layout_unset,
+    )
+}
+
+/// `layout` as the seat keyboard takes it; a bad keymap for a NUL in a field,
+/// on which xkbcommon's wrapper panics.
+pub(super) fn xkb_config(
+    layout: &driftwm::config::KeyboardLayout,
+) -> Result<XkbConfig<'_>, smithay::input::keyboard::Error> {
+    if layout.contains_nul() {
+        return Err(smithay::input::keyboard::Error::BadKeymap);
+    }
+    Ok(XkbConfig {
+        layout: &layout.layout,
+        variant: &layout.variant,
+        options: layout.options.clone(),
+        model: &layout.model,
+        ..Default::default()
+    })
+}
+
 impl DriftWm {
     pub fn new(
         dh: DisplayHandle,
         loop_handle: LoopHandle<'static, DriftWm>,
         loop_signal: LoopSignal,
+        nested: bool,
     ) -> Self {
+        let config = driftwm::config::Config::load_collect(nested);
+        // Asked even for a config with its own layout: a reload may drop it.
+        let system_keyboard = ask_system(&config.0);
         Self::new_with_config(
             dh,
             loop_handle,
             loop_signal,
-            driftwm::config::Config::load_collect(),
+            config,
+            system_keyboard,
+            nested,
         )
     }
 
     /// Construct with an explicit config tuple instead of reading the user's
-    /// `config.toml`. The seam the in-process test harness builds on: it feeds a
-    /// parsed config so a live session's real config file never touches a test.
+    /// `config.toml`, and the system's keyboard layout instead of asking for it.
+    /// The seam the in-process test harness builds on: it feeds a parsed config
+    /// so a live session's real config file never touches a test.
     pub fn new_with_config(
         dh: DisplayHandle,
         loop_handle: LoopHandle<'static, DriftWm>,
         loop_signal: LoopSignal,
         config: (driftwm::config::Config, Vec<String>),
+        system_keyboard: Option<driftwm::config::KeyboardLayout>,
+        nested: bool,
     ) -> Self {
         // Scan system fonts off-thread so the first SSD title bar doesn't block
         // the event loop on a cold ~1s `FontSystem::new()`. The scan pings the
@@ -218,26 +270,28 @@ impl DriftWm {
             init_errors.insert(ErrorSource::Config, msg);
         }
 
+        let adopted = system_keyboard
+            .as_ref()
+            .and_then(|system| config.use_system_keyboard(system));
+        if adopted.as_ref().is_some_and(|adopted| adopted.unswitched) {
+            init_errors.insert(
+                ErrorSource::Keyboard,
+                super::errors::UNSWITCHED_LAYOUTS_ERROR.into(),
+            );
+        }
+
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat-0");
         let kb = &config.keyboard_layout;
-        let xkb = XkbConfig {
-            layout: &kb.layout,
-            variant: &kb.variant,
-            options: if kb.options.is_empty() {
-                None
-            } else {
-                Some(kb.options.clone())
-            },
-            model: &kb.model,
-            ..Default::default()
-        };
-        let added = if kb.contains_nul() {
-            Err(smithay::input::keyboard::Error::BadKeymap)
-        } else {
-            seat.add_keyboard(xkb, config.repeat_delay, config.repeat_rate)
-        };
+        let added = xkb_config(kb)
+            .and_then(|xkb| seat.add_keyboard(xkb, config.repeat_delay, config.repeat_rate));
         let keyboard = match added {
-            Ok(keyboard) => keyboard,
+            Ok(keyboard) => {
+                // Only once xkb took the layout: a rejected one drops its taps.
+                if let Some((system, adopted)) = system_keyboard.as_ref().zip(adopted.as_ref()) {
+                    system_keyboard::log_adopted(system, adopted);
+                }
+                keyboard
+            }
             Err(err) => {
                 tracing::error!(
                     "Invalid keyboard config (layout={:?} variant={:?} options={:?} model={:?}), \
@@ -247,19 +301,16 @@ impl DriftWm {
                     kb.options,
                     kb.model,
                 );
-                init_errors.insert(
-                    ErrorSource::Keyboard,
-                    "keyboard: invalid layout config — using default (us)".into(),
-                );
+                let message = if adopted.is_some() {
+                    super::errors::system_layout_error("us")
+                } else {
+                    "keyboard: invalid layout config — using default (us)".into()
+                };
+                init_errors.insert(ErrorSource::Keyboard, message);
                 // Pin the stored config to the keymap we actually loaded, so
                 // index-by-group readers (`layout --short`) can't report a
                 // rejected code the keymap never compiled.
-                config.keyboard_layout = driftwm::config::KeyboardLayout {
-                    layout: "us".into(),
-                    variant: String::new(),
-                    options: String::new(),
-                    model: String::new(),
-                };
+                config.use_default_keyboard();
                 // Explicit "us" rather than XkbConfig::default(): an empty layout
                 // defers to XKB_DEFAULT_LAYOUT, which could be the same garbage we
                 // just rejected.
@@ -282,6 +333,7 @@ impl DriftWm {
         let autostart = config.autostart.clone();
         let edge_pan_cursor = config.edge_pan_cursor;
         let bookmarks = config.navigation_bookmarks.clone();
+        let widest_border = config.widest_border();
         Self {
             start_time: Instant::now(),
             display_handle: dh,
@@ -306,6 +358,7 @@ impl DriftWm {
             decorations: HashMap::new(),
             pending_ssd: HashSet::new(),
             decoration_scale: 1,
+            canvas_decoration_scale: 1,
             render: RenderCache::new(),
             annotations: Default::default(),
             tiling: Default::default(),
@@ -362,12 +415,18 @@ impl DriftWm {
             lock_surfaces: HashMap::new(),
             pointer_over: PointerOver::Canvas,
             pointer_pen: None,
+            pointer_mute: super::PointerMute::default(),
             canvas_layers: Vec::new(),
+            nested,
             config,
+            system_keyboard,
+            widest_border,
             map_pending: HashMap::new(),
             pending_fit: HashSet::new(),
             pending_fullscreen: HashMap::new(),
             suppress_auto_anchor: false,
+            young_windows: Default::default(),
+            front_windows: HashMap::new(),
             pending_recenter: HashMap::new(),
             stable_snap_rects: HashMap::new(),
             pending_adopt_settle: HashMap::new(),
@@ -404,6 +463,7 @@ impl DriftWm {
             input_devices: Vec::new(),
             trackpad_send_events: None,
             state_file: StateFileBaseline::new(),
+            session_env: HashMap::new(),
             active_layout: String::new(),
             active_bookmark_dirty: false,
             autostart,
@@ -420,6 +480,7 @@ impl DriftWm {
             last_pointer_delivery: None,
             last_pointer_under: None,
             last_device_motion: None,
+            relative_motion_carry: None,
             pointer_devices: PointerDevices::default(),
             armed_constraint: None,
             hover_viewport: None,
@@ -433,9 +494,12 @@ impl DriftWm {
             pre_exited_fullscreen: None,
             cycle_navigating: false,
             disconnected_outputs: HashSet::new(),
+            canvas_boxes: Default::default(),
             unplugged_cameras: HashMap::new(),
             output_config_dirty: false,
             pending_mode_changes: HashMap::new(),
+            output_globals: HashMap::new(),
+            disabled_outputs: HashMap::new(),
             satellite: None,
             udev_devices: HashMap::new(),
             last_titlebar_click: None,
@@ -446,6 +510,8 @@ impl DriftWm {
             replaying_press: false,
             unsent_buttons: HashSet::new(),
             click_navigate_timer: None,
+            sharp_timer: None,
+            texture_limit: driftwm::sharp_zoom::DEFAULT_TEXTURE_LIMIT,
             errors: init_errors,
             cursor_edge_pan: edge_pan_cursor,
             touch_state: crate::input::touch::TouchState::new(),

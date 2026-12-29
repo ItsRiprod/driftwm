@@ -3,8 +3,8 @@ use std::time::Instant;
 use smithay::output::Output;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
-use driftwm::canvas::Chrome;
-use driftwm::config::FocusPlacement;
+use driftwm::canvas::{CanvasBounds, Chrome, inward, is_finite_point};
+use driftwm::config::{CanvasSize, FocusPlacement};
 use driftwm::stage::StageElement;
 
 use super::{DriftWm, OutputState, StageWindow, output_logical_size, output_state};
@@ -42,8 +42,11 @@ impl DriftWm {
     /// zoom 1, so the camera must not move or it slides off (0,0) and re-exposes
     /// black to that output (and other cameras). (`enter_fullscreen` seeds the
     /// origin by writing output_state directly, bypassing this guard.)
+    ///
+    /// A non-finite camera, from a step that overflowed f64, is refused too:
+    /// the camera stays where it was.
     pub fn set_camera_on(&mut self, output: &Output, val: Point<f64, Logical>) {
-        if self.is_output_fullscreen(output) {
+        if self.is_output_fullscreen(output) || !is_finite_point(val) {
             return;
         }
         output_state(output).camera = val;
@@ -80,11 +83,15 @@ impl DriftWm {
             output_state(&o).zoom_target = val;
         }
     }
+    /// Refuses a non-finite anchor, as [`Self::set_camera_target`] does.
     pub fn set_zoom_animation_anchor(
         &mut self,
         canvas: Point<f64, Logical>,
         screen: Point<f64, Logical>,
     ) {
+        if !is_finite_point(canvas) || !is_finite_point(screen) {
+            return;
+        }
         if let Some(o) = self.active_output() {
             output_state(&o).zoom_animation_anchor =
                 Some(super::ZoomAnimationAnchor { canvas, screen });
@@ -99,11 +106,17 @@ impl DriftWm {
             output_state(&o).overview_return = val;
         }
     }
+    #[cfg(test)]
     pub fn camera_target(&self) -> Option<Point<f64, Logical>> {
         self.active_output()
             .and_then(|o| output_state(&o).camera_target)
     }
+    /// A non-finite target is refused, so no flight starts toward it: one that
+    /// never arrives would keep the view animating for good.
     pub fn set_camera_target(&mut self, val: Option<Point<f64, Logical>>) {
+        if val.is_some_and(|target| !is_finite_point(target)) {
+            return;
+        }
         if let Some(o) = self.active_output() {
             output_state(&o).camera_target = val;
         }
@@ -235,6 +248,8 @@ impl DriftWm {
     /// anchor is what actually arrives — a separately computed target that
     /// disagreed would be discarded without failing anything. Deriving it states
     /// the destination once.
+    ///
+    /// A flight toward a non-finite view never starts, and nothing is touched.
     pub(crate) fn set_camera_anchor(
         &mut self,
         output: &Output,
@@ -242,20 +257,90 @@ impl DriftWm {
         anchor_screen: Point<f64, Logical>,
         zoom: f64,
     ) {
+        let target = Point::from((
+            anchor_canvas.x - anchor_screen.x / zoom,
+            anchor_canvas.y - anchor_screen.y / zoom,
+        ));
+        if ![anchor_canvas, anchor_screen, target]
+            .into_iter()
+            .all(is_finite_point)
+        {
+            return;
+        }
         let mut os = crate::state::output_state(output);
         // Disarms a pending zoom-to-fit return, same as a pan: the fit view is
         // a camera position, not a mode that navigation exits.
         os.overview_return = None;
         os.momentum.stop();
-        os.camera_target = Some(Point::from((
-            anchor_canvas.x - anchor_screen.x / zoom,
-            anchor_canvas.y - anchor_screen.y / zoom,
-        )));
+        os.camera_target = Some(target);
         os.zoom_animation_anchor = Some(crate::state::ZoomAnimationAnchor {
             canvas: anchor_canvas,
             screen: anchor_screen,
         });
         os.zoom_target = Some(zoom);
+    }
+
+    /// The canvas's rect, if it has one: what hand-driven camera motion keeps
+    /// the view's centre on, where the line and the void are drawn, and what
+    /// `msg state` reports.
+    pub(crate) fn canvas_bounds(&self) -> Option<CanvasBounds> {
+        self.canvas_bounds_connecting(None)
+    }
+
+    /// [`Self::canvas_bounds`] with `connecting`, a monitor not in the registry
+    /// yet, counted at that full logical size by the box round the windows.
+    pub(crate) fn canvas_bounds_connecting(
+        &self,
+        connecting: Option<Size<i32, Logical>>,
+    ) -> Option<CanvasBounds> {
+        match self.config.canvas_size {
+            CanvasSize::Fixed(rect) => Some(rect),
+            CanvasSize::Windows => Some(self.windows_box(connecting)),
+            CanvasSize::Infinite => None,
+        }
+    }
+
+    /// [`Self::hand_camera_on`] for the active output; `want` with none.
+    pub(crate) fn hand_camera(
+        &self,
+        from: (Point<f64, Logical>, f64),
+        want: Point<f64, Logical>,
+        zoom: f64,
+    ) -> Point<f64, Logical> {
+        match self.active_output() {
+            Some(output) => self.hand_camera_on(&output, from, want, zoom),
+            None => want,
+        }
+    }
+
+    /// The camera at `zoom` a hand may move `output`'s view to, asked for as
+    /// `want` from the view `from` (camera, zoom): the usable area's centre held
+    /// on the canvas rect by the inward rule. `want` itself with no rect.
+    pub(crate) fn hand_camera_on(
+        &self,
+        output: &Output,
+        from: (Point<f64, Logical>, f64),
+        want: Point<f64, Logical>,
+        zoom: f64,
+    ) -> Point<f64, Logical> {
+        let Some(rect) = self.canvas_bounds() else {
+            return want;
+        };
+        let u = self.usable_center_screen_on(output);
+        let (cur, from_zoom) = from;
+        let axis = |lo: f64, hi: f64, u: f64, cur: f64, want: f64| {
+            let shift = u / zoom;
+            // Re-expressed as the camera that keeps `from`'s centre at `zoom`:
+            // compared as it is, a camera at another zoom reads as outside
+            // whenever the view zooms out at a wall, and the rule lets each
+            // event walk the centre out. Exactly `cur` when the zoom holds.
+            let cur = cur + (u / from_zoom - shift);
+            inward(lo - shift, hi - shift, cur, want)
+        };
+        Point::from((
+            axis(rect.left, rect.right, u.x, cur.x, want.x),
+            axis(rect.top, rect.bottom, u.y, cur.y, want.y),
+        ))
     }
 
     /// The active output's camera and zoom once its camera/zoom flight lands

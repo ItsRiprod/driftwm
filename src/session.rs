@@ -45,7 +45,7 @@ pub struct SessionEntry {
     pub app_id: String,
     pub desktop_id: String,
     pub display_name: String,
-    pub position: [i32; 2],
+    pub position: [i64; 2],
     pub size: [i32; 2],
     pub origin: Origin,
     /// Whether the suspended window's origin was client-decorated. Every
@@ -114,10 +114,24 @@ impl SessionEnvelope {
 /// `$XDG_STATE_HOME/driftwm/session.json`, falling back to
 /// `$HOME/.local/state/driftwm/session.json`. `None` when neither is set.
 pub fn default_session_path() -> Option<PathBuf> {
-    let state_home = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
+    default_session_path_in(
+        std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .as_deref(),
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+    )
+}
+
+/// [`default_session_path`] from the values of `XDG_STATE_HOME` and `HOME`. A
+/// relative `XDG_STATE_HOME` is ignored.
+pub fn default_session_path_in(
+    xdg_state_home: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    let state_home = xdg_state_home
         .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join(".local/state")))?;
     Some(state_home.join("driftwm").join("session.json"))
 }
 
@@ -257,7 +271,7 @@ mod tests {
             app_id: format!("app{id}"),
             desktop_id: format!("app{id}.desktop"),
             display_name: format!("App {id}"),
-            position: [id as i32 * 10, -(id as i32) * 5],
+            position: [id as i64 * 10, -(id as i64) * 5],
             size: [400, 300],
             origin,
             csd: false,
@@ -295,6 +309,35 @@ mod tests {
         let read_back = read(&path);
         assert_eq!(read_back, envelope);
         assert_eq!(read_back.version, VERSION);
+    }
+
+    /// A position past the i32 range, and its negative, survive the file
+    /// exactly; an entry with small numbers keeps its exact text, and that
+    /// text reads back as the same entry.
+    #[test]
+    fn positions_round_trip_far_past_i32_and_small_ones_keep_their_text() {
+        let tmp = TempDir::new();
+        let path = tmp.path.join("session.json");
+        let mut far = entry(1, Origin::Explicit);
+        far.position = [9_000_000_000_000_001, -9_000_000_000_000_001];
+        let envelope = SessionEnvelope {
+            entries: vec![far, entry(2, Origin::Quit)],
+            ..SessionEnvelope::empty()
+        };
+        write(&path, &envelope, false).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("-9000000000000001"), "{raw}");
+        assert_eq!(read(&path), envelope);
+
+        let small = r#"{"id":2,"app_id":"app2","desktop_id":"app2.desktop","display_name":"App 2","position":[20,-10],"size":[400,300],"origin":"quit","csd":false,"focused":false}"#;
+        assert_eq!(
+            serde_json::to_string(&entry(2, Origin::Quit)).unwrap(),
+            small
+        );
+        assert_eq!(
+            serde_json::from_str::<SessionEntry>(small).unwrap(),
+            entry(2, Origin::Quit)
+        );
     }
 
     fn empty_envelope() -> SessionEnvelope {

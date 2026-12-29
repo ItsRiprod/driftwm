@@ -4,14 +4,16 @@
 //!
 //! Cadence: every durable change — a create, dismiss, adopt, settled
 //! move/resize, viewport motion, focus change — arms a debounce timer, and that
-//! timer's flush is the only writer. Nothing writes at shutdown, deliberately:
-//! a logout SIGTERMs the compositor and its clients together, so client
-//! teardown dispatches in the same event-loop batch that stops the loop and any
-//! rebuild from there serializes a stage that is already draining (see
-//! [`DriftWm::session_store_mark_dirty`]). The costs are a tail of up to
-//! [`WRITE_DEBOUNCE`] ([`CAMERA_WRITE_DEBOUNCE`] when only the viewport moved),
-//! and no fsync — a power cut can lose the last write, while a crash or SIGKILL
-//! cannot, since the page cache outlives the process.
+//! timer's flush is the steady writer. At shutdown only the Quit action writes,
+//! running a pending flush once, guarded (see [`DriftWm::quit_saving_session`]).
+//! A signal writes nothing, deliberately: a logout SIGTERMs the compositor and
+//! its clients together, so client teardown dispatches in the same event-loop
+//! batch that stops the loop and any rebuild from there serializes a stage that
+//! is already draining (see [`DriftWm::session_store_mark_dirty`]). The costs
+//! are a tail of up to [`WRITE_DEBOUNCE`] ([`CAMERA_WRITE_DEBOUNCE`] when only
+//! the viewport moved) on any exit but a Quit that could write, and no fsync —
+//! a power cut can lose the last write, while a crash or SIGKILL cannot, since
+//! the page cache outlives the process.
 //! Suspended windows are saved regardless of `restore_windows`; a live window
 //! is saved as a `Quit` record when that flag resolves on for it (global
 //! default or a per-app rule). `path == None` disables everything (a
@@ -24,15 +26,19 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use smithay::desktop::Window;
+use smithay::output::Output;
 use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Size};
+use smithay::utils::{Logical, Point, SERIAL_COUNTER, Size};
 use smithay::wayland::seat::WaylandFocus;
 
-use driftwm::canvas::{Chrome, ScreenPos, content_to_rule, rule_to_internal, screen_to_canvas};
+use driftwm::canvas::{
+    CanvasLoc, CanvasRect, Chrome, ScreenPos, content_to_rule, rule_to_internal, screen_to_canvas,
+};
 use driftwm::config::RestoreWindows;
 use driftwm::desktop_entry::AppIdentity;
 use driftwm::session::{self, Origin, SessionEntry, SessionEnvelope, SessionOutput};
+use driftwm::stage::ElementId;
 use driftwm::window_ext::WindowExt;
 
 use super::persistence::viewport_moved;
@@ -50,7 +56,7 @@ pub(crate) const WRITE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// so it keeps the short interval. Panning being the primary
 /// interaction on this canvas, sharing that interval would rewrite the file once
 /// a second for the length of every gesture.
-const CAMERA_WRITE_DEBOUNCE: Duration = Duration::from_secs(5);
+pub(crate) const CAMERA_WRITE_DEBOUNCE: Duration = Duration::from_secs(5);
 
 /// A per-output viewport seed waiting for its output to connect. The two
 /// sources speak different conventions, so the variant carries which one this
@@ -72,6 +78,26 @@ impl CameraSeed {
         match self {
             CameraSeed::Camera(camera) => camera,
             CameraSeed::Center { x, y } => driftwm::canvas::camera_for_center(x, y, zoom, logical),
+        }
+    }
+
+    /// As [`Self::resolve`] for a view saved at `saved_zoom` and shown at
+    /// `zoom` instead: the view's centre stays where it was.
+    pub fn resolve_rezoomed(
+        self,
+        saved_zoom: f64,
+        zoom: f64,
+        logical: Size<i32, Logical>,
+    ) -> Point<f64, Logical> {
+        match self {
+            CameraSeed::Camera(camera) if zoom != saved_zoom => {
+                let (w, h) = (logical.w as f64 / 2.0, logical.h as f64 / 2.0);
+                Point::from((
+                    camera.x + w / saved_zoom - w / zoom,
+                    camera.y + h / saved_zoom - h / zoom,
+                ))
+            }
+            _ => self.resolve(zoom, logical),
         }
     }
 }
@@ -122,7 +148,15 @@ pub struct SessionStore {
     /// behind after the token is gone would answer for a timer that no longer
     /// exists.
     deadline: Option<Instant>,
+    /// What the last completed write saved: what a quit write is checked
+    /// against. Seeded from the file's stand-ins until this run writes.
+    last_saved: SavedWindows,
 }
+
+/// Each window a write saves, by stage id, with the stand-in it was saved as,
+/// or `None` for a live client. Which stand-in matters because a slot can be
+/// adopted and turned into another stand-in under the same stage id.
+type SavedWindows = BTreeMap<ElementId, Option<SuspendedId>>;
 
 impl DriftWm {
     /// Read the durable session at startup: stash per-output cameras for
@@ -153,8 +187,9 @@ impl DriftWm {
             .collect();
         // Drop entries with out-of-range geometry entirely — neither
         // materialized nor carried forward, so a hand-edit or a flipped byte
-        // that would panic `Size::from` (debug) or overflow `rule_to_internal`
-        // self-heals on the next write instead of crashing every startup.
+        // that would panic `Size::from` (debug) or place a window past
+        // `POSITION_LIMIT` self-heals on the next write instead of crashing
+        // every startup or landing off the exact grid.
         // Validated before the migration below, in the convention the numbers on
         // disk are actually in.
         let chrome = self.suspended_chrome();
@@ -183,6 +218,14 @@ impl DriftWm {
                 && self.resolve_restore_windows_for_record(&entry.app_id)
                     == RestoreWindows::Relaunch;
             let sid = self.materialize_entry(entry);
+            // Until this run writes, the file is the last write: a relaunched
+            // window that dies before then holds a quit write back too.
+            if let Some(id) = self
+                .find_suspended(sid)
+                .and_then(|s| self.stage.id_of(&StageWindow::Suspended(s)))
+            {
+                self.session_store.last_saved.insert(id, Some(sid));
+            }
             if relaunch {
                 self.session_store.startup_relaunches.push(sid);
             }
@@ -286,7 +329,8 @@ impl DriftWm {
     }
 
     /// Launch every queued stand-in whose app has no relaunch in flight; run
-    /// again whenever a pending relaunch ends.
+    /// again whenever a pending relaunch ends or is answered by a window in
+    /// front of its stand-in.
     ///
     /// One app relaunches one window at a time: with several pending, a window
     /// that shows its activation token only after its first sized commit is
@@ -303,9 +347,11 @@ impl DriftWm {
             let Some(standin) = self.find_suspended(id) else {
                 continue;
             };
-            let app_pending = self.pending_relaunches.keys().any(|&pending| {
-                self.find_suspended(pending)
-                    .is_some_and(|s| s.identity.app_id == standin.identity.app_id)
+            let app_pending = self.pending_relaunches.iter().any(|(&pending, p)| {
+                !p.held
+                    && self
+                        .find_suspended(pending)
+                        .is_some_and(|s| s.identity.app_id == standin.identity.app_id)
             });
             if app_pending {
                 waiting.push(id);
@@ -351,9 +397,9 @@ impl DriftWm {
 
     /// Cancel a pending debounce and flush now. Test-only on purpose: a
     /// synchronous rebuild is exactly what [`DriftWm::session_store_mark_dirty`]
-    /// exists to avoid, so gating this keeps production unable to name a
-    /// synchronous writer at all. The fixture needs one because the debounce is
-    /// a real calloop timer with no injectable clock.
+    /// exists to avoid, so production has only the guarded one that stops the
+    /// loop, [`DriftWm::quit_saving_session`]. The fixture needs one because the
+    /// debounce is a real calloop timer with no injectable clock.
     #[cfg(test)]
     pub fn session_store_write_now(&mut self) {
         if self.session_store.path.is_none() {
@@ -398,7 +444,8 @@ impl DriftWm {
     /// signal, which cancels the debounce before stopping the loop. One residual
     /// stays: a timer armed in an *earlier* batch still comes due mid-drain (see
     /// [`crate::signals::listen`]) — the same window as a change armed moments
-    /// before the logout.
+    /// before the logout. The Quit action is the one exception: it writes only
+    /// what passes the check in [`Self::quit_saving_session`].
     pub fn session_store_mark_dirty(&mut self) {
         self.session_store_mark_dirty_after(WRITE_DEBOUNCE);
     }
@@ -452,7 +499,7 @@ impl DriftWm {
             .map(|at| at.saturating_duration_since(Instant::now()))
     }
 
-    /// Arm the debounced write when an output's camera or zoom has moved since
+    /// Arm the debounced write when an output's [`saved_view`] has moved since
     /// the motion that last armed it, on the longer [`CAMERA_WRITE_DEBOUNCE`].
     /// Driven once per event-loop iteration.
     ///
@@ -477,8 +524,8 @@ impl DriftWm {
             .space
             .outputs()
             .map(|output| {
-                let os = output_state(output);
-                (output.name(), os.camera, os.zoom)
+                let (camera, zoom) = saved_view(output);
+                (output.name(), camera, zoom)
             })
             .collect();
         // An output that went away drops its baseline instead of arming: a
@@ -515,34 +562,86 @@ impl DriftWm {
     /// on. Clears the dirty flag.
     fn session_store_flush(&mut self) {
         self.session_store.dirty = false;
-        self.write_session(true);
-    }
-
-    fn write_session(&mut self, include_live: bool) {
-        let Some(path) = self.session_store.path.clone() else {
-            return;
-        };
-        let envelope = self.build_session_envelope(include_live);
-        // Never fsync'd: it would block the main loop once a second through a
-        // drag or a pan, and buys nothing against the crashes this file is for.
-        if let Err(err) = session::write(&path, &envelope, false) {
-            tracing::warn!("failed to write durable session store: {err}");
+        if self.session_store.path.is_some() {
+            let (envelope, saving) = self.build_session_envelope(true);
+            self.write_session(&envelope, saving);
         }
     }
 
-    /// Serialize the current durable state. Suspended windows carry their own
-    /// origin; live windows are appended as `Quit` records when `include_live`
-    /// and their resolved `restore_windows` allows it.
-    /// Carried-forward entries lead so freshly-active windows restore on top.
-    fn build_session_envelope(&mut self, include_live: bool) -> SessionEnvelope {
+    /// The Quit action's exit: run a pending write once, then stop the loop.
+    ///
+    /// Quit can share a batch with a logout tearing every client down, so the
+    /// write is dropped when, since the last write, a saved window has gone, a
+    /// window has turned into a new stand-in, or a client has not answered the
+    /// size a fullscreen, fit or fill exit sent it (it would be saved at the
+    /// old size). An adopted window's settle is not waited for: it can stay
+    /// owed as long as the window lives. A window never saved can close
+    /// unnoticed, its closing reaching the file as a focus flag or a fit push
+    /// undone. Building the envelope retires `restore_focus` before the check
+    /// decides, harmless only because the stop follows.
+    pub(crate) fn quit_saving_session(&mut self) {
+        // A pan in this same iteration has not reached the watcher yet.
+        self.session_store_watch_cameras();
+        self.session_store_cancel_debounce();
+        if self.session_store.path.is_some() && self.session_store.dirty {
+            let (envelope, saving) = self.build_session_envelope(true);
+            let last_saved = &self.session_store.last_saved;
+            let held_back = if last_saved.keys().any(|id| !saving.contains_key(id)) {
+                Some("a saved window has gone since the last write")
+            } else if saving
+                .iter()
+                .any(|(id, standin)| standin.is_some() && last_saved.get(id) != Some(standin))
+            {
+                Some("a window has turned into a new stand-in since the last write")
+            } else if !self.pending_recenter.is_empty() {
+                Some("a client has not answered the size a fullscreen, fit or fill exit sent")
+            } else {
+                None
+            };
+            match held_back {
+                None => {
+                    self.session_store.dirty = false;
+                    self.write_session(&envelope, saving);
+                }
+                Some(reason) => {
+                    tracing::info!("quit: pending session write dropped, {reason}");
+                }
+            }
+        }
+        self.loop_signal.stop();
+    }
+
+    /// Write `envelope`, keeping `saving` only when the write lands: it has to
+    /// describe what the file holds.
+    fn write_session(&mut self, envelope: &SessionEnvelope, saving: SavedWindows) {
+        let Some(path) = self.session_store.path.clone() else {
+            return;
+        };
+        // Never fsync'd: it would block the main loop once a second through a
+        // drag or a pan, and buys nothing against the crashes this file is for.
+        match session::write(&path, envelope, false) {
+            Ok(()) => self.session_store.last_saved = saving,
+            Err(err) => tracing::warn!("failed to write durable session store: {err}"),
+        }
+    }
+
+    /// Serialize the current durable state, with the windows it saves.
+    /// Suspended windows carry their own origin; live windows are appended as
+    /// `Quit` records when `include_live` and their resolved `restore_windows`
+    /// allows it. Carried-forward entries lead so freshly-active windows
+    /// restore on top.
+    fn build_session_envelope(&mut self, include_live: bool) -> (SessionEnvelope, SavedWindows) {
         // The record id is informational (materialization assigns fresh
         // in-process ids); numbering live windows past the suspended ids just
         // keeps them distinct within this write.
         let mut next_live_id = self.next_suspended_id;
         let windows: Vec<StageWindow> = self.stage.windows().cloned().collect();
         // Focus *intent*, the same anchor auto placement reads, so a launcher's
-        // transient keyboard focus doesn't erase the real one.
-        let focused = self.focused_anchor_element();
+        // transient keyboard focus doesn't erase the real one. A splash isn't
+        // saved, so its focus is recorded on the window it stands in front of.
+        let focused = self
+            .focused_anchor_element()
+            .map(|a| a.client().and_then(|w| self.place_behind(w)).unwrap_or(a));
         // A hand-over this boot refused keeps its flag while nobody else holds
         // focus, so the ordinary `restore_camera = false` boot — stand-in lands
         // off screen, grant declined — doesn't erase the record on its first
@@ -580,7 +679,7 @@ impl DriftWm {
                 };
                 let (loc, size) = self.live_window_rect(client);
                 let loc = loc + offsets.get(window).copied().unwrap_or_default();
-                let Some(undo) = self.decoration_undo_plan(client, Rectangle::new(loc, size))
+                let Some(undo) = self.decoration_undo_plan(client, CanvasRect::new(loc, size))
                 else {
                     continue;
                 };
@@ -598,15 +697,28 @@ impl DriftWm {
         // against the apps that actually came back.
         let mut tail: Vec<SessionEntry> = Vec::new();
         let mut live_counts: HashMap<String, usize> = HashMap::new();
+        let mut saving = SavedWindows::new();
         for (window, saved) in windows.iter().zip(saved_live) {
             let has_focus = focused.as_ref() == Some(window);
+            let id = self.stage.id_of(window);
             if let Some(s) = window.suspended() {
                 let loc = self.stage.position_of(window).unwrap_or_default() + offset(window);
                 let mut entry = suspended_entry(s, loc, self.suspended_chrome());
+                // With a splash in front its app is running, like one saved from
+                // a live window. Where those don't come back, it stays the
+                // stand-in it is, which always does.
+                if self.has_front_window(s.id)
+                    && self
+                        .resolve_restore_windows_for_record(&entry.app_id)
+                        .restores()
+                {
+                    entry.origin = Origin::Quit;
+                }
                 // `pending_focus` is `None` whenever anything holds focus, so
                 // the two sources can never flag two entries.
                 entry.focused = has_focus || pending_focus == Some(s.id);
                 tail.push(entry);
+                saving.extend(id.map(|id| (id, Some(s.id))));
             } else if let Some((client, identity)) = saved {
                 let mut entry = self.live_window_entry(
                     &client,
@@ -618,6 +730,7 @@ impl DriftWm {
                 entry.focused = has_focus;
                 *live_counts.entry(entry.app_id.clone()).or_default() += 1;
                 tail.push(entry);
+                saving.extend(id.map(|id| (id, None)));
             }
         }
 
@@ -642,7 +755,7 @@ impl DriftWm {
         }
         entries.extend(tail);
 
-        SessionEnvelope {
+        let envelope = SessionEnvelope {
             version: session::VERSION,
             saved_at: now_unix(),
             entries,
@@ -655,7 +768,8 @@ impl DriftWm {
             } else {
                 self.session_store.durable_bookmarks.clone()
             },
-        }
+        };
+        (envelope, saving)
     }
 
     /// The effective `restore_windows` for `(app_id, title)`: a matching window
@@ -691,10 +805,14 @@ impl DriftWm {
     /// dialog (has a parent — dead or alive — or is modal, matching suspend
     /// eligibility), an app a `restore_windows = false` rule keeps out of the
     /// save, a window with neither a `.desktop` entry nor a relaunch command
-    /// ([`Self::standin_identity`]), or one not on screen yet.
+    /// ([`Self::standin_identity`]), one not on screen yet, or a splash or
+    /// sign-in window, whose app the window it stands in front of saves.
     fn saved_live_window(&mut self, window: &StageWindow) -> Option<(Window, AppIdentity)> {
         let client = window.client()?.clone();
         if window.is_widget() || window.parent_surface().is_some() || window.is_modal() {
+            return None;
+        }
+        if self.place_behind(&client).is_some() {
             return None;
         }
         // Until its first placement its rect is provisional; held back for a
@@ -732,7 +850,7 @@ impl DriftWm {
         let csd =
             csd.unwrap_or_else(|| client.wl_surface().is_none_or(|s| self.surface_is_csd(&s)));
         let (loc, size) = self.live_window_rect(client);
-        let body = self.standin_body_rect(Rectangle::new(loc + offset, size), csd);
+        let body = self.standin_body_rect(CanvasRect::new(loc + offset, size), csd);
         // Recorded as the frame the stand-in will wear, like a live suspend's.
         let chrome = self.suspended_chrome();
         let frame = chrome.frame_size(body.size);
@@ -757,8 +875,9 @@ impl DriftWm {
 
     /// The canvas rect a live window restores to. Fullscreen and pinned windows
     /// live in screen space, so use the geometry the stand-in would land at: the
-    /// pre-fullscreen saved rect, or the unpin-to-canvas landing.
-    fn live_window_rect(&self, window: &Window) -> (Point<i32, Logical>, Size<i32, Logical>) {
+    /// pre-fullscreen saved rect, or where the pin shows at its output's
+    /// [`saved_view`].
+    fn live_window_rect(&self, window: &Window) -> (CanvasLoc, Size<i32, Logical>) {
         if let Some(output) = window
             .wl_surface()
             .and_then(|s| self.find_fullscreen_output_for_surface(&s))
@@ -769,33 +888,30 @@ impl DriftWm {
         if let Some(site) = self.stage.pin_of(window).cloned()
             && let Some(output) = self.output_by_name(&site.output)
         {
-            let (camera, zoom) = {
-                let os = output_state(&output);
-                (os.camera, os.zoom)
-            };
-            let canvas = screen_to_canvas(ScreenPos(site.screen_pos.to_f64()), camera, zoom)
-                .0
-                .to_i32_round();
+            let (camera, zoom) = saved_view(&output);
+            let canvas = CanvasLoc::rounded(
+                screen_to_canvas(ScreenPos(site.screen_pos.to_f64()), camera, zoom).0,
+            );
             return (canvas, window.geometry().size);
         }
         let loc = self.stage.position_of(window).unwrap_or_default();
         (loc, window.geometry().size)
     }
 
-    /// Current per-output cameras, plus the durable entry of every output not
-    /// mapped now: the view held for its reconnect (see
+    /// The [`saved_view`] of every mapped output, plus the durable entry of
+    /// every output not mapped now: the view held for its reconnect (see
     /// `DriftWm::unplugged_cameras`), or the one the file held at startup for
     /// an output not seen since. The runtime state file drops an unmapped
     /// output; this one keeps it for the next login.
     fn per_output_cameras(&self) -> BTreeMap<String, SessionOutput> {
         let mut outputs = BTreeMap::new();
         for output in self.space.outputs() {
-            let os = output_state(output);
+            let (camera, zoom) = saved_view(output);
             outputs.insert(
                 output.name(),
                 SessionOutput {
-                    camera: [os.camera.x, os.camera.y],
-                    zoom: os.zoom,
+                    camera: [camera.x, camera.y],
+                    zoom,
                 },
             );
         }
@@ -809,9 +925,19 @@ impl DriftWm {
     }
 }
 
+/// The view `output` is saved at: under a fullscreen, the one from before it,
+/// which its exit returns to and around which the windows are saved at their
+/// windowed rects.
+fn saved_view(output: &Output) -> (Point<f64, Logical>, f64) {
+    let os = output_state(output);
+    os.fullscreen_return
+        .as_ref()
+        .map_or((os.camera, os.zoom), |ret| (ret.camera, ret.zoom))
+}
+
 /// A durable entry for a suspended window at canvas position `loc`, recorded as
 /// the visual frame it wears rather than the body it stores.
-fn suspended_entry(s: &SuspendedWindow, loc: Point<i32, Logical>, chrome: Chrome) -> SessionEntry {
+fn suspended_entry(s: &SuspendedWindow, loc: CanvasLoc, chrome: Chrome) -> SessionEntry {
     // A stand-in can outgrow its ceiling after the clamp (a snap past it, a
     // reload that thickened the chrome), and restore drops an entry past it.
     let max = crate::grabs::SizeConstraints::for_suspended(chrome).max;
@@ -920,16 +1046,8 @@ fn clean_relaunch_command(mut entry: SessionEntry) -> SessionEntry {
     entry
 }
 
-/// The canvas range `msg camera` and bookmarks may point the view at.
-/// Navigating to a window can take it a little further, up to the windows'
-/// [`POSITION_LIMIT`], which a restored camera is checked against.
-pub(crate) const CAMERA_LIMIT: f64 = 1e9;
-
-/// The canvas range a window position may lie in, saved or requested: the
-/// camera's range plus headroom, so a window placed beside one at the camera's
-/// edge still survives a restore. Any two positions inside it stay an `i32`
-/// apart, so window-to-window math can't overflow.
-pub(crate) const POSITION_LIMIT: i32 = 1_050_000_000;
+// In the lib, where the config checks its own coordinates against them too.
+pub(crate) use driftwm::canvas::{CAMERA_LIMIT, POSITION_LIMIT};
 
 /// Whether a durable/runtime camera seed is safe to apply: finite components
 /// within a sane canvas range and a zoom inside the real zoom bounds. An
@@ -938,7 +1056,7 @@ pub(crate) const POSITION_LIMIT: i32 = 1_050_000_000;
 pub(crate) fn valid_camera_seed(camera: Point<f64, Logical>, zoom: f64) -> bool {
     within_window_range(camera.x, camera.y)
         && zoom.is_finite()
-        && (driftwm::canvas::MIN_ZOOM_FLOOR..=driftwm::canvas::MAX_ZOOM).contains(&zoom)
+        && (driftwm::canvas::MIN_ZOOM_FLOOR..=driftwm::canvas::ZOOM_MAX_LIMIT).contains(&zoom)
 }
 
 pub(crate) fn valid_canvas_point(x: f64, y: f64) -> bool {
@@ -948,7 +1066,8 @@ pub(crate) fn valid_canvas_point(x: f64, y: f64) -> bool {
 /// Whether a point lies in the windows' range: where navigating to a window
 /// can take the view.
 pub(crate) fn within_window_range(x: f64, y: f64) -> bool {
-    let limit = f64::from(POSITION_LIMIT);
+    // Exact: the limit is under 2^53.
+    let limit = POSITION_LIMIT as f64;
     x.is_finite() && y.is_finite() && x.abs() <= limit && y.abs() <= limit
 }
 
@@ -958,7 +1077,8 @@ pub(crate) const MAX_BOOKMARKS: usize = 256;
 pub(crate) const MAX_BOOKMARK_NAME: usize = 256;
 
 /// Why bookmark `name` at `[x, y]` can't be held, if it can't. Config seeds
-/// are the user's own and stand outside these bounds.
+/// stand outside the name and count bounds; the config holds their coordinates
+/// to the same range as it loads them.
 fn bookmark_problem(name: &str, [x, y]: [f64; 2]) -> Option<String> {
     if name.len() > MAX_BOOKMARK_NAME {
         return Some(format!(
@@ -1016,7 +1136,7 @@ impl DriftWm {
 mod tests {
     use super::*;
 
-    fn geom_entry(size: [i32; 2], position: [i32; 2]) -> SessionEntry {
+    fn geom_entry(size: [i32; 2], position: [i64; 2]) -> SessionEntry {
         SessionEntry {
             id: 1,
             app_id: "app".into(),
@@ -1065,10 +1185,18 @@ mod tests {
             !valid_entry_geometry(&geom_entry([400, 300], [POSITION_LIMIT + 1, 0])),
             "a position past the limit is dropped"
         );
+        assert!(
+            !valid_entry_geometry(&geom_entry([400, 300], [0, -POSITION_LIMIT - 1])),
+            "on either axis and either side"
+        );
         assert!(!valid_entry_geometry(&geom_entry(
             [400, 300],
-            [0, i32::MIN]
+            [0, i64::MIN]
         )));
+        assert!(
+            valid_entry_geometry(&geom_entry([400, 300], [i32::MAX.into(), i32::MIN.into()])),
+            "the i32 ends are ordinary positions"
+        );
     }
 
     #[test]
@@ -1079,9 +1207,12 @@ mod tests {
         assert!(!valid_camera_seed(cam, -1.0));
         assert!(!valid_camera_seed(cam, f64::INFINITY));
         assert!(!valid_camera_seed(cam, f64::NAN));
-        assert!(!valid_camera_seed(cam, 1000.0), "beyond MAX_ZOOM");
+        assert!(valid_camera_seed(cam, 3.0), "magnified views restore");
+        assert!(!valid_camera_seed(cam, 1000.0), "beyond ZOOM_MAX_LIMIT");
         assert!(!valid_camera_seed(Point::from((f64::NAN, 0.0)), 1.0));
-        assert!(!valid_camera_seed(Point::from((1e12, 0.0)), 1.0));
+        assert!(!valid_camera_seed(Point::from((1e16, 0.0)), 1.0));
+        assert!(!valid_camera_seed(Point::from((0.0, -1e16)), 1.0));
+        assert!(valid_camera_seed(Point::from((1e12, 0.0)), 1.0));
     }
 
     #[test]
@@ -1137,7 +1268,7 @@ mod tests {
         );
 
         // A centre inside the window range can still resolve past it.
-        let edge = -f64::from(POSITION_LIMIT);
+        let edge = -(POSITION_LIMIT as f64);
         let camera = CameraSeed::Center { x: edge, y: 0.0 }.resolve(0.5, logical);
         assert!(!valid_camera_seed(camera, 0.5));
     }

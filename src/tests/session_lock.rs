@@ -36,8 +36,8 @@ use super::input_backend::{
 };
 use super::touch_output::{left_panel, right_panel, two_panels};
 use super::{
-    Fixture, give_ssd, keyboard_focus, map_top_layer, map_window, pointer_focus, server_surface,
-    warnings_during, window_by_app_id,
+    Fixture, PositionOfI32, give_ssd, keyboard_focus, map_top_layer, map_window, pointer_focus,
+    server_surface, warnings_during, window_by_app_id,
 };
 
 fn origin_view(f: &mut Fixture) {
@@ -148,7 +148,7 @@ fn center_of(
     f: &mut Fixture,
     window: &smithay::desktop::Window,
 ) -> Point<f64, smithay::utils::Logical> {
-    let pos = f.state().stage.position_of(window).unwrap();
+    let pos = f.state().stage.position_of_i32(window).unwrap();
     let size = window.geometry().size;
     Point::from((
         pos.x as f64 + size.w as f64 / 2.0,
@@ -193,11 +193,8 @@ fn lock_does_not_leave_a_deferred_camera_pan_flying() {
 
     map_window(&mut f, id, "fit-me", (400, 300));
     let fit_target = window_by_app_id(&mut f, "fit-me").unwrap();
-    f.state().map_window(
-        StageWindow::Client(fit_target.clone()),
-        Point::from((0, 0)),
-        false,
-    );
+    f.state()
+        .map_window(StageWindow::Client(fit_target.clone()), (0, 0), false);
 
     // Far outside the fit's near-fullscreen bounds, so fitting "fit-me" can
     // never cover it — the grab below must land on a window the fit does not
@@ -205,11 +202,8 @@ fn lock_does_not_leave_a_deferred_camera_pan_flying() {
     // pan immediately instead of deferring it.
     map_window(&mut f, id, "drag-me", (400, 300));
     let dragged = window_by_app_id(&mut f, "drag-me").unwrap();
-    f.state().map_window(
-        StageWindow::Client(dragged.clone()),
-        Point::from((5000, 0)),
-        false,
-    );
+    f.state()
+        .map_window(StageWindow::Client(dragged.clone()), (5000, 0), false);
 
     f.state().with_output_state(|os| {
         os.camera = Point::from((0.0, 0.0));
@@ -1199,11 +1193,8 @@ fn lock_clears_a_touch_close_armed_before_it() {
     // y = 30 leaves room above the window for its title bar to land on-screen
     // — the chrome sits above `window_loc.y`, and a touch device can't report
     // a position off the top of the viewport.
-    f.state().map_window(
-        StageWindow::Client(window.clone()),
-        Point::from((0, 30)),
-        false,
-    );
+    f.state()
+        .map_window(StageWindow::Client(window.clone()), (0, 30), false);
     give_ssd(&mut f, &window);
 
     // Close button, bar 25px tall: x in [400-25-8, 400-8), y in [30-25, 30).
@@ -2063,8 +2054,8 @@ fn confirm_and_unlock(f: &mut Fixture, id: ClientId, output: &Output) {
 
 /// The full teardown a real lock screen runs: [`confirm_and_unlock`], then the
 /// role's own destroy with its `wl_surface` kept — what leaves smithay's
-/// never-removed pre-commit hook pointing at a dead proxy. The stale role stays
-/// the client's `last_lock_surface`, ready to be committed on.
+/// still-registered pre-commit hook pointing at a dead proxy. The stale role
+/// stays the client's `last_lock_surface`, ready to be committed on.
 fn orphan_the_role(f: &mut Fixture, id: ClientId, output: &Output) {
     confirm_and_unlock(f, id, output);
 
@@ -2105,19 +2096,18 @@ fn expect_lock_surface_error(
 /// The teardown a real lock screen runs: `unlock_and_destroy`, then — an
 /// event-loop turn later — the lock surfaces' own destroy, then a commit on the
 /// `wl_surface` it kept. smithay adds a pre-commit hook when the
-/// `ext_session_lock_surface_v1` role is created and never removes it, and the
-/// role's `destroyed` resets `last_acked` to `None` while leaving the dead
-/// proxy in the attributes. So the hook's first and unconditional check fails
-/// on every later commit and posts `commit_before_first_ack` on an object that
-/// is already gone.
+/// `ext_session_lock_surface_v1` role is created and keeps it after the role
+/// is destroyed, and the role's `destroyed` resets `last_acked` to `None` while
+/// leaving the dead proxy in the attributes. The hook returns early while that
+/// proxy is dead, so a later commit posts no `commit_before_first_ack` on an
+/// object that is already gone.
 ///
-/// Without the fix, this doesn't fail on a caught protocol error —
-/// `post_error` on a destroyed proxy is never serialized (its id is already
-/// gone from the wire's object map), so the client only sees the socket EOF.
-/// That surfaces as `Client::dispatch`'s `result.unwrap()`
-/// (`src/tests/client.rs`) panicking with a bare `Broken pipe (os error 32)` —
-/// not a `protocol_error()`, which maps `Io(_)` to `None` and so never sees it
-/// either way. Don't assert on it.
+/// No second role is live on the surface, so smithay's hook returns early on
+/// the dead role object and posts no error; the test pins that the client is
+/// still served afterwards. A `post_error` on a destroyed proxy would not be
+/// serialized (its id is gone from the wire's object map), so a failure shows
+/// as the socket EOF in `Client::dispatch`, not as a `protocol_error()`. Don't
+/// assert on one.
 #[test]
 fn an_orphaned_lock_commit_does_not_kill_the_client() {
     let mut f = Fixture::new();

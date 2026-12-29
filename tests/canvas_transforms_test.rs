@@ -219,6 +219,17 @@ fn momentum_velocity_tracker_launch() {
 }
 
 #[test]
+fn momentum_from_a_fling_too_fast_for_f64_does_not_coast() {
+    let mut m = MomentumState::new(0.96);
+    for i in 0..3u32 {
+        m.accumulate(Point::from((f64::MAX, 0.0)), i * 10);
+    }
+    m.launch();
+    assert_eq!(m.tick(DT_16MS), None, "nothing to coast");
+    assert_eq!(m.velocity, Point::from((0.0, 0.0)));
+}
+
+#[test]
 fn momentum_drift_zero_disables_coasting() {
     let mut m = MomentumState::new(0.0);
     m.velocity = Point::from((1200.0, 0.0));
@@ -447,12 +458,12 @@ fn rule_position_zero_zero_centers_window_on_output() {
     let output_center_y = output_h / 2;
 
     let offset = rule_to_internal(0, 0, size);
-    let screen_tl_x = output_center_x + offset.x;
-    let screen_tl_y = output_center_y + offset.y;
+    let screen_tl_x = f64::from(output_center_x) + offset.x();
+    let screen_tl_y = f64::from(output_center_y) + offset.y();
 
     // Window should be perfectly centered on the output.
-    assert_eq!(screen_tl_x, output_center_x - win_w / 2);
-    assert_eq!(screen_tl_y, output_center_y - win_h / 2);
+    assert_eq!(screen_tl_x, f64::from(output_center_x - win_w / 2));
+    assert_eq!(screen_tl_y, f64::from(output_center_y - win_h / 2));
 }
 
 #[test]
@@ -464,7 +475,7 @@ fn rule_positive_y_moves_window_up_on_screen() {
     let at_positive_y = rule_to_internal(0, 50, size);
     // Moving up (positive rule Y) should decrease the internal Y coordinate.
     assert!(
-        at_positive_y.y < at_zero.y,
+        at_positive_y.y() < at_zero.y(),
         "positive rule Y should produce smaller internal Y (higher on screen)"
     );
 }

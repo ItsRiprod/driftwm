@@ -6,9 +6,10 @@ use crate::grabs::{ResizeState, has_left, has_top};
 use crate::handlers::LockRoleMarker;
 use crate::handlers::layer_shell::LayerDestroyedMarker;
 use crate::state::{ClientState, DriftWm, NavZoom, PendingRecenter, StageWindow};
+use driftwm::protocols::image_copy_capture::PendingCaptureKind;
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::desktop::layer_map_for_output;
-use smithay::utils::{Point, Rectangle, SERIAL_COUNTER};
+use smithay::utils::{Rectangle, SERIAL_COUNTER};
 use smithay::wayland::session_lock::{LockSurfaceConfigure, LockSurfaceData, LockSurfaceState};
 use smithay::wayland::shell::wlr_layer::{Anchor, LayerSurfaceCachedState};
 use smithay::{
@@ -86,12 +87,12 @@ impl CompositorHandler for DriftWm {
         surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     ) {
         // Registered before get_layer_surface installs smithay's validation
-        // hook, so this fires first. smithay never unregisters that hook, so
-        // every commit after a layer role is destroyed still runs it against
-        // the state `destroyed` zeroed, posting errors on the dead proxy.
-        // Neutralise those commits: full anchors satisfy size validation, and
-        // dropping the buffer satisfies the ack-before-attach check — which
-        // is what killed clients that re-arm an OSD.
+        // hook, so this fires first. smithay never unregisters that hook and
+        // `destroyed` zeroes the state it validates against; the hook skips a
+        // commit while the role's own object is destroyed, but not one on a
+        // surface that still has a live second role. Neutralise commits after
+        // a layer role is destroyed: full anchors satisfy size validation, and
+        // dropping the buffer satisfies the ack-before-attach check.
         add_pre_commit_hook::<DriftWm, _>(surface, |_state, _dh, surface| {
             with_states(surface, |states| {
                 if states
@@ -308,9 +309,6 @@ impl CompositorHandler for DriftWm {
 
         // Without this, bbox_from_surface_tree returns 0x0.
         smithay::backend::renderer::utils::on_commit_buffer_handler::<DriftWm>(surface);
-        if let Some(backend) = self.backend.as_mut() {
-            backend.early_import(surface);
-        }
 
         // Accumulate `wl_surface.attach` offset onto the DnD icon so it
         // stays anchored to the client's grab point.
@@ -392,30 +390,46 @@ impl CompositorHandler for DriftWm {
 
                 self.handle_resize_commit(&window, &root);
 
-                // Re-center after unfit once the client has actually shrunk
-                // from fit-era geometry — firing earlier would re-center
-                // around the big fit size and land off-screen.
-                if let Some(&PendingRecenter {
-                    target_center,
-                    pre_exit_size,
-                }) = self.pending_recenter.get(&root.id())
+                // Settle a fit, fill or fullscreen exit once the client has
+                // actually left its pre-exit size — firing earlier would
+                // centre the big old size and land off-screen.
+                if let Some(&PendingRecenter { pre_exit_size, .. }) =
+                    self.pending_recenter.get(&root.id())
                 {
                     let geo = window.geometry();
-                    if geo.size.w > 0 && geo.size.h > 0 && geo.size != pre_exit_size {
-                        let bar = self.window_ssd_bar(&window);
-                        let new_loc =
-                            crate::state::frame_loc_for_center(target_center, geo.size, bar);
-                        self.map_window(window.clone(), new_loc, false);
+                    if geo.size.w > 0
+                        && geo.size.h > 0
+                        && geo.size != pre_exit_size
+                        && let Some(new_loc) = self.owed_loc(&window, geo.size)
+                    {
+                        // A move, not a restack: the exit already raised it,
+                        // and a dialog above it must stay above.
+                        self.stage
+                            .set_position(&StageWindow::Client(window.clone()), new_loc);
                         self.refresh_stable_snap_rect(&StageWindow::Client(window.clone()));
                         self.pending_recenter.remove(&root.id());
+                        self.session_store_mark_dirty();
                     }
                 }
 
                 self.recentre_fullscreen_window(&window);
 
+                // Ahead of the two below: it may move the window into a slot,
+                // which settles in this commit and must not read as a grow.
+                self.front_window_committed(&window, &root);
+
                 self.settle_adopted_stable_rect(&window, &root);
 
                 self.reflow_grown_snapped_window(&window, &root);
+
+                // The commit of a window on no output marks no output dirty,
+                // yet a capture of it waits on a pass to judge its frame.
+                if self
+                    .image_copy_capture_state
+                    .has_parked_toplevel_frame(&root)
+                {
+                    super::wake_capture_output(self, &PendingCaptureKind::Toplevel(root.clone()));
+                }
             }
         }
 
@@ -468,11 +482,10 @@ fn ensure_initial_configure(
 ///
 /// smithay registers its lock validation hook at `get_lock_surface` and never
 /// removes it, while the role's `destroyed` resets `last_acked` and leaves the
-/// dead proxy in the attributes — so every later commit on that `wl_surface`
-/// fails the hook's first, unconditional check and posts on an object that is
-/// already gone, which kills the client without ever reaching the wire. A
-/// toolkit that resets a surface's role (`attach(nullptr); commit()`) walks
-/// into this on an ordinary unlock.
+/// dead proxy in the attributes. The hook returns early while that proxy is
+/// destroyed, so an ordinary unlock is safe on its own; the exposed case is a
+/// `wl_surface` with two live roles whose stale one is destroyed (below), where
+/// the hook's first, unconditional check fails and posts on the live role.
 ///
 /// There is no destroy seam to mark, so the orphan is recognised from state
 /// shape: for a role driftwm configured, `pending_configures` empty *and*
@@ -505,8 +518,7 @@ fn neutralise_orphaned_lock_commit(states: &smithay::wayland::compositor::Surfac
     };
 
     let mut attributes = attributes.lock().unwrap();
-    let orphaned = marker.orphaned.load(Ordering::Relaxed)
-        || (attributes.pending_configures.is_empty() && attributes.last_acked.is_none());
+    let orphaned = marker.role_destroyed(&attributes);
     if !orphaned {
         return;
     }
@@ -621,10 +633,14 @@ impl DriftWm {
             self.canvas_layers[idx].configured_size = Some(size);
         }
 
-        crate::handlers::layer_shell::send_layer_preferred_scale(
-            &self.canvas_layers[idx].surface,
-            &self.canvas_layers[idx].output,
-        );
+        // Placed, it is shown wherever a view covers it, and the membership
+        // pass tells it the scale of the output showing most of it.
+        if self.canvas_layers[idx].position.is_none() {
+            crate::handlers::layer_shell::send_layer_preferred_scale(
+                &self.canvas_layers[idx].surface,
+                &self.canvas_layers[idx].output,
+            );
+        }
 
         let layer = self.canvas_layers[idx].surface.clone();
         self.drop_unmapped_layer_claims(&layer);
@@ -751,10 +767,7 @@ impl DriftWm {
         // recenter is how the three exits record having configured a different
         // size. The map itself stays unconditional — it doubles as the resize's
         // z-raise.
-        let placement_owns_size = self.stage.is_fill(window)
-            || self.stage.is_fit(window)
-            || self.is_window_fullscreen(window)
-            || self.pending_recenter.contains_key(&surface.id());
+        let placement_owns_size = self.placement_owns_size(window);
 
         if initial_screen_pos.is_some() {
             // Pinned: top/left-edge resize moves `screen_pos` so the opposite
@@ -785,13 +798,14 @@ impl DriftWm {
                         let os = crate::state::output_state(&output);
                         (os.camera, os.zoom)
                     };
-                    let canvas = driftwm::canvas::screen_to_canvas(
-                        driftwm::canvas::ScreenPos(new_sp.to_f64()),
-                        camera,
-                        zoom,
-                    )
-                    .0
-                    .to_i32_round();
+                    let canvas = driftwm::canvas::CanvasLoc::rounded(
+                        driftwm::canvas::screen_to_canvas(
+                            driftwm::canvas::ScreenPos(new_sp.to_f64()),
+                            camera,
+                            zoom,
+                        )
+                        .0,
+                    );
                     self.map_window(window.clone(), canvas, false);
                 }
             }
@@ -801,16 +815,16 @@ impl DriftWm {
             // every later commit re-runs the settle. The map stays unconditional
             // inside it — it doubles as the resize's z-raise, and skipping it
             // when the delta is zero would silently drop that raise.
-            let mut new_loc = current_pos;
+            let mut shift = smithay::utils::Point::<i32, smithay::utils::Logical>::default();
             if !placement_owns_size {
                 if has_top(edges) {
-                    new_loc.y = current_pos.y + (last_committed_size.h - current_geo.size.h);
+                    shift.y = last_committed_size.h - current_geo.size.h;
                 }
                 if has_left(edges) {
-                    new_loc.x = current_pos.x + (last_committed_size.w - current_geo.size.w);
+                    shift.x = last_committed_size.w - current_geo.size.w;
                 }
             }
-            self.map_window(window.clone(), new_loc, false);
+            self.map_window(window.clone(), current_pos + shift, false);
         }
 
         // Bump the blur generation only when this commit actually changed the
@@ -826,9 +840,18 @@ impl DriftWm {
         }
 
         if matches!(resize_state, ResizeState::WaitingForLastCommit { .. }) {
-            // Anchor restore_size to the user's final choice so a subsequent
-            // fit/fullscreen round-trip restores to this.
-            self.stage.set_restore_size(window, current_geo.size);
+            // Anchor the window's own size to what the client drew of the user's
+            // final choice. Skipped under a fit, fill or fullscreen (they keep
+            // the size they hand back) and for a commit answering an older
+            // configure than the last; an owed recenter does not stop it, the
+            // size is still the user's.
+            if !self.stage.is_fit(window)
+                && !self.stage.is_fill(window)
+                && !self.stage.is_fullscreen(window)
+                && crate::state::answered_configured_size(window)
+            {
+                self.stage.set_restore_size(window, current_geo.size);
+            }
             with_states(surface, |states| {
                 states
                     .data_map
@@ -963,7 +986,10 @@ impl DriftWm {
         let gap = self.config.snap_gap;
         // Every snap-rect citizen — live windows and suspended stand-ins alike —
         // counts as a neighbor; `snap_rect_for` drops widgets / pinned /
-        // fullscreen.
+        // fullscreen. A front window over its place is nobody's neighbor: the two
+        // overlap on purpose. Where `window` is one of the pair, its `stable`
+        // rect decides, so growing over one that was moved off is a collision.
+        let own_place = self.place_behind(window);
         let others: Vec<(StageWindow, driftwm::layout::snap::SnapRect)> = self
             .stage
             .windows()
@@ -971,7 +997,17 @@ impl DriftWm {
                 if w == window {
                     return None;
                 }
-                Some((w.clone(), self.snap_rect_for(w)?))
+                let rect = self.snap_rect_for(w)?;
+                let place = w.client().and_then(|w| self.place_behind(w));
+                let place_rect = match place {
+                    Some(place) if place == *window => Some(stable),
+                    Some(place) => self.snap_rect_for(&place),
+                    None => (own_place.as_ref() == Some(w)).then_some(stable),
+                };
+                if place_rect.is_some_and(|place| place.overlaps(&rect)) {
+                    return None;
+                }
+                Some((w.clone(), rect))
             })
             .collect();
 
@@ -994,10 +1030,9 @@ impl DriftWm {
 
         let content_size = window.geometry().size;
         let chrome = self.element_chrome(window);
-        let Some((x, y)) = self.place_adjacent_to(&anchor, window, content_size, chrome) else {
+        let Some(new_loc) = self.reflow_adjacent_to(&anchor, window, content_size, chrome) else {
             return;
         };
-        let new_loc = Point::from((x, y));
         if self.stage.position_of(window) == Some(new_loc) {
             return;
         }

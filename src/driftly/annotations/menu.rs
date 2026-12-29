@@ -444,7 +444,7 @@ impl DriftWm {
         }
         let pointer = self.seat.get_pointer().unwrap();
         let serial = SERIAL_COUNTER.next_serial();
-        pointer.unset_grab(self, serial, crate::input::monotonic_msec());
+        pointer.unset_grab(self, serial, crate::input::monotonic_time());
     }
 
     fn annotation_menu_stale(&self) -> bool {

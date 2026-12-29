@@ -21,9 +21,11 @@ use smithay::backend::renderer::gles::{
 };
 use smithay::utils::{Buffer, Logical, Point, Rectangle, Size};
 
+use driftwm::canvas::{CanvasRect, rel_i32};
 use driftwm::config::BackgroundKind;
 
 use super::OutputRenderElements;
+use super::background::{shader_camera, shader_canvas_rect, tile_camera_period};
 use super::bridge::GlesBridge;
 use super::elements::TileShaderElement;
 
@@ -37,7 +39,13 @@ pub(crate) enum CaptureBackground {
     /// Transparent — `window` captures, fullscreen, or an unavailable background.
     None,
     /// Pixel shader (dot grid / custom / baked-chunk shader, rendered live).
-    Shader(GlesPixelProgram),
+    /// `period` as [`shader_camera`] takes it; `canvas_rect` as
+    /// [`shader_canvas_rect`] gives it, one for every tile.
+    Shader {
+        shader: GlesPixelProgram,
+        period: Option<Size<f64, Logical>>,
+        canvas_rect: [f32; 4],
+    },
     /// A texture tiled across the canvas (single image, or a gigapixel TIFF's
     /// coarse LOD). `tile_size` is the wrap period in canvas units.
     Tile {
@@ -55,14 +63,16 @@ pub(crate) enum CaptureBackground {
         texture: GlesTexture,
         tex_w: i32,
         tex_h: i32,
-        dest: Rectangle<i32, Logical>,
+        dest: CanvasRect,
     },
     /// A user shader sampling a texture (`type = "shader"` with a `texture`).
+    /// `canvas_rect` as for [`Self::Shader`].
     TexturedShader {
         shader: GlesTexProgram,
         texture: GlesTexture,
         tex_w: i32,
         tex_h: i32,
+        canvas_rect: [f32; 4],
     },
 }
 
@@ -72,7 +82,7 @@ impl CaptureBackground {
     pub(crate) fn prepare(
         state: &mut crate::state::DriftWm,
         renderer: &mut GlesRenderer,
-        region: Rectangle<i32, Logical>,
+        region: CanvasRect,
         include: bool,
     ) -> Self {
         if !include {
@@ -84,7 +94,7 @@ impl CaptureBackground {
             BackgroundKind::Shader {
                 path,
                 texture: Some(tex),
-            } => textured_shader_bg(renderer, &path, &tex).unwrap_or(Self::None),
+            } => textured_shader_bg(state, renderer, &path, &tex).unwrap_or(Self::None),
             BackgroundKind::Tile(path) if is_tiff(&path) => {
                 tiff_tile_bg(state, renderer, &path).unwrap_or(Self::None)
             }
@@ -107,11 +117,14 @@ impl CaptureBackground {
         tile_logical: Size<i32, Logical>,
         time: f32,
     ) -> Vec<OutputRenderElements> {
-        let cam = (tile_camera.x as f32, tile_camera.y as f32);
         let out_size = (tile_logical.w as f32, tile_logical.h as f32);
         match self {
             Self::None => vec![],
-            Self::Shader(shader) => {
+            Self::Shader {
+                shader,
+                period,
+                canvas_rect,
+            } => {
                 let area = Rectangle::from_size(tile_logical);
                 let elem = PixelShaderElement::new(
                     shader.clone(),
@@ -121,11 +134,12 @@ impl CaptureBackground {
                     // The live program still holds an output's last pushed
                     // velocity; a capture's canvas is still.
                     vec![
-                        Uniform::new("u_camera", cam),
+                        Uniform::new("u_camera", shader_camera(tile_camera, *period)),
                         Uniform::new("u_time", time),
                         Uniform::new("u_zoom", 1.0f32),
                         Uniform::new("u_camera_velocity", (0.0f32, 0.0f32)),
                         Uniform::new("u_zoom_velocity", 0.0f32),
+                        Uniform::new("u_canvas_rect", *canvas_rect),
                     ],
                     Kind::Unspecified,
                 );
@@ -141,6 +155,7 @@ impl CaptureBackground {
                 tile_size,
             } => {
                 let area = Rectangle::from_size(tile_logical);
+                let period = tile_camera_period(f64::from(tile_size.0), f64::from(tile_size.1));
                 let elem = TileShaderElement::new(
                     shader.clone(),
                     texture.clone(),
@@ -150,7 +165,7 @@ impl CaptureBackground {
                     Some(vec![area]),
                     1.0,
                     vec![
-                        Uniform::new("u_camera", cam),
+                        Uniform::new("u_camera", shader_camera(tile_camera, Some(period))),
                         Uniform::new("u_tile_size", *tile_size),
                         Uniform::new("u_output_size", out_size),
                     ],
@@ -165,6 +180,7 @@ impl CaptureBackground {
                 texture,
                 tex_w,
                 tex_h,
+                canvas_rect,
             } => {
                 let area = Rectangle::from_size(tile_logical);
                 let elem = TileShaderElement::new(
@@ -176,13 +192,14 @@ impl CaptureBackground {
                     Some(vec![area]),
                     1.0,
                     vec![
-                        Uniform::new("u_camera", cam),
+                        Uniform::new("u_camera", shader_camera(tile_camera, None)),
                         Uniform::new("u_time", time),
                         Uniform::new("u_zoom", 1.0f32),
                         Uniform::new("u_output_size", out_size),
                         Uniform::new("u_texture_size", (*tex_w as f32, *tex_h as f32)),
                         Uniform::new("u_camera_velocity", (0.0f32, 0.0f32)),
                         Uniform::new("u_zoom_velocity", 0.0f32),
+                        Uniform::new("u_canvas_rect", *canvas_rect),
                     ],
                     Kind::Unspecified,
                 );
@@ -203,8 +220,8 @@ impl CaptureBackground {
                 // fractional `--scale`, so a multi-tile wallpaper may show a
                 // hairline seam (unlike the canvas-space shader/tile backgrounds).
                 let loc = Point::<i32, Logical>::from((
-                    (dest.loc.x as f64 - tile_camera.x).round() as i32,
-                    (dest.loc.y as f64 - tile_camera.y).round() as i32,
+                    rel_i32((dest.loc.x() - tile_camera.x).round()),
+                    rel_i32((dest.loc.y() - tile_camera.y).round()),
                 ));
                 let area = Rectangle::new(loc, dest.size);
                 let elem = TileShaderElement::new(
@@ -226,7 +243,11 @@ impl CaptureBackground {
 
 fn shader_bg(state: &crate::state::DriftWm) -> CaptureBackground {
     match state.render.background_shader.clone() {
-        Some(shader) => CaptureBackground::Shader(shader),
+        Some(shader) => CaptureBackground::Shader {
+            shader,
+            period: state.render.background_shader_period,
+            canvas_rect: shader_canvas_rect(state.canvas_bounds()),
+        },
         None => CaptureBackground::None,
     }
 }
@@ -255,7 +276,7 @@ fn wallpaper_bg(
     state: &crate::state::DriftWm,
     renderer: &mut GlesRenderer,
     path: &str,
-    region: Rectangle<i32, Logical>,
+    region: CanvasRect,
 ) -> Option<CaptureBackground> {
     let shader = state.render.wallpaper_shader.clone()?;
     let dest = wallpaper_dest(state, region)?;
@@ -272,24 +293,23 @@ fn wallpaper_bg(
 /// The wallpaper's canvas footprint: the viewport rect of the output the capture
 /// region sits on (wallpaper is screen-fixed and fills that output), falling back
 /// to the active output.
-fn wallpaper_dest(
-    state: &crate::state::DriftWm,
-    region: Rectangle<i32, Logical>,
-) -> Option<Rectangle<i32, Logical>> {
-    let center = Point::<i32, Logical>::from((
-        region.loc.x + region.size.w / 2,
-        region.loc.y + region.size.h / 2,
-    ));
+fn wallpaper_dest(state: &crate::state::DriftWm, region: CanvasRect) -> Option<CanvasRect> {
+    let center = region.loc + Point::from((region.size.w / 2, region.size.h / 2));
     let output = state
         .space
         .outputs()
-        .find(|o| crate::state::output_viewport_rect(o).contains(center))
+        .find(|o| {
+            crate::state::output_viewport_rect(o)
+                .to_f64()
+                .contains(center.to_f64())
+        })
         .cloned()
         .or_else(|| state.active_output())?;
     Some(crate::state::output_viewport_rect(&output))
 }
 
 fn textured_shader_bg(
+    state: &crate::state::DriftWm,
     renderer: &mut GlesRenderer,
     path: &str,
     texture_path: &str,
@@ -302,6 +322,7 @@ fn textured_shader_bg(
         texture,
         tex_w: w,
         tex_h: h,
+        canvas_rect: shader_canvas_rect(state.canvas_bounds()),
     })
 }
 

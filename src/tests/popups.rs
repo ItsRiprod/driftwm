@@ -18,8 +18,9 @@ use crate::state::output_state;
 use super::client::{ClientId, PopupProps};
 use super::input_backend::{key_press, key_release};
 use super::{
-    Fixture, config, first_popup_surface, keyboard_focus, map_layer_popup_with, map_popup,
-    map_popup_with, map_window, popups_tracked_on, server_surface, window_by_app_id,
+    Fixture, PositionOfI32, config, first_popup_surface, keyboard_focus, map_layer_popup_with,
+    map_popup, map_popup_with, map_top_layer, map_window, park_view, popups_tracked_on,
+    server_surface, window_by_app_id,
 };
 
 fn pt(x: f64, y: f64) -> Point<f64, Logical> {
@@ -346,7 +347,7 @@ fn overhanging_popup_keeps_parent_hit_testable() {
     let popup_surface = map_popup(&mut f, id, &parent);
 
     let window = window_by_app_id(&mut f, "parent").unwrap();
-    let win_pos = f.state().stage.position_of(&window).unwrap();
+    let win_pos = f.state().stage.position_of_i32(&window).unwrap();
     // The default positioner (1×1 anchor rect at the parent's top-left
     // corner, no anchor/gravity) centers the popup on that corner, so most
     // of it overhangs up and to the left of the parent's own bbox.
@@ -405,7 +406,7 @@ fn popup_over_the_parents_resize_band_is_not_a_chrome_hit() {
     grow_popup(&mut f, id, &popup_surface, (200, 100));
 
     let window = window_by_app_id(&mut f, "parent").unwrap();
-    let win_pos = f.state().stage.position_of(&window).unwrap();
+    let win_pos = f.state().stage.position_of_i32(&window).unwrap();
     // The default positioner centers the 200x100 popup on the parent's
     // top-left corner, so its right half laps over the parent's left band.
     let probe = pt(f64::from(win_pos.x) - 4.0, f64::from(win_pos.y) + 10.0);
@@ -442,7 +443,7 @@ fn resize_band_uncovered_by_the_popup_still_reports_chrome() {
     grow_popup(&mut f, id, &popup_surface, (200, 100));
 
     let window = window_by_app_id(&mut f, "parent").unwrap();
-    let win_pos = f.state().stage.position_of(&window).unwrap();
+    let win_pos = f.state().stage.position_of_i32(&window).unwrap();
     // The popup is centered on the parent's top-left corner, so it reaches
     // 100px right of it; the opposite band is a full window width further on.
     let probe = pt(f64::from(win_pos.x) + 404.0, f64::from(win_pos.y) + 150.0);
@@ -490,7 +491,7 @@ fn a_windows_own_shadow_does_not_occlude_its_resize_band() {
         shadow,
         "test setup bug: the window must carry the shadow offset"
     );
-    let win_pos = f.state().stage.position_of(&window).unwrap();
+    let win_pos = f.state().stage.position_of_i32(&window).unwrap();
     let probe = pt(f64::from(win_pos.x) - 4.0, f64::from(win_pos.y) + 10.0);
 
     assert!(
@@ -577,7 +578,7 @@ fn binding_context_over_a_popup_covered_band_stays_on_window() {
     grow_popup(&mut f, id, &popup_surface, (200, 100));
 
     let window = window_by_app_id(&mut f, "parent").unwrap();
-    let win_pos = f.state().stage.position_of(&window).unwrap();
+    let win_pos = f.state().stage.position_of_i32(&window).unwrap();
     let probe = pt(f64::from(win_pos.x) - 4.0, f64::from(win_pos.y) + 10.0);
 
     // Without this the context could ride the `decoration_under` disjunct — the
@@ -696,17 +697,17 @@ position = [0, 0]
     // up and to the left of the widget's own bbox.
     let popup_pos = f.client(id).popup(&popup_surface).pending_configure.pos;
     let overhang: smithay::utils::Point<f64, smithay::utils::Logical> = (
-        f64::from(cl_pos.x + popup_pos.0),
-        f64::from(cl_pos.y + popup_pos.1),
+        cl_pos.x() + f64::from(popup_pos.0),
+        cl_pos.y() + f64::from(popup_pos.1),
     )
         .into();
 
     // Guard against a vacuous test: the overhang point really must fall
     // outside the widget's own (popup-less) bbox.
-    let mut widget_only_bbox = f.state().canvas_layers[0].surface.bbox();
-    widget_only_bbox.loc += cl_pos;
+    let mut widget_only_bbox = f.state().canvas_layers[0].surface.bbox().to_f64();
+    widget_only_bbox.loc += cl_pos.to_f64();
     assert!(
-        !widget_only_bbox.to_f64().contains(overhang),
+        !widget_only_bbox.contains(overhang),
         "test setup bug: overhang point {overhang:?} is inside the widget's own bbox {widget_only_bbox:?}"
     );
 
@@ -726,11 +727,8 @@ position = [0, 0]
     );
 
     // Sanity: a point clearly outside both the widget and the popup finds nothing.
-    let far_away: smithay::utils::Point<f64, smithay::utils::Logical> = (
-        f64::from(cl_pos.x) - 10_000.0,
-        f64::from(cl_pos.y) - 10_000.0,
-    )
-        .into();
+    let far_away: smithay::utils::Point<f64, smithay::utils::Logical> =
+        (cl_pos.x() - 10_000.0, cl_pos.y() - 10_000.0).into();
     assert!(
         f.state().canvas_layer_under(far_away).is_none(),
         "a point far from both the widget and the popup must hit nothing"
@@ -790,6 +788,129 @@ fn activation_without_serial_does_not_move_focus() {
         Some(requester_surface),
         "activation without a serial must not steal focus"
     );
+}
+
+/// A notification daemon mints the token; the app presents it to raise a
+/// window it already has open.
+#[test]
+fn activating_an_open_window_for_another_client_ends_the_launch_cursor() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let app = f.add_client();
+    let target = map_window(&mut f, app, "target", (400, 300));
+    let daemon = f.add_client();
+    let notification = map_window(&mut f, daemon, "notification", (400, 300));
+
+    f.client(daemon)
+        .request_activation_token(&notification, true);
+    f.roundtrip(daemon);
+    let cursor = &f.state().cursor;
+    assert!(
+        cursor.exec_cursor_deadline.is_some() && cursor.exec_cursor_show_at.is_some(),
+        "precondition: the token started the launch cursor"
+    );
+
+    let token = f.client(daemon).state.activation_token.clone();
+    f.client(app).state.activation_token = token;
+    f.client(app).activate(&target);
+    f.double_roundtrip(app);
+
+    let target_win = window_by_app_id(&mut f, "target").unwrap();
+    assert_eq!(keyboard_focus(&mut f), Some(server_surface(&target_win)));
+    let cursor = &f.state().cursor;
+    assert!(cursor.exec_cursor_deadline.is_none());
+    assert!(cursor.exec_cursor_show_at.is_none());
+}
+
+#[test]
+fn activating_an_open_window_for_another_client_clears_the_wait_cursor() {
+    use smithay::input::pointer::{CursorIcon, CursorImageStatus};
+
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let app = f.add_client();
+    let target = map_window(&mut f, app, "target", (400, 300));
+    let daemon = f.add_client();
+    let notification = map_window(&mut f, daemon, "notification", (400, 300));
+
+    f.client(daemon)
+        .request_activation_token(&notification, true);
+    f.roundtrip(daemon);
+    f.state().cursor.exec_cursor_show_at = None;
+    f.state().cursor.cursor_status = CursorImageStatus::Named(CursorIcon::Wait);
+
+    let token = f.client(daemon).state.activation_token.clone();
+    f.client(app).state.activation_token = token;
+    f.client(app).activate(&target);
+    f.double_roundtrip(app);
+
+    assert_eq!(
+        f.state().cursor.cursor_status,
+        CursorImageStatus::default_named()
+    );
+}
+
+#[test]
+fn activating_an_open_window_keeps_a_cursor_the_client_set() {
+    use smithay::input::pointer::{CursorIcon, CursorImageStatus};
+
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let app = f.add_client();
+    let target = map_window(&mut f, app, "target", (400, 300));
+    let daemon = f.add_client();
+    let notification = map_window(&mut f, daemon, "notification", (400, 300));
+
+    f.client(daemon)
+        .request_activation_token(&notification, true);
+    f.roundtrip(daemon);
+    f.state().cursor.cursor_status = CursorImageStatus::Named(CursorIcon::Text);
+
+    let token = f.client(daemon).state.activation_token.clone();
+    f.client(app).state.activation_token = token;
+    f.client(app).activate(&target);
+    f.double_roundtrip(app);
+
+    let cursor = &f.state().cursor;
+    assert!(cursor.exec_cursor_deadline.is_none());
+    assert!(cursor.exec_cursor_show_at.is_none());
+    assert_eq!(
+        cursor.cursor_status,
+        CursorImageStatus::Named(CursorIcon::Text)
+    );
+}
+
+#[test]
+fn a_refused_activation_leaves_the_launch_cursor_pending() {
+    use std::time::{Duration, Instant};
+
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let app = f.add_client();
+    let target = map_window(&mut f, app, "target", (400, 300));
+    let daemon = f.add_client();
+    let notification = map_window(&mut f, daemon, "notification", (400, 300));
+    let notification_win = window_by_app_id(&mut f, "notification").unwrap();
+
+    f.client(daemon)
+        .request_activation_token(&notification, false);
+    f.roundtrip(daemon);
+    let now = Instant::now();
+    f.state().cursor.exec_cursor_show_at = Some(now + Duration::from_millis(150));
+    f.state().cursor.exec_cursor_deadline = Some(now + Duration::from_secs(5));
+
+    let token = f.client(daemon).state.activation_token.clone();
+    f.client(app).state.activation_token = token;
+    f.client(app).activate(&target);
+    f.double_roundtrip(app);
+
+    assert_eq!(
+        keyboard_focus(&mut f),
+        Some(server_surface(&notification_win))
+    );
+    let cursor = &f.state().cursor;
+    assert!(cursor.exec_cursor_deadline.is_some());
+    assert!(cursor.exec_cursor_show_at.is_some());
 }
 
 /// The serial of the keyboard's most recent enter, as the client it entered
@@ -980,9 +1101,9 @@ fn a_relaunch_token_outlives_client_token_pruning() {
 /// with the parent visible only on output 2 while output 1 is active, sliding
 /// the popup back into bounds must use output 2's viewport. The anchor sits at
 /// the parent's own right edge and is pushed left until it's flush with
-/// output 2's right edge (window-relative: camera 5000 + 1280 + 2 padding -
-/// window x 6000 = 282, so 391 + 200 - 282 = 309px of slide, landing at
-/// x = 391 - 309 = 82). Constraining against output 1 instead would slide it
+/// output 2's right edge (window-relative: camera 5000 + 1280 - window x 6000
+/// = 280, so 391 + 200 - 280 = 311px of slide, landing at x = 391 - 311 =
+/// 80). Constraining against output 1 instead would slide it
 /// thousands of pixels in the same direction, since output 1's viewport sits
 /// near the canvas origin, nowhere near the parent.
 #[test]
@@ -999,9 +1120,7 @@ fn popup_constrains_against_non_active_parent_output() {
     let parent = map_window(&mut f, id, "parent", (400, 300));
     let window = window_by_app_id(&mut f, "parent").unwrap();
     // Place the parent inside output 2's viewport, near its right edge.
-    f.state()
-        .stage
-        .set_position(&window, Point::from((6000, 5000)));
+    f.state().stage.set_position(&window, (6000, 5000));
 
     let popup_surface = map_popup_with(
         &mut f,
@@ -1018,7 +1137,7 @@ fn popup_constrains_against_non_active_parent_output() {
 
     assert_eq!(
         f.client(id).popup(&popup_surface).pending_configure.pos,
-        (82, 90),
+        (80, 90),
         "popup must slide against the parent's own output (2), not the active one (1)"
     );
 
@@ -1027,7 +1146,7 @@ fn popup_constrains_against_non_active_parent_output() {
 }
 
 /// Same shape as above, but the parent's output is zoomed: output 2's visible
-/// canvas area shrinks to 642×362 (1280/2 + 2, 720/2 + 2), so the correct
+/// canvas area shrinks to 640×360 (1280/2, 720/2), so the correct
 /// slide distance differs from the zoom-1 case, and still has nothing to do
 /// with output 1's un-zoomed viewport.
 #[test]
@@ -1042,9 +1161,7 @@ fn popup_constrains_against_non_active_parent_output_zoomed() {
     let id = f.add_client();
     let parent = map_window(&mut f, id, "parent", (400, 300));
     let window = window_by_app_id(&mut f, "parent").unwrap();
-    f.state()
-        .stage
-        .set_position(&window, Point::from((5400, 5100)));
+    f.state().stage.set_position(&window, (5400, 5100));
 
     let popup_surface = map_popup_with(
         &mut f,
@@ -1059,11 +1176,11 @@ fn popup_constrains_against_non_active_parent_output_zoomed() {
         },
     );
 
-    // Target right edge (window-relative): 5000 + 642 - 5400 = 242, so
-    // 391 + 200 - 242 = 349px of slide, landing at x = 391 - 349 = 42.
+    // Target right edge (window-relative): 5000 + 640 - 5400 = 240, so
+    // 391 + 200 - 240 = 351px of slide, landing at x = 391 - 351 = 40.
     assert_eq!(
         f.client(id).popup(&popup_surface).pending_configure.pos,
-        (42, 90),
+        (40, 90),
         "popup must slide against the parent's zoomed output (2), not the un-zoomed active one (1)"
     );
 
@@ -1094,7 +1211,7 @@ fn popup_prefers_the_active_output_when_viewports_overlap() {
     let id = f.add_client();
     let parent = map_window(&mut f, id, "parent", (400, 300));
     let window = window_by_app_id(&mut f, "parent").unwrap();
-    f.state().stage.set_position(&window, Point::from((0, 0)));
+    f.state().stage.set_position(&window, (0, 0));
 
     let popup_surface = map_popup_with(
         &mut f,
@@ -1108,13 +1225,13 @@ fn popup_prefers_the_active_output_when_viewports_overlap() {
     );
 
     // Unconstrained the popup sits at (600, -50). Output 2's visible canvas
-    // rect is (-640, -360, 1282, 722), window-relative unchanged (the window is
-    // at the origin), so the popup's right edge overshoots by 800 - 642 = 158
-    // and slides back to x = 442. Output 1's rect reaches x = 962 and would not
+    // rect is (-640, -360, 1280, 720), window-relative unchanged (the window is
+    // at the origin), so the popup's right edge overshoots by 800 - 640 = 160
+    // and slides back to x = 440. Output 1's rect reaches x = 960 and would not
     // slide it at all.
     assert_eq!(
         f.client(id).popup(&popup_surface).pending_configure.pos,
-        (442, -50),
+        (440, -50),
         "overlapping viewports must be broken by the active output, not list order"
     );
 
@@ -1285,7 +1402,7 @@ fn popup_on_layer_parent_constrains_against_the_layer_output() {
 /// its output comes from the camera, not from any layer map. Output 2 shows it
 /// while output 1 is active; constraining against output 1, whose viewport
 /// straddles the canvas origin thousands of pixels away, would drag the popup
-/// to (-4738, -4783) instead.
+/// to (-4740, -4785) instead.
 #[test]
 fn popup_on_canvas_layer_widget_constrains_against_its_output() {
     let mut f = Fixture::with_config(config(
@@ -1319,10 +1436,10 @@ position = [5600, -5300]
     f.double_roundtrip(id);
 
     // The rule centers the 200×150 widget at (5600, 5300), well inside output
-    // 2's (5000, 5000, 1282, 722) viewport and far outside output 1's.
+    // 2's (5000, 5000, 1280, 720) viewport and far outside output 1's.
     assert_eq!(
         f.state().canvas_layers[0].position,
-        Some(Point::from((5500, 5225))),
+        Some(driftwm::canvas::CanvasLoc::from((5500, 5225))),
         "precondition: the widget sits only inside output 2's viewport"
     );
 
@@ -1337,15 +1454,153 @@ position = [5600, -5300]
         },
     );
 
-    // Widget-relative, output 2's viewport is (-500, -225, 1282, 722). The
-    // popup starts at (700, -50) and its right edge overshoots x = 782 by 118,
-    // sliding to x = 582; vertically it already fits.
+    // Widget-relative, output 2's viewport is (-500, -225, 1280, 720). The
+    // popup starts at (700, -50) and its right edge overshoots x = 780 by 120,
+    // sliding to x = 580; vertically it already fits.
     assert_eq!(
         f.client(id).popup(&popup_surface).pending_configure.pos,
-        (582, -50),
+        (580, -50),
         "popup must constrain against the output showing its canvas-layer parent"
     );
 
     f.client(id).popup(&popup_surface).destroy();
     f.double_roundtrip(id);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ParentKind {
+    Window,
+    Widget,
+}
+
+/// Where both parent kinds put their top-left on the canvas, which a lone
+/// 1920x1080 output views from the canvas origin.
+const PARENT_AT: (i32, i32) = (1400, 700);
+const POPUP: (i32, i32) = (200, 100);
+
+/// Each parent kind at zoom 1, and at 0.7, where the view is not a whole
+/// number of canvas pixels across.
+fn parents_and_zooms() -> impl Iterator<Item = (ParentKind, f64)> {
+    [ParentKind::Window, ParentKind::Widget]
+        .into_iter()
+        .flat_map(|parent| [1.0, 0.7].map(|zoom| (parent, zoom)))
+}
+
+/// A popup asking to sit at `offset` from a `parent` at [`PARENT_AT`], with
+/// the view at `zoom`. Returns where it is configured, parent-relative, and
+/// at what size.
+fn popup_in_view(
+    parent: ParentKind,
+    zoom: f64,
+    offset: (i32, i32),
+    constraint_adjustment: ConstraintAdjustment,
+) -> ((i32, i32), (i32, i32)) {
+    let mut f = match parent {
+        ParentKind::Window => Fixture::new(),
+        // The rule centres the 200x150 widget, with y pointing up.
+        ParentKind::Widget => Fixture::with_config(config(&format!(
+            "[[window_rules]]\napp_id = \"widget\"\nposition = [{}, {}]\n",
+            PARENT_AT.0 + 100,
+            -(PARENT_AT.1 + 75),
+        ))),
+    };
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let surface = match parent {
+        ParentKind::Window => {
+            let surface = map_window(&mut f, id, "parent", (400, 300));
+            let window = window_by_app_id(&mut f, "parent").unwrap();
+            f.state().stage.set_position(&window, PARENT_AT);
+            surface
+        }
+        ParentKind::Widget => {
+            let surface = map_top_layer(&mut f, id, "widget", (200, 150), None);
+            assert_eq!(
+                f.state().canvas_layers[0].position,
+                Some(driftwm::canvas::CanvasLoc::from(PARENT_AT)),
+                "test setup bug: the rule put the widget elsewhere"
+            );
+            surface
+        }
+    };
+    park_view(&mut f, pt(0.0, 0.0), zoom);
+
+    let props = PopupProps {
+        size: POPUP,
+        anchor: Anchor::TopLeft,
+        gravity: Gravity::BottomRight,
+        offset,
+        constraint_adjustment,
+        ..Default::default()
+    };
+    let popup = match parent {
+        ParentKind::Window => map_popup_with(&mut f, id, &surface, props),
+        ParentKind::Widget => map_layer_popup_with(&mut f, id, &surface, props),
+    };
+    let placed = {
+        let configure = &f.client(id).popup(&popup).pending_configure;
+        (configure.pos, configure.size)
+    };
+    f.client(id).popup(&popup).destroy();
+    f.double_roundtrip(id);
+    placed
+}
+
+/// Whether a popup ending at canvas `end` stops on the last whole canvas
+/// pixel before the view's edge at `view_end`.
+fn ends_on_view_edge(end: i32, view_end: f64) -> bool {
+    let end = f64::from(end);
+    end <= view_end && view_end - end < 1.0
+}
+
+#[test]
+fn a_popup_sliding_back_from_the_right_ends_on_the_views_edge() {
+    let misses: Vec<String> = parents_and_zooms()
+        .filter_map(|(parent, zoom)| {
+            let ((x, _), (w, _)) =
+                popup_in_view(parent, zoom, (2000, 0), ConstraintAdjustment::SlideX);
+            let (right, view_right) = (PARENT_AT.0 + x + w, 1920.0 / zoom);
+            (!ends_on_view_edge(right, view_right)).then(|| {
+                format!("{parent:?} at zoom {zoom}: ends at {right}, the view at {view_right}")
+            })
+        })
+        .collect();
+    assert!(misses.is_empty(), "{misses:#?}");
+}
+
+#[test]
+fn a_popup_sliding_back_from_the_bottom_ends_on_the_views_edge() {
+    let misses: Vec<String> = parents_and_zooms()
+        .filter_map(|(parent, zoom)| {
+            let ((_, y), (_, h)) =
+                popup_in_view(parent, zoom, (0, 1000), ConstraintAdjustment::SlideY);
+            let (bottom, view_bottom) = (PARENT_AT.1 + y + h, 1080.0 / zoom);
+            (!ends_on_view_edge(bottom, view_bottom)).then(|| {
+                format!("{parent:?} at zoom {zoom}: ends at {bottom}, the view at {view_bottom}")
+            })
+        })
+        .collect();
+    assert!(misses.is_empty(), "{misses:#?}");
+}
+
+/// The guard against holding popups to too little: one ending on the view's
+/// last whole pixel on both axes fits, so no adjustment moves or resizes it.
+#[test]
+fn a_popup_ending_on_the_views_last_pixel_stays_where_it_asked() {
+    let misses: Vec<String> = parents_and_zooms()
+        .filter_map(|(parent, zoom)| {
+            let ask = (
+                (1920.0 / zoom).floor() as i32 - POPUP.0 - PARENT_AT.0,
+                (1080.0 / zoom).floor() as i32 - POPUP.1 - PARENT_AT.1,
+            );
+            let placed = popup_in_view(parent, zoom, ask, ConstraintAdjustment::all());
+            (placed != (ask, POPUP)).then(|| {
+                format!(
+                    "{parent:?} at zoom {zoom}: asked for {:?}, got {placed:?}",
+                    (ask, POPUP)
+                )
+            })
+        })
+        .collect();
+    assert!(misses.is_empty(), "{misses:#?}");
 }

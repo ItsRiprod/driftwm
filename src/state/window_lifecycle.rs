@@ -11,12 +11,12 @@
 //! `refresh_and_flush_clients`, lives here too: it is where a window whose
 //! client died without an `unmap_window` leaves the stage.
 
+use driftwm::canvas::CanvasLoc;
 use driftwm::config::AppliedWindowRule;
 use driftwm::window_ext::WindowExt;
 use smithay::desktop::Window;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point};
 use smithay::wayland::seat::WaylandFocus;
 
 use super::{DriftWm, RevealCause, StageWindow};
@@ -50,11 +50,14 @@ impl DriftWm {
     pub fn map_window(
         &mut self,
         window: impl Into<StageWindow>,
-        pos: Point<i32, Logical>,
+        pos: impl Into<CanvasLoc>,
         activate: bool,
     ) {
         let window = window.into();
         self.stage.map(window.clone(), pos);
+        if window.suspended().is_some() {
+            self.raise_covered_front_windows();
+        }
         if activate {
             self.set_activated_exclusive(&window);
         }
@@ -143,13 +146,16 @@ impl DriftWm {
             let entry = self.deferred_adoptions.remove(idx);
             self.reveal_deferred_adopt(&entry.root, entry.origin, RevealCause::Abandoned);
         }
+        // Read, not dropped: the young record goes at the end of
+        // `toplevel_destroyed`, which on a client disconnect runs after this.
+        let left_behind = self.anchor_left_behind(surface);
         for pending in self.map_pending.values_mut() {
             if pending
                 .anchor
                 .as_ref()
                 .is_some_and(|w| w.wl_surface().is_some_and(|s| &*s == surface))
             {
-                pending.anchor = None;
+                pending.anchor = left_behind.clone();
             }
         }
     }
@@ -224,5 +230,20 @@ impl DriftWm {
             root = smithay::desktop::find_popup_root_surface(&kind).ok()?;
         }
         self.window_for_surface(&root)
+    }
+
+    /// `window`'s parent, that one's parent and so on, nearest first; capped at
+    /// ten against circular parents.
+    pub(crate) fn ancestors(&self, window: &Window) -> Vec<Window> {
+        let mut chain = Vec::new();
+        let mut next = window.parent_surface();
+        while let Some(surface) = next.take()
+            && chain.len() < 10
+            && let Some(parent) = self.window_for_surface(&surface)
+        {
+            next = parent.parent_surface();
+            chain.push(parent);
+        }
+        chain
     }
 }

@@ -1,14 +1,96 @@
 //! Config hot-reload. On parse failure the old config is kept and an error
 //! is logged — a bad edit never crashes the compositor.
 
-use smithay::input::keyboard::XkbConfig;
+use std::ffi::OsStr;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
+use inotify::{Event, EventMask, Inotify, WatchMask, Watches};
+
+use super::output::log_auto_scale;
 use super::{DriftWm, ErrorSource, output_state};
 
 impl DriftWm {
+    /// Reloads the config at `path` when it or a file it loaded is saved or
+    /// replaced, and when one of them or a folder on its way appears. inotify
+    /// rather than an mtime poll, so an idle session never wakes the CPU.
+    pub fn watch_config(&mut self, path: PathBuf) {
+        use smithay::reexports::calloop::{Interest, Mode, PostAction, generic::Generic};
+        use std::os::fd::AsFd;
+
+        // A relative `--config` still has the start folder above it.
+        let path = std::path::absolute(&path).unwrap_or(path);
+        let mut inotify = match Inotify::init() {
+            Ok(inotify) => inotify,
+            Err(e) => {
+                tracing::warn!("Config hot-reload disabled: inotify init failed: {e}");
+                return;
+            }
+        };
+        let mut files = match WatchedFile::arm(&mut inotify.watches(), &path) {
+            Ok(file) => vec![file],
+            Err(e) => {
+                tracing::warn!("Config hot-reload disabled: {e}");
+                return;
+            }
+        };
+        watch_loaded_files(&mut inotify.watches(), &mut files);
+        // calloop only hands the callback a shared ref to the Generic's
+        // payload, but read_events needs &mut. Poll a dup'd fd (same inotify
+        // description) and keep the instance in the closure, where it can be
+        // read mutably.
+        let watch_fd = match inotify.as_fd().try_clone_to_owned() {
+            Ok(fd) => fd,
+            Err(e) => {
+                tracing::warn!("Config hot-reload disabled: fd clone failed: {e}");
+                return;
+            }
+        };
+        let source = Generic::new(watch_fd, Interest::READ, Mode::Level);
+        let registered = self
+            .loop_handle
+            .insert_source(source, move |_, _, data: &mut DriftWm| {
+                let mut buffer = [0u8; 4096];
+                let counts = match inotify.read_events(&mut buffer) {
+                    Ok(mut events) => events.any(|e| files.iter().any(|file| file.counts(&e))),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+                    Err(e) => {
+                        tracing::warn!("inotify read error: {e}");
+                        false
+                    }
+                };
+                if counts {
+                    // One save can send several events, and a folder moving away
+                    // sends one too: reload only when a file changed.
+                    let mut changed = false;
+                    for file in &mut files {
+                        match WatchedFile::arm(&mut inotify.watches(), &file.path) {
+                            Ok(armed) => {
+                                changed |= armed.stamp != file.stamp;
+                                *file = armed;
+                            }
+                            Err(e) => tracing::warn!("Config hot-reload: {e}"),
+                        }
+                    }
+                    if changed && files[0].stamp.is_some() {
+                        data.reload_config_from(&path);
+                        watch_loaded_files(&mut inotify.watches(), &mut files);
+                    }
+                }
+                Ok(PostAction::Continue)
+            });
+        if let Err(e) = registered {
+            tracing::warn!("Config hot-reload disabled: {e}");
+        }
+    }
+
     pub fn reload_config(&mut self) {
-        let config_path = driftwm::config::config_path();
-        match driftwm::config::Config::reload_from(&config_path) {
+        self.reload_config_from(&driftwm::config::config_path());
+    }
+
+    pub fn reload_config_from(&mut self, config_path: &Path) {
+        match driftwm::config::Config::reload_from(config_path, self.nested) {
             Ok((new_config, config_errors)) => self.apply_config(new_config, config_errors),
             Err(e) => {
                 tracing::error!("Config reload: {e}");
@@ -21,7 +103,7 @@ impl DriftWm {
     /// drive reload without a config file.
     #[cfg(test)]
     pub fn reload_config_from_contents(&mut self, contents: &str) {
-        match driftwm::config::Config::from_toml_collect(contents) {
+        match driftwm::config::Config::from_toml_collect_for(contents, self.nested) {
             Ok((new_config, config_errors)) => self.apply_config(new_config, config_errors),
             Err(e) => {
                 tracing::error!("Config reload: parse error: {e}");
@@ -35,34 +117,34 @@ impl DriftWm {
         mut new_config: driftwm::config::Config,
         config_errors: Vec<String>,
     ) {
+        // Before the comparison, so that an edit elsewhere leaves the system's
+        // layout as it is.
+        let adopted = self
+            .system_keyboard
+            .as_ref()
+            .and_then(|system| new_config.use_system_keyboard(system));
+        let from_system = adopted.is_some();
         self.clear_error(ErrorSource::Keyboard);
+        if adopted.is_some_and(|adopted| adopted.unswitched) {
+            self.set_error(
+                ErrorSource::Keyboard,
+                super::errors::UNSWITCHED_LAYOUTS_ERROR,
+            );
+        }
         if new_config.keyboard_layout != self.config.keyboard_layout {
-            let kb = &new_config.keyboard_layout;
-            let xkb = XkbConfig {
-                layout: &kb.layout,
-                variant: &kb.variant,
-                options: if kb.options.is_empty() {
-                    None
-                } else {
-                    Some(kb.options.clone())
-                },
-                model: &kb.model,
-                ..Default::default()
-            };
             let keyboard = self.seat.get_keyboard().unwrap();
             let num_lock = keyboard.modifier_state().num_lock;
-            let applied = if kb.contains_nul() {
-                Err(smithay::input::keyboard::Error::BadKeymap)
-            } else {
-                keyboard.set_xkb_config(self, xkb)
-            };
+            let applied = super::init::xkb_config(&new_config.keyboard_layout)
+                .and_then(|xkb| keyboard.set_xkb_config(self, xkb));
             if let Err(err) = applied {
                 tracing::warn!("Config reload: error updating keyboard layout: {err:?}");
-                self.set_error(
-                    ErrorSource::Keyboard,
-                    "keyboard: invalid layout config — keeping previous".to_string(),
-                );
-                new_config.keyboard_layout = self.config.keyboard_layout.clone();
+                let message = if from_system {
+                    super::errors::system_layout_error(&self.config.keyboard_layout.layout)
+                } else {
+                    "keyboard: invalid layout config — keeping previous".to_string()
+                };
+                self.set_error(ErrorSource::Keyboard, message);
+                new_config.keep_keyboard_of(&self.config, self.system_keyboard.as_ref());
             } else {
                 tracing::info!("Config reload: keyboard layout updated");
                 driftwm::protocols::virtual_keyboard::seat_keymap_changed(self, &keyboard);
@@ -71,6 +153,13 @@ impl DriftWm {
                     mods.num_lock = num_lock;
                     keyboard.set_modifier_state(mods);
                 }
+                // smithay sends the reset modifiers only with a keymap whose
+                // text changed, and before Num Lock is restored above. A
+                // virtual keyboard's keymap survives an unchanged one, so put
+                // the seat's back first or its modifiers land on the wrong keymap.
+                let seat = self.seat.clone();
+                driftwm::protocols::virtual_keyboard::restore_seat_keymap(self, &seat);
+                keyboard.advertise_modifier_state(self);
             }
         }
         if new_config.autostart != self.config.autostart {
@@ -95,10 +184,12 @@ impl DriftWm {
         // are clean. Reset usage flags so stale `true`s from a prior shader
         // can't force per-frame redraws or push unused uniforms.
         self.render.background_shader = None;
+        self.render.background_shader_period = None;
         self.render.background_is_animated = false;
         self.render.background_uses_camera = false;
         self.render.background_uses_zoom = false;
         self.render.background_uses_velocity = false;
+        self.render.background_uses_canvas = false;
         self.render.cached_bg.clear();
         // The shared backdrop is a blur of the background that just changed, at
         // radius/strength settings that may have changed with it.
@@ -125,6 +216,8 @@ impl DriftWm {
         // Outline strips bake the configured colour into their pixels, so a
         // colour edit must not keep sampling the old buffers.
         self.render.cached_outlines.clear();
+        // Kept ids would keep a recoloured canvas line looking as it was.
+        self.render.canvas_edge_ids = None;
 
         // Validate cursor theme before committing. XCURSOR_* reaches
         // children via child_env (rebuilt by `Config::from_raw`); cursor
@@ -182,12 +275,11 @@ impl DriftWm {
         }
 
         // child_env auto-rebuilds via `Config::from_raw`; process env
-        // untouched. Forward the displays set at startup: WAYLAND_DISPLAY by
-        // main, DISPLAY by xwayland::setup.
-        for key in ["WAYLAND_DISPLAY", "DISPLAY"] {
-            if let Some(display) = self.config.child_env.get(key).cloned() {
-                new_config.child_env.insert(key.into(), display);
-            }
+        // untouched. Re-apply the session variables, and forward the display
+        // `xwayland::setup` added at startup.
+        super::layer_session_env(&mut new_config.child_env, &self.session_env);
+        if let Some(display) = self.config.child_env.get("DISPLAY").cloned() {
+            new_config.child_env.insert("DISPLAY".into(), display);
         }
 
         // Reconcile the live bookmark registry with the config seed diff. Config
@@ -223,6 +315,7 @@ impl DriftWm {
 
         let cursor_pan_changed = new_config.edge_pan_cursor != self.config.edge_pan_cursor;
 
+        self.widest_border = self.widest_border.max(new_config.widest_border());
         self.config = new_config;
 
         if cursor_pan_changed {
@@ -262,7 +355,7 @@ impl DriftWm {
         }
 
         self.apply_output_rules_after_reload();
-        self.recompute_decoration_scale();
+        self.reset_canvas_boxes();
 
         if let Some(msg) = super::errors::summarize_config_errors(&config_errors) {
             self.set_error(ErrorSource::Config, msg);
@@ -282,7 +375,17 @@ impl DriftWm {
         use driftwm::config::{OutputMode as ConfigOutputMode, OutputPosition};
         use smithay::utils::Transform;
 
-        let outputs: Vec<smithay::output::Output> = self.space.outputs().cloned().collect();
+        let mut outputs: Vec<smithay::output::Output> = self.space.outputs().cloned().collect();
+        // A head that is off comes back on as the reload left it. Last, so the
+        // others keep their auto positions.
+        let mut off: Vec<_> = self
+            .disabled_outputs
+            .values()
+            .filter(|o| !outputs.contains(o))
+            .cloned()
+            .collect();
+        off.sort_by_key(|o| o.name());
+        outputs.extend(off);
         // Cumulative width for auto-positioning, mirroring `output_connected`.
         // Widths read post-change_current_state so a scale change affects
         // subsequent outputs' auto positions.
@@ -345,10 +448,15 @@ impl DriftWm {
                 }
             }
 
-            // Missing field reverts to 1.0.
-            let want_scale = cfg.and_then(|c| c.scale).unwrap_or(1.0);
+            // Missing field is automatic, for the mode in use. Written here,
+            // not left to the mode landing, which skips a queued mode that is
+            // already in use.
+            let (want_scale, automatic) = self.wanted_scale(&output, output.current_mode());
             let cur_scale = output.current_scale().fractional_scale();
             let new_scale = if !backend_owned && (cur_scale - want_scale).abs() > f64::EPSILON {
+                if automatic && let Some(mode) = output.current_mode() {
+                    log_auto_scale(&output, mode, want_scale);
+                }
                 Some(smithay::output::Scale::Fractional(want_scale))
             } else {
                 None
@@ -379,18 +487,135 @@ impl DriftWm {
 
             if new_scale.is_some() || new_transform.is_some() || new_position.is_some() {
                 output.change_current_state(None, new_transform, new_scale, new_position);
-                {
-                    let mut map = smithay::desktop::layer_map_for_output(&output);
-                    map.arrange();
-                }
-                let size = crate::state::output_logical_size(&output);
-                self.resize_fullscreen_for_output(&output, size);
-                self.render.remove_output(&name);
-                self.output_config_dirty = true;
+                self.output_geometry_changed(&output);
             }
 
             // Use *post-change* width so a scale change cascades to next.
             auto_x += crate::state::output_logical_size(&output).w;
         }
+        // A `scale` added to the config changes no output, but ends the
+        // automatic scale the gap came from.
+        self.update_scale_gap_error();
     }
+}
+
+/// A config file under watch: the file its path resolves to, and its stamp when
+/// it was last looked at.
+struct WatchedFile {
+    path: PathBuf,
+    target: Option<PathBuf>,
+    stamp: Option<ConfigStamp>,
+}
+
+impl WatchedFile {
+    fn arm(watches: &mut Watches, path: &Path) -> Result<Self, String> {
+        // Stamped first, so that a save while the watches go up counts as one.
+        let stamp = config_stamp(path);
+        Ok(Self {
+            path: path.to_owned(),
+            target: arm_config_watches(watches, path)?,
+            stamp,
+        })
+    }
+
+    fn counts(&self, event: &Event<&OsStr>) -> bool {
+        event_counts(event, &self.path, self.target.as_deref())
+    }
+}
+
+/// Brings `files` in line with what the last load read. The first one, the
+/// config itself, always stays, and a file already under watch keeps its stamp.
+fn watch_loaded_files(watches: &mut Watches, files: &mut Vec<WatchedFile>) {
+    let loaded: Vec<PathBuf> = driftwm::config::config_files()
+        .into_iter()
+        .map(|path| std::path::absolute(&path).unwrap_or(path))
+        .collect();
+    let config = files[0].path.clone();
+    files.retain(|file| file.path == config || loaded.contains(&file.path));
+    for path in loaded {
+        if files.iter().any(|file| file.path == path) {
+            continue;
+        }
+        match WatchedFile::arm(watches, &path) {
+            Ok(file) => files.push(file),
+            Err(e) => tracing::warn!("Config hot-reload: {e}"),
+        }
+    }
+}
+
+/// Watches the nearest folder above `path` that exists, for the config or a
+/// folder on its way appearing and for that folder moving away, and the folder
+/// of the file `path` resolves to, for edits through a link. Folders, not files:
+/// an atomic save replaces the file, and a watch on it would go with it.
+/// Returns the resolved file.
+fn arm_config_watches(watches: &mut Watches, path: &Path) -> Result<Option<PathBuf>, String> {
+    let mut armed = None;
+    // Looking again after each add catches a folder made in between.
+    while let Some(dir) = path.ancestors().skip(1).find(|dir| dir.is_dir())
+        && armed != Some(dir)
+    {
+        // MASK_ADD, so that a folder in both roles keeps both masks.
+        let mask = WatchMask::CREATE
+            | WatchMask::CLOSE_WRITE
+            | WatchMask::MOVED_TO
+            | WatchMask::MOVE_SELF
+            | WatchMask::MASK_ADD;
+        watches
+            .add(dir, mask)
+            .map_err(|e| format!("cannot watch {dir:?}: {e}"))?;
+        armed = Some(dir);
+    }
+    if armed.is_none() {
+        return Err("config path has no parent directory".into());
+    }
+    // No CREATE: a save of the resolved file ends in a CLOSE_WRITE or a
+    // MOVED_TO, and with the link's name its CREATE would read as the link's.
+    let target = std::fs::canonicalize(path).ok();
+    if let Some(dir) = target.as_deref().and_then(Path::parent)
+        && let Err(e) = watches.add(
+            dir,
+            WatchMask::CLOSE_WRITE | WatchMask::MOVED_TO | WatchMask::MASK_ADD,
+        )
+    {
+        tracing::warn!("Config hot-reload: cannot watch {dir:?}, edits there are missed: {e}");
+    }
+    Ok(target)
+}
+
+/// Whether `event` can change what `path` leads to. One without a name says a
+/// watched folder moved or went away, or that events were lost.
+fn event_counts(event: &Event<&OsStr>, path: &Path, target: Option<&Path>) -> bool {
+    let Some(name) = event.name else {
+        return true;
+    };
+    let file = [Some(path), target]
+        .into_iter()
+        .flatten()
+        .find(|file| file.file_name() == Some(name));
+    // A new plain file may still be written to: its CLOSE_WRITE follows. (Not
+    // if it was closed under a temporary name, linked in here and that name
+    // removed: such a file waits for its next save.) A link or another hard
+    // link is whole as it appears.
+    if event.mask.contains(EventMask::CREATE)
+        && file.is_some_and(|file| {
+            std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file() && m.nlink() == 1)
+        })
+    {
+        return false;
+    }
+    // A file made without a name and linked in later closes under "#<inode>",
+    // the only sign that it is complete.
+    if event.mask.contains(EventMask::CLOSE_WRITE) && name.as_encoded_bytes().starts_with(b"#") {
+        return true;
+    }
+    file.is_some() || path.components().any(|c| c.as_os_str() == name)
+}
+
+type ConfigStamp = (u64, u64, SystemTime, u64);
+
+/// Device and inode tell a link pointed at a file of the same mtime and size;
+/// the size tells a save within one mtime tick.
+fn config_stamp(path: &Path) -> Option<ConfigStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino(), meta.modified().ok()?, meta.len()))
 }

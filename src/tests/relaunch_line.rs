@@ -26,7 +26,7 @@ const SIDE_PAD: i32 = 24;
 
 /// Load the font scan synchronously. `false` when the machine has no fonts, in
 /// which case the caller returns early: nothing can rasterize.
-fn fonts_loaded() -> bool {
+pub(super) fn fonts_loaded() -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     driftwm::text::warm_fonts(move || {
         let _ = tx.send(());
@@ -42,13 +42,9 @@ fn fonts_loaded() -> bool {
 }
 
 fn standin(f: &mut Fixture, body: (i32, i32)) -> (SuspendedId, Rc<SuspendedWindow>) {
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from(POS),
-        Size::from(body),
-        "kitty",
-        "kitty",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, POS, Size::from(body), "kitty", "kitty");
     (sid, f.state().find_suspended(sid).unwrap())
 }
 

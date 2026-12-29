@@ -20,6 +20,8 @@ use driftwm::config::ContinuousAction;
 
 use driftwm::window_ext::WindowExt;
 
+use crate::decorations::DecorationHit;
+use crate::input::DecoTarget;
 use crate::input::touch::HeldTouchEvent;
 use crate::state::{DriftWm, FocusTarget, StageWindow, output_state};
 
@@ -67,17 +69,17 @@ fn output_px_per_mm(output: &Output, device_mm: Option<(f64, f64)>) -> f64 {
 /// falls back to the bottom-right corner.
 pub(crate) fn edge_from_origin(
     origin: Point<f64, Logical>,
-    loc: Point<i32, Logical>,
+    loc: Point<f64, Logical>,
     size: Size<i32, Logical>,
 ) -> xdg_toplevel::ResizeEdge {
     use xdg_toplevel::ResizeEdge;
     let fx = if size.w > 0 {
-        (origin.x - loc.x as f64) / size.w as f64
+        (origin.x - loc.x) / size.w as f64
     } else {
         0.5
     };
     let fy = if size.h > 0 {
-        (origin.y - loc.y as f64) / size.h as f64
+        (origin.y - loc.y) / size.h as f64
     } else {
         0.5
     };
@@ -129,21 +131,42 @@ pub struct TouchGestureGrab {
     /// escalation replay.
     focus: HashMap<TouchSlot, SlotDown>,
     core: TouchRecognizer,
+    /// Stops the pinch at native zoom on its way through. Built at the first
+    /// zoomed frame, and again when a pinch starts after a lift left one
+    /// finger.
+    zoom_detent: Option<canvas::ZoomDetent>,
+    /// The zoom the view was heading to as the first finger landed, and the
+    /// zoom it was at. The first zoomed frame builds from that heading only if
+    /// the zoom has not moved since and nothing is in flight: whatever moved
+    /// the zoom or armed a flight set a heading of its own.
+    first_down_heading: Option<(f64, f64)>,
 }
 
 impl TouchGestureGrab {
+    /// `heading_zoom`: the zoom `output`'s view was heading to as the first
+    /// finger landed, read before a touch on empty canvas cancels a flight.
     pub fn new(
         start_data: TouchGrabStartData<DriftWm>,
         output: Output,
         device_mm: Option<(f64, f64)>,
+        heading_zoom: f64,
     ) -> Self {
         let px_per_mm = output_px_per_mm(&output, device_mm);
+        let zoom = output_state(&output).zoom;
         Self {
             start_data,
             output,
             focus: HashMap::new(),
             core: TouchRecognizer::new(px_per_mm),
+            zoom_detent: None,
+            first_down_heading: Some((heading_zoom, zoom)),
         }
+    }
+
+    /// Whether two fingers are zooming the view: from the pinch's first
+    /// zoomed frame until fewer than two are down.
+    pub fn pinches(&self) -> bool {
+        self.zoom_detent.is_some()
     }
 
     fn camera_zoom(&self) -> (Point<f64, Logical>, f64) {
@@ -208,14 +231,12 @@ impl TouchGestureGrab {
                 slot: event.slot,
                 location: event.location,
             };
-            let Some(grab) =
-                data.build_touch_pinned_move_grab(&window, start, self.core.finger_count())
+            let element = StageWindow::Client(window);
+            let slots = self.core.finger_count();
+            let Some(grab) = data.build_touch_move_grab_for(&element, start, None, slots, false)
             else {
                 return false;
             };
-            let serial = SERIAL_COUNTER.next_serial();
-            data.raise_and_focus(&window, serial);
-            data.arm_interactive_move(&window);
             handle.set_grab(self, data, SERIAL_COUNTER.next_serial(), grab);
             return true;
         }
@@ -266,7 +287,11 @@ impl TouchGestureGrab {
             let Some(site) = data.stage.pin_of(&window).cloned() else {
                 return false;
             };
-            let edges = edge_from_origin(screen_centroid, site.screen_pos, window.geometry().size);
+            let edges = edge_from_origin(
+                screen_centroid,
+                site.screen_pos.to_f64(),
+                window.geometry().size,
+            );
             let start = TouchGrabStartData {
                 focus: None,
                 slot: event.slot,
@@ -386,21 +411,37 @@ impl TouchGestureGrab {
     /// Apply the recognizer's zoom decision: turn the spread ratio into a new zoom
     /// via `zoom_touch_speed`, clamp it, and re-anchor the camera at the screen
     /// anchor so the point under the fingers stays put.
-    fn apply_zoom(&self, data: &mut DriftWm, scale: f64, anchor: Point<f64, Logical>) {
+    fn apply_zoom(&mut self, data: &mut DriftWm, scale: f64, anchor: Point<f64, Logical>) {
         // Fullscreen locks the camera and zoom (see `set_camera_on`); a pinch
         // that started before the fullscreen just goes inert.
         if data.is_output_fullscreen(&self.output) {
             return;
         }
         let zoom = output_state(&self.output).zoom;
-        let new_zoom = (zoom * (1.0 + (scale - 1.0) * data.config.zoom_touch_speed))
-            .clamp(data.min_zoom(), canvas::MAX_ZOOM);
+        let clamped = (zoom * (1.0 + (scale - 1.0) * data.config.zoom_touch_speed))
+            .clamp(data.min_zoom(), data.config.zoom_max);
+        let new_zoom = self
+            .zoom_detent
+            .get_or_insert_with(|| {
+                let landing = data.landing_view_on(&self.output).1;
+                let heading = match self.first_down_heading.take() {
+                    Some((heading, zoom_then)) if zoom_then == zoom && landing == zoom => heading,
+                    _ => landing,
+                };
+                canvas::ZoomDetent::starting_at(heading)
+            })
+            .apply(zoom, clamped);
         if new_zoom != zoom {
             data.user_moved_camera();
         }
         let camera_after = output_state(&self.output).camera;
         let anchor_canvas = screen_to_canvas(ScreenPos(anchor), camera_after, zoom).0;
-        let new_camera = canvas::zoom_anchor_camera(anchor_canvas, anchor, new_zoom);
+        let new_camera = data.hand_camera_on(
+            &self.output,
+            (camera_after, zoom),
+            canvas::zoom_anchor_camera(anchor_canvas, anchor, new_zoom),
+            new_zoom,
+        );
         {
             let mut os = output_state(&self.output);
             os.camera = new_camera;
@@ -432,8 +473,16 @@ impl TouchGestureGrab {
         // one under the finger; a pointer motion to another output, or a finger
         // landing on another touchscreen, between the finger's down and up
         // would break that.
+        //
+        // A canvas window's drawn border is its window's whatever lies under
+        // it, so it comes before the content beneath; its invisible band does
+        // not.
         let under = data
             .pinned_owner_under(focus_at)
+            .or_else(|| match data.decoration_under(canvas) {
+                Some((DecoTarget::Client(window), DecorationHit::Border(_))) => Some(window),
+                _ => None,
+            })
             .or_else(|| data.element_under_raw(canvas).map(|(w, _)| w.clone()));
         if let Some(window) = &under {
             data.raise_and_focus(window, serial);
@@ -483,7 +532,7 @@ impl TouchGrab<DriftWm> for TouchGestureGrab {
         );
 
         let input = TouchInput {
-            time_ms: event.time,
+            time_ms: event.time.millis(),
             slot: event.slot,
             kind: TouchKind::Down {
                 location: screen,
@@ -497,6 +546,9 @@ impl TouchGrab<DriftWm> for TouchGestureGrab {
             data.touch_state.last_three_finger_tap,
             data.touch_state.holdback.is_some(),
         );
+        if self.core.finger_count() >= 2 {
+            output_state(&self.output).touch_hand_on = true;
+        }
 
         for decision in decisions {
             match decision {
@@ -578,7 +630,7 @@ impl TouchGrab<DriftWm> for TouchGestureGrab {
         }
 
         let input = TouchInput {
-            time_ms: event.time,
+            time_ms: event.time.millis(),
             slot: event.slot,
             kind: TouchKind::Up,
         };
@@ -589,6 +641,12 @@ impl TouchGrab<DriftWm> for TouchGestureGrab {
             data.touch_state.last_three_finger_tap,
             data.touch_state.holdback.is_some(),
         );
+        // One finger left cannot pinch: a finger put back starts a new pinch,
+        // free to go past native zoom.
+        if self.core.finger_count() < 2 {
+            self.zoom_detent = None;
+            output_state(&self.output).touch_hand_on = false;
+        }
 
         for decision in decisions {
             match decision {
@@ -604,6 +662,14 @@ impl TouchGrab<DriftWm> for TouchGestureGrab {
                     set_last_tap,
                     outcome,
                 } => self.apply_tap(data, focus_at, set_last_tap, outcome),
+                Decision::AdaptiveQuickLift(step) => {
+                    // The last motion re-armed the auto-launch, which would
+                    // fling the pan after the lift.
+                    output_state(&self.output).momentum.stop();
+                    if let Some(step) = step {
+                        data.step_adaptive_pan_on(&self.output, &step);
+                    }
+                }
                 Decision::UnsetGrab => handle.unset_grab(self, data),
                 other => unreachable!("unexpected decision from up: {other:?}"),
             }
@@ -630,7 +696,7 @@ impl TouchGrab<DriftWm> for TouchGestureGrab {
         let screen_delta = slot_down.and_then(|s| s.screen_delta);
 
         let input = TouchInput {
-            time_ms: event.time,
+            time_ms: event.time.millis(),
             slot: event.slot,
             kind: TouchKind::Motion { location: screen },
         };
@@ -667,7 +733,7 @@ impl TouchGrab<DriftWm> for TouchGestureGrab {
                     location: forward_location,
                     time: event.time,
                 }),
-                Decision::Pan(delta) => self.apply_pan(data, delta, event.time),
+                Decision::Pan(delta) => self.apply_pan(data, delta, event.time.millis()),
                 Decision::Zoom { scale, anchor } => self.apply_zoom(data, scale, anchor),
                 Decision::FireThreshold(action) => data.execute_action(&action),
                 Decision::StartWindowGrab { action } => {
@@ -723,5 +789,6 @@ impl TouchGrab<DriftWm> for TouchGestureGrab {
         // grab, and after any tap fired — so an unconsumed tier-crossing stash
         // can't leak into a later unrelated action.
         data.pre_exited_fullscreen = None;
+        output_state(&self.output).touch_hand_on = false;
     }
 }

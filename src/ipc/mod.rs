@@ -14,36 +14,41 @@ use smithay::utils::{Logical, Point, Rectangle, Size};
 use smithay::wayland::seat::WaylandFocus;
 
 use crate::state::{DriftWm, NavZoom, RelaunchCommand, RevealPan, StageWindow, SuspendedId};
-use driftwm::config::{Config, ContextBindings, ModKey};
+use driftwm::canvas::{CanvasLoc, CanvasRect, REL_I32_BOUND};
+use driftwm::config::{CanvasSize, Config, ContextBindings, ModKey};
 use driftwm::window_ext::WindowExt;
 
 pub mod client;
 pub mod protocol;
 
 use self::protocol::{
-    BindingInfo, BindingsInfo, CanvasPoint, Event, OutputInfo, RelaunchCommandInfo, Reply, Request,
-    Response, ScreenshotTarget, StateInfo, WindowSelector, socket_path,
+    BindingInfo, BindingsInfo, CanvasInfo, CanvasMode, CanvasPoint, Event, OutputInfo,
+    RelaunchCommandInfo, Reply, Request, Response, ScreenshotTarget, StateInfo, WindowSelector,
+    socket_path,
 };
 
 /// Reject a command line longer than this (without a newline) — bounds the
 /// per-connection buffer against a client that never terminates a command.
-const MAX_COMMAND_SIZE: usize = 1 << 20;
+pub(crate) const MAX_COMMAND_SIZE: usize = 1 << 20;
 
 /// Connections served at once. One past it is accepted and closed straight
 /// away, which also takes it off the level-triggered listener.
-const MAX_CONNECTIONS: usize = 1024;
+pub(crate) const MAX_CONNECTIONS: usize = 1024;
 
 /// Cap how long the writes of one reply may block in all, so a stuck or
 /// trickling reader can't hang the loop. It starts once the reply is ready, so
 /// a slow command (a large screenshot) doesn't eat into it.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The largest size a request may ask for: a looser outer gate than the
 /// stand-in size cap, which clamps a suspended window afterward. Coordinates
 /// share session restore's [`crate::state::POSITION_LIMIT`].
-const SIZE_LIMIT: i32 = 32767;
+pub(crate) const SIZE_LIMIT: i32 = 32767;
 
-fn check_point(x: i32, y: i32) -> Result<(), String> {
+/// The range of the screen coordinates of a `Region` with `from_screen`.
+pub(crate) const SCREEN_COORD_LIMIT: i64 = i32::MAX as i64;
+
+fn check_point(x: i64, y: i64) -> Result<(), String> {
     let limit = crate::state::POSITION_LIMIT;
     let range = -limit..=limit;
     if range.contains(&x) && range.contains(&y) {
@@ -103,8 +108,7 @@ impl IpcServer {
         // Each connection's callback holds a clone; calloop drops it with the
         // source, so the count is the live connections plus this one.
         let slots = Rc::new(());
-        let source = Generic::new(listener, Interest::READ, Mode::Level);
-        event_loop.insert_source(source, move |_, listener, state| {
+        crate::listener::insert_listener(event_loop, "IPC", listener, move |listener, state| {
             loop {
                 match listener.accept() {
                     Ok((stream, _)) if Rc::strong_count(&slots) > max_connections => {
@@ -114,16 +118,16 @@ impl IpcServer {
                         refuse_connection(stream, max_connections);
                     }
                     Ok((stream, _)) => accept_client(state, stream, slots.clone()),
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    // A transient accept error (e.g. fd exhaustion) must never
-                    // tear down the compositor — log and keep serving.
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+                    Err(e) if crate::listener::out_of_resources(&e) => return Err(e),
+                    // Any other accept error must never tear down the
+                    // compositor — log and keep serving.
                     Err(e) => {
                         tracing::warn!("IPC accept error: {e}");
-                        break;
+                        return Ok(());
                     }
                 }
             }
-            Ok(PostAction::Continue)
         })?;
 
         Ok(Self { socket_path })
@@ -377,14 +381,15 @@ fn cmd_zoom(arg: Option<f64>, state: &mut DriftWm) -> Reply {
                 return Err("zoom must be a positive number".to_string());
             }
             // As in `cmd_camera`: exit first, since `zoom_to_anchored` below
-            // anchors on the current camera and zoom, which the exit restores.
+            // anchors on the view the output is heading to, which the exit
+            // restores.
             if state.is_fullscreen() {
                 state.exit_fullscreen();
             }
             // Same bounds as keyboard/gesture zoom; reply reports what was applied.
-            let clamped = zoom.clamp(state.min_zoom(), driftwm::canvas::MAX_ZOOM);
-            // Anchor on the viewport center (like keyboard zoom) so the center
-            // stays put — otherwise zoom drifts the camera off the `camera` point.
+            let clamped = zoom.clamp(state.min_zoom(), state.config.zoom_max);
+            // Hold the centre of the view it is heading to (like keyboard
+            // zoom): a `camera` request still in flight keeps its point there.
             state.zoom_to_anchored(clamped);
             Ok(Response::Zoom(clamped))
         }
@@ -520,6 +525,7 @@ pub(crate) fn state_info(state: &mut DriftWm) -> StateInfo {
     let (layers, canvas_layers) = state.layer_inventory();
     let layout = state.active_layout.clone();
     let layout_short = active_layout_short(state);
+    let (caps_lock, num_lock) = state.lock_state();
     let camera = camera_center(state);
     let zoom = state.zoom();
 
@@ -551,8 +557,11 @@ pub(crate) fn state_info(state: &mut DriftWm) -> StateInfo {
     StateInfo {
         camera,
         zoom,
+        canvas: canvas_info(state),
         layout,
         layout_short,
+        caps_lock,
+        num_lock,
         windows,
         fullscreen,
         pinned,
@@ -560,6 +569,20 @@ pub(crate) fn state_info(state: &mut DriftWm) -> StateInfo {
         canvas_layers,
         outputs,
         active_bookmark,
+    }
+}
+
+pub(crate) fn canvas_info(state: &DriftWm) -> CanvasInfo {
+    let mode = match state.config.canvas_size {
+        CanvasSize::Infinite => CanvasMode::Infinite,
+        CanvasSize::Fixed(_) => CanvasMode::Fixed,
+        CanvasSize::Windows => CanvasMode::Windows,
+    };
+    let rule = state.canvas_bounds().map(|rect| rect.to_rule());
+    CanvasInfo {
+        mode,
+        position: rule.map(|(position, _)| position),
+        size: rule.map(|(_, size)| size),
     }
 }
 
@@ -674,6 +697,7 @@ fn cmd_focus(arg: Option<WindowSelector>, state: &mut DriftWm) -> Reply {
             return Ok(Response::Focused(info));
         }
     };
+    state.touch_young_window(&window);
     // Widgets are only reachable by id (the app_id search skips them) and can't
     // take focus.
     if window.is_widget() {
@@ -714,6 +738,9 @@ fn focused_window_info(
 /// with keybindable actions.
 fn cmd_action(spec: &str, state: &mut DriftWm) -> Reply {
     let action = driftwm::config::parse_action(spec)?;
+    if let Some(window) = state.focused_window() {
+        state.touch_young_window(&window);
+    }
     state.execute_action(&action);
     Ok(Response::Ok)
 }
@@ -779,7 +806,7 @@ fn element_by_selector(
     }
 }
 
-fn cmd_move(window: Option<WindowSelector>, to: Option<(i32, i32)>, state: &mut DriftWm) -> Reply {
+fn cmd_move(window: Option<WindowSelector>, to: Option<(i64, i64)>, state: &mut DriftWm) -> Reply {
     if let Some((x, y)) = to {
         check_point(x, y)?;
     }
@@ -796,12 +823,12 @@ fn cmd_move(window: Option<WindowSelector>, to: Option<(i32, i32)>, state: &mut 
                     let (x, y) = driftwm::canvas::content_to_rule(loc, size, chrome);
                     Ok(Response::Position { x, y })
                 }
-                Some((x, y)) => {
-                    let loc = driftwm::canvas::rule_to_content(x, y, size, chrome);
+                Some(to) => {
+                    let cur = state.stage.position_of(&element);
+                    let (loc, (x, y)) = state.fenced_rule_point(cur, to, size, chrome);
                     state.stage.set_position(&element, loc);
-                    // A stand-in's canvas position is durable — coalesce the
-                    // write like a pointer/touch drag does.
-                    state.session_store_mark_dirty();
+                    let centre = Point::from((x as f64, -(y as f64)));
+                    state.user_moved(&element, crate::state::Settle::Centre(centre));
                     Ok(Response::Position { x, y })
                 }
             };
@@ -823,6 +850,7 @@ fn cmd_move(window: Option<WindowSelector>, to: Option<(i32, i32)>, state: &mut 
             Ok(Response::Position { x, y })
         }
         Some((x, y)) => {
+            state.touch_young_window(&window);
             // A pinned window renders at its pin, a fullscreen one at its
             // camera park, and one whose placement is still to come — or that
             // is held back for a deferred adopt — is about to be put somewhere:
@@ -841,17 +869,13 @@ fn cmd_move(window: Option<WindowSelector>, to: Option<(i32, i32)>, state: &mut 
             // Activating is only consistent when the target already holds
             // focus; a selector can reach any window. Widgets never activate.
             let activate = state.focused_window().as_ref() == Some(&window) && !window.is_widget();
-            state.map_window_to_rule_point(&window, x, y, activate);
+            let (x, y) = state.map_window_to_rule_point(&window, x, y, activate);
             state.pointer_follows(&window);
             // The restack bumps the blur geometry generation, which frosted
             // windows over the widget's old and new rect sample.
             if window.is_widget() {
                 state.enforce_below_windows();
             }
-            // Persist on the session-store debounce, matching the stand-in arm
-            // above. Widgets are excluded from the store, so their move lasts
-            // only this session.
-            state.session_store_mark_dirty();
             Ok(Response::Position { x, y })
         }
     }
@@ -883,6 +907,9 @@ fn cmd_resize(
         });
     };
 
+    if let StageWindow::Client(window) = &element {
+        state.touch_young_window(window);
+    }
     if width <= 0 || height <= 0 {
         return Err("size must be positive".to_string());
     }
@@ -924,20 +951,17 @@ fn cmd_resize(
     // Center-preserving: half the size delta off each axis. Chrome is a constant
     // offset across the resize, so holding the frame's center is the same
     // arithmetic as holding the content's and needs no term of its own.
-    let loc = Point::from((
-        loc.x + (current.w - width) / 2,
-        loc.y + (current.h - height) / 2,
-    ));
+    let loc = loc + Point::from(((current.w - width) / 2, (current.h - height) / 2));
     // Raise a client, as `move` does; leave a stand-in's z-order alone, as
     // `move` also does.
     let raise = matches!(element, StageWindow::Client(_));
     // Absolute: this rect is the whole answer, so there is no promise for a later
     // call to reconcile against.
-    state.resize_element_to(&element, Size::from((width, height)), loc, raise, None);
+    let given = state.resize_element_to(&element, Size::from((width, height)), loc, raise, None);
     if let StageWindow::Client(window) = &element {
         state.pointer_follows(window);
     }
-    let echo = chrome.frame_size(Size::from((width, height)));
+    let echo = chrome.frame_size(given);
     Ok(Response::Size {
         width: echo.w,
         height: echo.h,
@@ -960,6 +984,7 @@ fn cmd_opacity(window: Option<WindowSelector>, value: Option<f64>, state: &mut D
             ))
         }
         Some(v) => {
+            state.touch_young_window(&window);
             // Reject rather than clamp: the docs promise commands fail on bad values.
             if !v.is_finite() || !(0.0..=1.0).contains(&v) {
                 return Err("opacity must be between 0.0 and 1.0".to_string());
@@ -998,6 +1023,7 @@ fn cmd_pin(window: Option<WindowSelector>, value: Option<bool>, state: &mut Drif
     let Some(value) = value else {
         return Ok(Response::Pin(pinned));
     };
+    state.touch_young_window(&window);
     // Fullscreen holds the pin for its duration — entry stashes it, exit
     // restores it — so neither direction is settable until the window leaves.
     if state.is_window_fullscreen(&window) {
@@ -1030,6 +1056,7 @@ fn cmd_pin(window: Option<WindowSelector>, value: Option<bool>, state: &mut Drif
 fn cmd_close(sel: Option<WindowSelector>, state: &mut DriftWm) -> Reply {
     match window_by_selector(state, sel.as_ref()) {
         Ok(window) => {
+            state.touch_young_window(&window);
             // An explicit `msg close` is a real close — it must not convert
             // under `suspend_on_close`.
             state.mark_real_close(&window);
@@ -1062,6 +1089,7 @@ fn cmd_suspend(sel: Option<WindowSelector>, state: &mut DriftWm) -> Reply {
             };
         }
     };
+    state.touch_young_window(&window);
     if window.is_widget() {
         return Err("widgets cannot be suspended".to_string());
     }
@@ -1253,12 +1281,32 @@ fn cmd_screenshot(target: &ScreenshotTarget, scale: f64, path: &str, state: &mut
 pub(crate) fn resolve_screenshot_region(
     target: &ScreenshotTarget,
     state: &DriftWm,
-) -> Result<(Rectangle<i32, Logical>, Option<crate::state::StageWindow>), String> {
+) -> Result<(CanvasRect, Option<crate::state::StageWindow>), String> {
+    let (rect, isolate) = screenshot_target_rect(target, state)?;
+    // Refused before the rect narrows: the capture works in i32 sizes from here.
+    if rect.size.w > REL_I32_BOUND || rect.size.h > REL_I32_BOUND {
+        return Err(format!(
+            "region width and height must be at most {REL_I32_BOUND} canvas pixels"
+        ));
+    }
+    // Every target resolves to whole values, so the rounding is exact.
+    let region = CanvasRect::new(
+        CanvasLoc::rounded(rect.loc),
+        Size::from((rect.size.w as i32, rect.size.h as i32)),
+    );
+    Ok((region, isolate))
+}
+
+/// [`resolve_screenshot_region`]'s rect, before it is checked and narrowed.
+fn screenshot_target_rect(
+    target: &ScreenshotTarget,
+    state: &DriftWm,
+) -> Result<(Rectangle<f64, Logical>, Option<crate::state::StageWindow>), String> {
     use crate::state::StageWindow;
     match target {
         ScreenshotTarget::Viewport => {
             let output = state.active_output().ok_or("no active output to capture")?;
-            Ok((crate::state::output_viewport_rect(&output), None))
+            Ok((crate::state::output_viewport_rect(&output).to_f64(), None))
         }
         ScreenshotTarget::Window { window } => {
             // A selector resolving only to a stand-in captures its chrome in
@@ -1280,7 +1328,7 @@ pub(crate) fn resolve_screenshot_region(
             // Union over every canvas element, stand-ins included — the capture
             // renders their chrome, so an all-suspended canvas must frame them,
             // not error "no windows to capture".
-            let mut acc: Option<Rectangle<i32, Logical>> = None;
+            let mut acc: Option<Rectangle<f64, Logical>> = None;
             for element in state.stage.windows() {
                 let r = match element {
                     StageWindow::Client(w) if state.is_canvas_window(w) => {
@@ -1303,11 +1351,11 @@ pub(crate) fn resolve_screenshot_region(
             // Frame the windows with `fit_padding` canvas units of margin.
             // `fit_padding` is defined as screen px at the fit zoom; applied in
             // canvas units it equals that px count only at `--scale 1`.
-            let pad = state.config.zoom_fit_padding.max(0.0).round() as i32;
+            let pad = state.config.zoom_fit_padding.max(0.0).round();
             Ok((
                 Rectangle::new(
-                    Point::<i32, Logical>::from((rect.loc.x - pad, rect.loc.y - pad)),
-                    Size::<i32, Logical>::from((rect.size.w + 2 * pad, rect.size.h + 2 * pad)),
+                    Point::from((rect.loc.x - pad, rect.loc.y - pad)),
+                    Size::from((rect.size.w + 2.0 * pad, rect.size.h + 2.0 * pad)),
                 ),
                 None,
             ))
@@ -1329,7 +1377,13 @@ pub(crate) fn resolve_screenshot_region(
                 // slurp coords live in the output *layout* space (`current_location()`,
                 // what wl_output/xdg-output advertise), NOT the output's position in the
                 // canvas Space (which tracks the camera). Map through the output hit.
-                let point = Point::<i32, Logical>::from((x, y));
+                let layout_range = -SCREEN_COORD_LIMIT..=SCREEN_COORD_LIMIT;
+                if !layout_range.contains(&x) || !layout_range.contains(&y) {
+                    return Err(format!(
+                        "screen coordinates must be within ±{SCREEN_COORD_LIMIT}"
+                    ));
+                }
+                let point = Point::<i32, Logical>::from((x as i32, y as i32));
                 let output = state
                     .space
                     .outputs()
@@ -1345,24 +1399,41 @@ pub(crate) fn resolve_screenshot_region(
                     let os = crate::state::output_state(&output);
                     (os.camera, os.zoom)
                 };
-                let canvas_x = camera.x + (x - layout_pos.x) as f64 / zoom;
-                let canvas_y = camera.y + (y - layout_pos.y) as f64 / zoom;
+                let canvas_x = camera.x + (x - i64::from(layout_pos.x)) as f64 / zoom;
+                let canvas_y = camera.y + (y - i64::from(layout_pos.y)) as f64 / zoom;
                 // Zoomed out, a screen point in range can land on the canvas
                 // far past it.
                 if !crate::state::within_window_range(canvas_x, canvas_y) {
                     return Err("region lies past the canvas range".to_string());
                 }
-                let loc =
-                    Point::<i32, Logical>::from((canvas_x.round() as i32, canvas_y.round() as i32));
-                let size = Size::<i32, Logical>::from((
-                    (w as f64 / zoom).round() as i32,
-                    (h as f64 / zoom).round() as i32,
-                ));
-                Ok((Rectangle::new(loc, size), None))
+                // Above 1 the region is the smallest whole-px one holding the
+                // selection: rounding could miss its edges by half a zoom step
+                // and empty a small one.
+                let (loc, size) = if zoom > 1.0 {
+                    let far_x = canvas_x + w as f64 / zoom;
+                    let far_y = canvas_y + h as f64 / zoom;
+                    let loc = CanvasLoc::rounded(Point::from((canvas_x.floor(), canvas_y.floor())));
+                    (
+                        loc,
+                        Size::<i32, Logical>::from((
+                            (far_x.ceil() - canvas_x.floor()) as i32,
+                            (far_y.ceil() - canvas_y.floor()) as i32,
+                        )),
+                    )
+                } else {
+                    (
+                        CanvasLoc::rounded(Point::from((canvas_x, canvas_y))),
+                        Size::<i32, Logical>::from((
+                            (w as f64 / zoom).round() as i32,
+                            (h as f64 / zoom).round() as i32,
+                        )),
+                    )
+                };
+                Ok((CanvasRect::new(loc, size).to_f64(), None))
             } else {
                 let size = Size::<i32, Logical>::from((w, h));
                 let loc = driftwm::canvas::rule_to_internal(x, y, size);
-                Ok((Rectangle::new(loc, size), None))
+                Ok((CanvasRect::new(loc, size).to_f64(), None))
             }
         }
     }
@@ -1374,7 +1445,7 @@ pub(crate) fn resolve_screenshot_region(
 fn window_visual_rect(
     state: &DriftWm,
     window: &smithay::desktop::Window,
-) -> Option<Rectangle<i32, Logical>> {
+) -> Option<Rectangle<f64, Logical>> {
     let loc = state.stage.position_of(window)?;
     let size = window.geometry().size;
     if size.w <= 0 || size.h <= 0 {
@@ -1383,22 +1454,22 @@ fn window_visual_rect(
     let wl_surface = window.wl_surface()?;
     let chrome =
         crate::render::WindowChrome::resolve(state, &wl_surface, state.stage.is_fullscreen(window));
-    Some(chrome.reach_around(Rectangle::new(loc, size)))
+    Some(chrome.reach_around(CanvasRect::new(loc, size).to_f64()))
 }
 
-/// A `SnapRect` (f64 canvas bounds) as an integer `Rectangle`, for framing a
-/// suspended stand-in in a screenshot region.
-fn snap_rect_to_rect(r: driftwm::layout::snap::SnapRect) -> Rectangle<i32, Logical> {
-    let x = r.x_low.floor() as i32;
-    let y = r.y_low.floor() as i32;
+/// A `SnapRect` (f64 canvas bounds) rounded out to whole canvas pixels, for
+/// framing a suspended stand-in in a screenshot region.
+fn snap_rect_to_rect(r: driftwm::layout::snap::SnapRect) -> Rectangle<f64, Logical> {
+    let x = r.x_low.floor();
+    let y = r.y_low.floor();
     // Anchor and extent round outward independently so fractional bounds stay
     // covered (ceil of the difference can end short of x_high).
-    let w = (r.x_high.ceil() as i32 - x).max(1);
-    let h = (r.y_high.ceil() as i32 - y).max(1);
+    let w = (r.x_high.ceil() - x).max(1.0);
+    let h = (r.y_high.ceil() - y).max(1.0);
     Rectangle::new((x, y).into(), (w, h).into())
 }
 
-fn union_rect(a: Rectangle<i32, Logical>, b: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+fn union_rect(a: Rectangle<f64, Logical>, b: Rectangle<f64, Logical>) -> Rectangle<f64, Logical> {
     let x0 = a.loc.x.min(b.loc.x);
     let y0 = a.loc.y.min(b.loc.y);
     let x1 = (a.loc.x + a.size.w).max(b.loc.x + b.size.w);
@@ -1498,6 +1569,9 @@ fn subscribe(stream: &UnixStream, state: &mut DriftWm) -> std::io::Result<()> {
             partial: Vec::new(),
             queued: None,
         });
+        // The dedupe hash may describe a broadcast made before this client
+        // (or with no subscriber at all): the next dirty tick must reach it.
+        state.ipc_last_event_hash = None;
     }
     Ok(())
 }
@@ -1516,7 +1590,8 @@ pub(crate) fn broadcast_state_event(state: &mut DriftWm) {
     bytes.push(b'\n');
     // A dirty tick that serializes to the same snapshot (e.g. the state-file
     // write failing persistently and retrying) carries no information — don't
-    // re-send it. New subscribers got the snapshot at subscribe time.
+    // re-send it. A new subscriber got the snapshot at subscribe time and resets
+    // the hash, so a repeat reaches it once.
     let digest = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();

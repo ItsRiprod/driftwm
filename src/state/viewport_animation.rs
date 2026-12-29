@@ -23,6 +23,7 @@ use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
 use super::{DriftWm, FocusTarget, output_state};
+use crate::input::actions::ZoomStepKind;
 use crate::input::constraint::{ConstraintKind, deactivate_constraint, find_constraint};
 
 /// How long after the last pan event momentum auto-launches, covering touchpads
@@ -96,7 +97,7 @@ impl DriftWm {
         let action = action.clone();
         let rate_interval = Duration::from_millis(1000 / self.config.repeat_rate.max(1) as u64);
         self.held_action.as_mut().unwrap().2 = now + rate_interval;
-        self.execute_action(&action);
+        self.execute_action_as(&action, ZoomStepKind::Repeat);
     }
 
     /// Compute focus target at the given canvas position, respecting whether
@@ -236,9 +237,9 @@ impl DriftWm {
             }
             if let Some(focus) = pointer.current_focus() {
                 if let Some((c_surf, _)) = find_constraint(&focus.0, &pointer) {
-                    deactivate_constraint(self, &c_surf, &pointer);
+                    deactivate_constraint(&c_surf, &pointer);
                 } else {
-                    deactivate_constraint(self, &focus.0, &pointer);
+                    deactivate_constraint(&focus.0, &pointer);
                 }
             }
         }
@@ -246,8 +247,8 @@ impl DriftWm {
         if pointer.is_grabbed() {
             let under = self.focus_under(new_pos);
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-            let utime = crate::input::monotonic_usec();
-            self.dispatch_compositor_pointer_motion(under, new_pos, serial, utime);
+            let time = crate::input::monotonic_time();
+            self.dispatch_compositor_pointer_motion(under, new_pos, serial, time);
             pointer.frame(self);
             return;
         }
@@ -274,7 +275,7 @@ impl DriftWm {
         let Some(touch) = self.seat.get_touch() else {
             return false;
         };
-        let time = crate::input::monotonic_msec();
+        let time = crate::input::monotonic_time();
         touch.motion(
             self,
             None,
@@ -289,18 +290,76 @@ impl DriftWm {
     }
 
     /// Pan `output`'s camera by one edge-pan step. A zoom in flight rebuilds the
-    /// camera from its anchor every tick and would pull the step straight back,
-    /// so the anchor's canvas point travels with the camera.
+    /// camera from its anchor every tick, and a camera flight lerps it toward
+    /// its target; either would pull the step straight back, so the anchor's
+    /// canvas point and the target travel with the camera.
     fn edge_pan_camera_on(&mut self, output: &Output, canvas_delta: Point<f64, Logical>) {
-        self.user_moved_camera();
-        let camera = {
-            let mut os = output_state(output);
-            if let Some(anchor) = &mut os.zoom_animation_anchor {
-                anchor.canvas += canvas_delta;
-            }
-            os.camera
+        let (camera, zoom, anchor, target) = {
+            let os = output_state(output);
+            (
+                os.camera,
+                os.zoom,
+                os.zoom_animation_anchor,
+                os.camera_target,
+            )
         };
-        self.set_camera_on(output, camera + canvas_delta);
+        // A step that overflows f64 moves none of them, rather than some without
+        // the others.
+        if !canvas::is_finite_point(camera + canvas_delta)
+            || anchor.is_some_and(|a| !canvas::is_finite_point(a.canvas + canvas_delta))
+            || target.is_some_and(|t| !canvas::is_finite_point(t + canvas_delta))
+        {
+            return;
+        }
+        let step = if self.canvas_bounds().is_some() {
+            let in_flight = anchor.is_some() || target.is_some();
+            self.edge_pan_step_on(output, (camera, zoom), canvas_delta, in_flight)
+        } else {
+            canvas_delta
+        };
+        self.user_moved_camera();
+        {
+            let mut os = output_state(output);
+            if let Some(anchor) = anchor {
+                let mut moved = anchor;
+                moved.canvas += step;
+                // The wheel flight's copy of the anchor moves with it, so the
+                // two still match.
+                if let Some((wheel, wheel_zoom)) = os.wheel_zoom_flight
+                    && wheel == anchor
+                {
+                    os.wheel_zoom_flight = Some((moved, wheel_zoom));
+                }
+                os.zoom_animation_anchor = Some(moved);
+            }
+            if let Some(target) = target {
+                os.camera_target = Some(target + step);
+            }
+        }
+        self.set_camera_on(output, camera + step);
+    }
+
+    /// The part of an edge-pan `delta` the camera rule lets `output`'s view
+    /// take from `view`. While a flight is under way its anchor or target
+    /// carries the step to the landing too, so the step must keep both on the
+    /// canvas: the smaller one on each axis wins.
+    fn edge_pan_step_on(
+        &self,
+        output: &Output,
+        view: (Point<f64, Logical>, f64),
+        delta: Point<f64, Logical>,
+        in_flight: bool,
+    ) -> Point<f64, Logical> {
+        let allowed = |(camera, zoom): (Point<f64, Logical>, f64)| {
+            self.hand_camera_on(output, (camera, zoom), camera + delta, zoom) - camera
+        };
+        let live = allowed(view);
+        if !in_flight {
+            return live;
+        }
+        let landing = allowed(self.landing_view_on(output));
+        let smaller = |a: f64, b: f64| if a.abs() <= b.abs() { a } else { b };
+        Point::from((smaller(live.x, landing.x), smaller(live.y, landing.y)))
     }
 
     /// Apply a viewport pan delta with momentum accumulation.
@@ -337,20 +396,38 @@ impl DriftWm {
         if self.is_output_fullscreen(output) {
             return Point::from((0.0, 0.0));
         }
+        let (camera, zoom) = {
+            let os = output_state(output);
+            (os.camera, os.zoom)
+        };
+        // A pan that overflows f64 is refused whole, kept out of the fling too.
+        if !canvas::is_finite_point(camera + delta) {
+            return Point::from((0.0, 0.0));
+        }
+        let to = self.hand_camera_on(output, (camera, zoom), camera + delta, zoom);
+        let bounded = self.canvas_bounds().is_some();
         self.user_moved_camera();
-        {
+        // Far out the camera's float grid swallows part of the delta, so the
+        // step taken is read back rather than assumed.
+        let moved = {
             let mut os = super::output_state(output);
             os.camera_target = None;
             os.zoom_target = None;
             os.zoom_animation_anchor = None;
             os.overview_return = None;
-            os.momentum.accumulate(delta, time_ms);
-            os.camera.x += delta.x;
-            os.camera.y += delta.y;
-        }
+            let before = os.camera;
+            os.camera = to;
+            let moved = os.camera - before;
+            // Against a wall the fling banks only what the camera took, so a
+            // pan held there launches nothing. With no wall the delta asked is
+            // banked, rounding and all.
+            os.momentum
+                .accumulate(if bounded { moved } else { delta }, time_ms);
+            moved
+        };
         self.update_output_from_camera();
         self.schedule_momentum_timer(output);
-        delta
+        moved
     }
 
     /// Push the momentum auto-launch out to [`MOMENTUM_LAUNCH_DELAY`] from now,
@@ -525,17 +602,31 @@ impl DriftWm {
         };
         let Some(delta) = delta else { return };
 
-        let cam = output_state(output).camera;
-        self.set_camera_on(output, Point::from((cam.x + delta.x, cam.y + delta.y)));
+        let (cam, zoom) = {
+            let os = output_state(output);
+            (os.camera, os.zoom)
+        };
+        let want = Point::from((cam.x + delta.x, cam.y + delta.y));
+        let to = self.hand_camera_on(output, (cam, zoom), want, zoom);
+        // A coast that reaches a wall stops on that axis, rather than push at
+        // it until it decays.
+        if to != want {
+            let mut os = output_state(output);
+            if to.x != want.x {
+                os.momentum.velocity.x = 0.0;
+            }
+            if to.y != want.y {
+                os.momentum.velocity.y = 0.0;
+            }
+        }
+        self.set_camera_on(output, to);
 
-        // Warps by the requested delta, not the applied one, which is only safe
-        // because `set_camera_on` cannot refuse here: `enter_fullscreen` stops
-        // the momentum and clears its tracker, and `drift_pan_on` — the sole
-        // `accumulate` caller — refuses to refill it while fullscreen, so a
-        // fullscreen output can never have a coasting momentum to tick.
+        // Warps by the step the camera took, which far out is the delta
+        // rounded onto the float grid.
         if is_active {
+            let moved = output_state(output).camera - cam;
             let pos = self.seat.get_pointer().unwrap().current_location();
-            self.warp_pointer(pos + delta);
+            self.warp_pointer(pos + moved);
         }
     }
 
@@ -548,10 +639,13 @@ impl DriftWm {
         let Some(velocity) = self.effective_edge_pan_velocity(output, Instant::now()) else {
             return;
         };
-        let canvas_delta = {
+        let (canvas_delta, camera_before) = {
             let os = output_state(output);
             let step = dt.as_secs_f64() * EDGE_PAN_PX_PER_SEC_PER_UNIT;
-            Point::from((velocity.x * step / os.zoom, velocity.y * step / os.zoom))
+            (
+                Point::from((velocity.x * step / os.zoom, velocity.y * step / os.zoom)),
+                os.camera,
+            )
         };
 
         self.edge_pan_camera_on(output, canvas_delta);
@@ -562,8 +656,9 @@ impl DriftWm {
         }
 
         if is_active {
+            let moved = output_state(output).camera - camera_before;
             let pos = self.seat.get_pointer().unwrap().current_location();
-            self.warp_pointer(pos + canvas_delta);
+            self.warp_pointer(pos + moved);
         }
     }
 
@@ -583,13 +678,28 @@ impl DriftWm {
 
         let dx = target.x - old_camera.x;
         let dy = target.y - old_camera.y;
-
-        let new_camera = if dx * dx + dy * dy < 0.25 {
+        let stepped = Point::from((old_camera.x + dx * factor, old_camera.y + dy * factor));
+        // A gap wider than f64 holds gives a step that is no point at all; the
+        // camera would refuse it every tick, so the flight ends where it is.
+        if !canvas::is_finite_point(stepped) {
             output_state(output).camera_target = None;
-            target
-        } else {
-            Point::from((old_camera.x + dx * factor, old_camera.y + dy * factor))
-        };
+            return;
+        }
+
+        // Far out a step shorter than the float grid rounds back onto the
+        // camera, and the flight would never arrive. Each step lands between
+        // the camera and the target, so one that moved nothing is as close as
+        // the flight gets.
+        // Above 1 the landing is judged in screen px: half a canvas px is a
+        // visible jump there.
+        let z = output_state(output).zoom.max(1.0);
+        let new_camera =
+            if (dx * dx + dy * dy) * z * z < 0.25 || (factor > 0.0 && stepped == old_camera) {
+                output_state(output).camera_target = None;
+                target
+            } else {
+                stepped
+            };
         self.set_camera_on(output, new_camera);
 
         if is_active {
@@ -651,7 +761,15 @@ impl DriftWm {
 
                 let center_dx = anchor.canvas.x - current_anchor.x;
                 let center_dy = anchor.canvas.y - current_anchor.y;
-                if zoom_close && center_dx * center_dx + center_dy * center_dy < 0.25 {
+                let center_d2 = center_dx * center_dx + center_dy * center_dy;
+                // Far out the camera's round trip through the anchor can undo
+                // the step, so the gap stalls or cycles above half a pixel.
+                // Every tick that shrinks it brings the landing closer; one
+                // that does not is as close as it gets.
+                let next_dx = anchor.canvas.x - (os.camera.x + anchor.screen.x / cur_zoom);
+                let next_dy = anchor.canvas.y - (os.camera.y + anchor.screen.y / cur_zoom);
+                let stalled = factor > 0.0 && next_dx * next_dx + next_dy * next_dy >= center_d2;
+                if zoom_close && (center_d2 * cur_zoom.max(1.0).powi(2) < 0.25 || stalled) {
                     // Finish both coordinates together to avoid a camera-only tail.
                     let final_camera = Point::from((
                         anchor.canvas.x - anchor.screen.x / cur_zoom,

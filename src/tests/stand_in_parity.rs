@@ -8,7 +8,7 @@
 //! driven with smithay's public `PointerHandle` (motion loop + a synthesized
 //! release), matching the single-motion precedent in `suspended.rs`.
 
-use smithay::backend::input::ButtonState;
+use smithay::backend::input::{ButtonState, InputTime};
 use smithay::input::pointer::{ButtonEvent, Focus, GrabStartData, MotionEvent};
 use smithay::output::Output;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER, Size};
@@ -19,7 +19,9 @@ use crate::grabs::MoveGrab;
 use crate::state::{ClusterMember, StageWindow, output_state};
 
 use super::real::TempDir;
-use super::{Fixture, TICK, config, is_activated, map_window, window_by_app_id};
+use super::{
+    Fixture, PositionOfI32, TICK, canvas_loc, config, is_activated, map_window, window_by_app_id,
+};
 
 fn pt(x: f64, y: f64) -> Point<f64, Logical> {
     Point::from((x, y))
@@ -56,7 +58,7 @@ fn install_move_grab(
         button: BTN_LEFT,
         location: start,
     };
-    let grab = MoveGrab::new(start_data, target, initial, output, Vec::new());
+    let grab = MoveGrab::new(start_data, target, canvas_loc(initial), output, Vec::new());
     pointer.set_grab(f.state(), grab, serial, Focus::Clear);
 }
 
@@ -66,7 +68,7 @@ fn motion(f: &mut Fixture, loc: Point<f64, Logical>) {
     let event = MotionEvent {
         location: loc,
         serial: SERIAL_COUNTER.next_serial(),
-        time: 0,
+        time: InputTime::from_millis(0),
     };
     pointer.motion(f.state(), None, &event);
 }
@@ -88,7 +90,7 @@ fn release(f: &mut Fixture) {
         button: BTN_LEFT,
         state: ButtonState::Released,
         serial: SERIAL_COUNTER.next_serial(),
-        time: 0,
+        time: InputTime::from_millis(0),
     };
     pointer.button(f.state(), &event);
 }
@@ -109,8 +111,11 @@ fn plain_drag_moves_client_and_stand_in_alike() {
         let id = f.add_client();
         map_window(&mut f, id, "c", (400, 300));
         let window = window_by_app_id(&mut f, "c").unwrap();
-        f.state()
-            .map_window(StageWindow::Client(window.clone()), initial, true);
+        f.state().map_window(
+            StageWindow::Client(window.clone()),
+            canvas_loc(initial),
+            true,
+        );
 
         install_move_grab(&mut f, window.clone(), start, initial, out);
         for m in motions {
@@ -118,7 +123,9 @@ fn plain_drag_moves_client_and_stand_in_alike() {
         }
 
         assert_eq!(
-            f.state().stage.position_of(&StageWindow::Client(window)),
+            f.state()
+                .stage
+                .position_of_i32(&StageWindow::Client(window)),
             Some(expected),
             "the client lands at the natural drag destination"
         );
@@ -129,9 +136,13 @@ fn plain_drag_moves_client_and_stand_in_alike() {
         let mut f = Fixture::new();
         let out = f.add_output(1, (1920, 1080));
         origin_view(&mut f);
-        let sid = f
-            .state()
-            .insert_suspended_for_test(1, initial, Size::from((400, 300)), "s", "S");
+        let sid = f.state().insert_suspended_for_test(
+            1,
+            canvas_loc(initial),
+            Size::from((400, 300)),
+            "s",
+            "S",
+        );
 
         install_move_grab(&mut f, sid, start, initial, out);
         for m in motions {
@@ -140,7 +151,7 @@ fn plain_drag_moves_client_and_stand_in_alike() {
 
         let s = f.state().find_suspended(sid).unwrap();
         assert_eq!(
-            f.state().stage.position_of(&StageWindow::Suspended(s)),
+            f.state().stage.position_of_i32(&StageWindow::Suspended(s)),
             Some(expected),
             "the stand-in lands at the same destination as the client"
         );
@@ -156,13 +167,9 @@ fn suspended_drag_arms_edge_pan_near_the_edge() {
     let mut f = Fixture::new();
     let out = f.add_output(1, (1920, 1080));
     origin_view(&mut f);
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((400, 300)), "s", "S");
     install_move_grab(
         &mut f,
         sid,
@@ -194,13 +201,9 @@ fn suspended_drag_edge_pan_drives_the_camera() {
     f.skip_baseline_check();
     let out = f.add_output(1, (1920, 1080));
     origin_view(&mut f);
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((400, 300)), "s", "S");
     install_move_grab(
         &mut f,
         sid,
@@ -232,13 +235,9 @@ fn suspended_drag_clears_edge_pan_leaving_the_zone() {
     let mut f = Fixture::new();
     let out = f.add_output(1, (1920, 1080));
     origin_view(&mut f);
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((400, 300)), "s", "S");
     install_move_grab(
         &mut f,
         sid,
@@ -272,13 +271,9 @@ fn dismissing_a_stand_in_mid_pan_clears_edge_pan() {
     let mut f = Fixture::new();
     let out = f.add_output(1, (1920, 1080));
     origin_view(&mut f);
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((400, 300)), "s", "S");
     install_move_grab(
         &mut f,
         sid,
@@ -316,13 +311,9 @@ fn suspended_drag_teleports_and_reanchors_on_the_new_output() {
     set_view(&out1, (0.0, 0.0), 1.0);
     set_view(&out2, (5000.0, 5000.0), 2.0);
 
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((400, 300)), "s", "S");
     install_move_grab(
         &mut f,
         sid,
@@ -338,7 +329,7 @@ fn suspended_drag_teleports_and_reanchors_on_the_new_output() {
 
     let s = f.state().find_suspended(sid).unwrap();
     assert_eq!(
-        f.state().stage.position_of(&StageWindow::Suspended(s)),
+        f.state().stage.position_of_i32(&StageWindow::Suspended(s)),
         Some(Point::from((5100, 5150))),
         "the stand-in re-anchors under the cursor on the new output"
     );
@@ -374,13 +365,9 @@ fn suspended_drag_parks_over_a_fullscreen_output() {
         "precondition: the output is fullscreen"
     );
 
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((400, 300)), "s", "S");
     install_move_grab(
         &mut f,
         sid,
@@ -394,7 +381,7 @@ fn suspended_drag_parks_over_a_fullscreen_output() {
 
     let s = f.state().find_suspended(sid).unwrap();
     assert_eq!(
-        f.state().stage.position_of(&StageWindow::Suspended(s)),
+        f.state().stage.position_of_i32(&StageWindow::Suspended(s)),
         Some(Point::from((400, 300))),
         "a drag over a fullscreen output freezes the stand-in in place"
     );
@@ -411,13 +398,9 @@ fn dismissing_a_stand_in_mid_drag_forwards_then_release_cleans_up() {
     let mut f = Fixture::new();
     let out = f.add_output(1, (1920, 1080));
     origin_view(&mut f);
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((400, 300)), "s", "S");
     install_move_grab(&mut f, sid, pt(600.0, 450.0), Point::from((400, 300)), out);
 
     motion(&mut f, pt(700.0, 480.0));
@@ -447,13 +430,9 @@ fn focusing_a_stand_in_clears_the_active_clients_hint() {
     map_window(&mut f, id, "a", (400, 300));
     let a = window_by_app_id(&mut f, "a").unwrap();
 
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((900, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (900, 300), Size::from((400, 300)), "s", "S");
     // Re-focus A so it holds the activated hint right before the stand-in takes
     // focus (inserting the stand-in already deactivated everyone).
     let serial = SERIAL_COUNTER.next_serial();
@@ -488,11 +467,8 @@ size = [320, 240]
     let idc = f.add_client();
     map_window(&mut f, idc, "canvas", (400, 300));
     let canvas_win = window_by_app_id(&mut f, "canvas").unwrap();
-    f.state().map_window(
-        StageWindow::Client(canvas_win),
-        Point::from((2000, 400)),
-        true,
-    );
+    f.state()
+        .map_window(StageWindow::Client(canvas_win), (2000, 400), true);
 
     let idp = f.add_client();
     map_window(&mut f, idp, "pin", (320, 240));
@@ -522,7 +498,7 @@ size = [320, 240]
 /// focused *element*, and a stand-in holds no seat keyboard focus.
 #[test]
 fn nudge_moves_client_and_stand_in_alike() {
-    let initial = Point::from((400, 300));
+    let initial = (400, 300);
     // One step right at the default nudge_step of 20px.
     let expected = Point::from((420, 300));
 
@@ -541,7 +517,9 @@ fn nudge_moves_client_and_stand_in_alike() {
             .execute_action(&Action::NudgeWindow(Direction::Right));
 
         assert_eq!(
-            f.state().stage.position_of(&StageWindow::Client(window)),
+            f.state()
+                .stage
+                .position_of_i32(&StageWindow::Client(window)),
             Some(expected),
             "the client steps by nudge_step"
         );
@@ -570,7 +548,7 @@ fn nudge_moves_client_and_stand_in_alike() {
 
         let s = f.state().find_suspended(sid).unwrap();
         assert_eq!(
-            f.state().stage.position_of(&StageWindow::Suspended(s)),
+            f.state().stage.position_of_i32(&StageWindow::Suspended(s)),
             Some(expected),
             "the stand-in steps by the same nudge_step"
         );
@@ -606,7 +584,7 @@ fn nudge_marks_the_session_store_dirty_for_live_and_stand_in() {
     let before = f
         .state()
         .stage
-        .position_of(&StageWindow::Client(window.clone()))
+        .position_of_i32(&StageWindow::Client(window.clone()))
         .unwrap();
 
     f.state()
@@ -614,7 +592,7 @@ fn nudge_marks_the_session_store_dirty_for_live_and_stand_in() {
     assert_eq!(
         f.state()
             .stage
-            .position_of(&StageWindow::Client(window.clone())),
+            .position_of_i32(&StageWindow::Client(window.clone())),
         Some(before + Point::from((20, 0))),
         "precondition: the client nudge ran"
     );
@@ -624,13 +602,9 @@ fn nudge_marks_the_session_store_dirty_for_live_and_stand_in() {
          live windows, so a crash restores the nudged position"
     );
 
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((900, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (900, 300), Size::from((400, 300)), "s", "S");
     f.state().focus_and_raise_suspended(sid);
 
     f.state()
@@ -656,13 +630,9 @@ fn zoom_to_fit_snapped_fires_from_a_focused_stand_in() {
     f.add_output(1, (1920, 1080));
     origin_view(&mut f);
 
-    let sid = f.state().insert_suspended_for_test(
-        1,
-        Point::from((400, 300)),
-        Size::from((400, 300)),
-        "s",
-        "S",
-    );
+    let sid = f
+        .state()
+        .insert_suspended_for_test(1, (400, 300), Size::from((400, 300)), "s", "S");
     let stand_in = StageWindow::Suspended(f.state().find_suspended(sid).unwrap());
 
     let id = f.add_client();
@@ -675,12 +645,13 @@ fn zoom_to_fit_snapped_fires_from_a_focused_stand_in() {
     let gap = f.state().config.snap_gap;
     let stand_in_rect = f.state().snap_rect_for(&stand_in).unwrap();
     let client_rect = f.state().snap_rect_for(&client).unwrap();
-    let loc = f.state().stage.position_of(&client).unwrap();
+    let loc = f.state().stage.position_of_i32(&client).unwrap();
     let offset = Point::from((
         (stand_in_rect.x_high + gap - client_rect.x_low).round() as i32,
         (stand_in_rect.y_low - client_rect.y_low).round() as i32,
     ));
-    f.state().map_window(client.clone(), loc + offset, false);
+    f.state()
+        .map_window(client.clone(), canvas_loc(loc + offset), false);
 
     arm_fresh_fit(&mut f);
     let serial = SERIAL_COUNTER.next_serial();

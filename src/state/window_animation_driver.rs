@@ -15,17 +15,39 @@ use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
+use driftwm::canvas::{CanvasLoc, CanvasRect, round_loc_and_size};
 use driftwm::stage::{ElementId, StageElement};
 use smithay::wayland::compositor::{BufferAssignment, SurfaceAttributes, get_parent, with_states};
 use smithay::wayland::seat::WaylandFocus;
 
 use smithay::output::Output;
 
+use super::membership::held_sharp_scale;
 use super::window_animation::{
     AnimSpace, AnimatedVisual, ContentPolicy, FrozenPicture, FullscreenCover, GeometryRole,
     MIN_ANIMATED_RESIZE,
 };
 use super::{DriftWm, PendingView, StageWindow, output_logical_size, output_state};
+
+/// Physical px per logical px of a canvas rect, over the outputs showing it.
+#[derive(Clone, Copy)]
+struct RectScales {
+    /// The max `output_scale·zoom`: how finely it is drawn.
+    drawn: f64,
+    /// The max output scale: the finest buffer a client is asked for unless it
+    /// is told a sharp scale.
+    output: f64,
+}
+
+impl RectScales {
+    /// The drawn scale, but no finer than a client's buffer: above zoom 1 the
+    /// extra texels of a bake would only repeat the ones it has. A window told
+    /// a `sharp` scale was asked for a buffer that fine.
+    fn capped(self, sharp: Option<f64>) -> f64 {
+        let buffer = sharp.map_or(self.output, |sharp| sharp.max(self.output));
+        self.drawn.min(buffer)
+    }
+}
 
 impl DriftWm {
     /// Render-time animated stand-in for the window with stable id `id`, given
@@ -100,7 +122,7 @@ impl DriftWm {
     /// True if a canvas rect intersects some output that can actually draw it
     /// (live, not DPMS-off). Animations intersecting no such output complete
     /// instantly, so they never wedge the udev idle fast-path.
-    pub(crate) fn canvas_rect_drawable(&self, rect: Rectangle<i32, Logical>) -> bool {
+    pub(crate) fn canvas_rect_drawable(&self, rect: Rectangle<f64, Logical>) -> bool {
         self.space.outputs().any(|o| {
             if self.dpms_off_outputs.contains(o) {
                 return false;
@@ -110,8 +132,7 @@ impl DriftWm {
             // growing fullscreen entry.
             let (camera, zoom) = self.world_view(o);
             let viewport = super::output_logical_size(o);
-            driftwm::canvas::visible_canvas_rect(camera.to_i32_round(), viewport, zoom)
-                .overlaps(rect)
+            driftwm::canvas::visible_canvas_rect(camera, viewport, zoom).overlaps(rect)
         })
     }
 
@@ -131,7 +152,7 @@ impl DriftWm {
             return;
         }
         let loc = self.stage.position_of(window).unwrap_or_default();
-        if !self.canvas_rect_drawable(Rectangle::new(loc, StageElement::size(window))) {
+        if !self.canvas_rect_drawable(CanvasRect::new(loc, StageElement::size(window)).to_f64()) {
             return;
         }
         // An open entry overwrites whatever the id was doing — a hide-to-tray app
@@ -197,7 +218,7 @@ impl DriftWm {
         replace_visual: bool,
         content_policy: ContentPolicy,
         waits_for: Option<ElementId>,
-        final_loc: Option<Point<i32, Logical>>,
+        final_loc: Option<CanvasLoc>,
     ) {
         let Some(id) = self.stage.id_of(element) else {
             return;
@@ -241,7 +262,7 @@ impl DriftWm {
         };
         let eligible = match &space {
             AnimSpace::Screen(name) => self.output_name_drawable(name),
-            AnimSpace::Canvas => self.canvas_rect_drawable(seed.to_i32_round()),
+            AnimSpace::Canvas => self.canvas_rect_drawable(round_loc_and_size(seed)),
         };
         if !eligible {
             return;
@@ -377,7 +398,7 @@ impl DriftWm {
     pub(crate) fn geometry_seed(
         &self,
         id: ElementId,
-        loc: Point<i32, Logical>,
+        loc: CanvasLoc,
         size: Size<i32, Logical>,
     ) -> Rectangle<f64, Logical> {
         self.window_animations
@@ -408,7 +429,7 @@ impl DriftWm {
         &mut self,
         window: &Window,
         to_size: Size<i32, Logical>,
-        final_loc: Option<Point<i32, Logical>>,
+        final_loc: Option<CanvasLoc>,
     ) {
         let Some(id) = self.stage.id_of(window) else {
             return;
@@ -440,7 +461,7 @@ impl DriftWm {
         requested_size: Option<Size<i32, Logical>>,
         role: GeometryRole,
         content_policy: ContentPolicy,
-        final_loc: Option<Point<i32, Logical>>,
+        final_loc: Option<CanvasLoc>,
     ) {
         self.start_geometry_entry(
             &StageWindow::Client(window.clone()),
@@ -460,7 +481,7 @@ impl DriftWm {
     pub(crate) fn animate_window_move_from(
         &mut self,
         window: &Window,
-        from_loc: Point<i32, Logical>,
+        from_loc: CanvasLoc,
         waits_for: Option<ElementId>,
     ) {
         self.animate_element_move_from(&StageWindow::Client(window.clone()), from_loc, waits_for);
@@ -477,7 +498,7 @@ impl DriftWm {
     pub(crate) fn animate_element_move_from(
         &mut self,
         element: &StageWindow,
-        from_loc: Point<i32, Logical>,
+        from_loc: CanvasLoc,
         waits_for: Option<ElementId>,
     ) {
         let Some(id) = self.stage.id_of(element) else {
@@ -666,10 +687,10 @@ impl DriftWm {
     pub(crate) fn window_cull_rect(
         &self,
         id: Option<ElementId>,
-        bbox: Rectangle<i32, Logical>,
-    ) -> Rectangle<i32, Logical> {
+        bbox: Rectangle<f64, Logical>,
+    ) -> Rectangle<f64, Logical> {
         match id.and_then(|id| self.window_animations.canvas_visual_rect(id)) {
-            Some(visual) => bbox.merge(visual.to_i32_round()),
+            Some(visual) => bbox.merge(round_loc_and_size(visual)),
             None => bbox,
         }
     }
@@ -751,11 +772,11 @@ impl DriftWm {
                 Some((AnimSpace::Canvas, visual)) => self.stage.position_of(&element).map(|loc| {
                     (
                         loc.to_f64(),
-                        self.canvas_rect_drawable(visual.to_i32_round()),
+                        self.canvas_rect_drawable(round_loc_and_size(*visual)),
                     )
                 }),
                 None => self.stage.position_of(&element).map(|loc| {
-                    let rect = Rectangle::new(loc, StageElement::size(&element));
+                    let rect = CanvasRect::new(loc, StageElement::size(&element)).to_f64();
                     (loc.to_f64(), self.canvas_rect_drawable(rect))
                 }),
             };
@@ -907,15 +928,7 @@ impl DriftWm {
             return;
         }
         let mut os = output_state(&output);
-        // Compared exactly, like the fullscreen cover's stamp — a camera that
-        // drifted from `staged_camera` by even a hair took ownership of the view.
-        if os.camera != pending.staged_camera || os.zoom != pending.staged_zoom {
-            return;
-        }
-        // Staging cleared both targets, so a target that exists now was armed by
-        // a later action — one whose own move has not started travelling yet, and
-        // so leaves no trace in the camera itself for the check above to catch.
-        if os.camera_target.is_some() || os.zoom_target.is_some() {
+        if !pending.would_land(&os) {
             return;
         }
         os.momentum.stop();
@@ -1072,21 +1085,32 @@ impl DriftWm {
     /// Deliberately unfloored: `resize_crossfade` applies the only floor this
     /// needs, and flooring the render-scale half here would over-rasterize a
     /// zoomed-out bake by `1 / (output_scale · zoom)`.
+    ///
+    /// Magnified, that many texels would hold no more detail than the client's
+    /// buffer has, so the bake is capped at the output scale, or the sharp
+    /// scale the window holds, times the stretch where the frozen rect is
+    /// larger than the picture. A fullscreen entry's frozen rect is the
+    /// window's size at the zoom it left: that zoom magnified the picture
+    /// without stretching it, so it comes off first.
     pub(crate) fn resize_bake_scale(
         &self,
         window: &Window,
         id: ElementId,
         captured: Size<i32, Logical>,
     ) -> f64 {
-        let render_scale = match self.stage.pin_of(window) {
+        let (render_scale, capped) = match self.stage.pin_of(window) {
             // A pinned window draws at zoom 1 on its own output.
-            Some(site) => self
-                .output_by_name(&site.output)
-                .map_or(1.0, |o| o.current_scale().fractional_scale()),
+            Some(site) => {
+                let scale = self
+                    .output_by_name(&site.output)
+                    .map_or(1.0, |o| o.current_scale().fractional_scale());
+                (scale, scale)
+            }
             None => {
                 let stage_pos = self.stage.position_of(window).unwrap_or_default();
-                self.canvas_rect_render_scale(Rectangle::new(stage_pos, captured))
-                    .unwrap_or(1.0)
+                let sharp = held_sharp_scale(window);
+                self.canvas_rect_scales(CanvasRect::new(stage_pos, captured).to_f64())
+                    .map_or((1.0, 1.0), |s| (s.drawn, s.capped(sharp)))
             }
         };
         let stretch = self
@@ -1096,7 +1120,16 @@ impl DriftWm {
                 (visual.size.w / captured.w.max(1) as f64)
                     .max(visual.size.h / captured.h.max(1) as f64)
             });
-        render_scale * stretch
+        let entry_zoom = self
+            .window_animations
+            .fullscreen_entry_active(id)
+            .then(|| self.stage.fullscreen_output_of(window))
+            .flatten()
+            .and_then(|name| self.output_by_name(name))
+            .and_then(|o| output_state(&o).fullscreen_return.as_ref().map(|r| r.zoom))
+            .filter(|&zoom| zoom > 1.0);
+        let stretch_in = entry_zoom.map_or(stretch, |zoom| stretch / zoom);
+        (render_scale * stretch).min(capped * stretch_in.max(1.0))
     }
 
     /// The chrome policy a bake has to reproduce: whether the window draws bare
@@ -1149,10 +1182,9 @@ impl DriftWm {
         self.resize_crossfades.remove(&id);
     }
 
-    /// Physical px per logical px a canvas rect is drawn at: the max
-    /// `output_scale·zoom` among the outputs whose viewport intersects it, or
-    /// `None` when none does.
-    fn canvas_rect_render_scale(&self, rect: Rectangle<i32, Logical>) -> Option<f64> {
+    /// How finely the outputs whose viewport intersects a canvas rect draw it,
+    /// or `None` when none does.
+    fn canvas_rect_scales(&self, rect: Rectangle<f64, Logical>) -> Option<RectScales> {
         self.space
             .outputs()
             .filter_map(|o| {
@@ -1161,23 +1193,31 @@ impl DriftWm {
                     (os.camera, os.zoom)
                 };
                 let viewport = super::output_logical_size(o);
-                let visible =
-                    driftwm::canvas::visible_canvas_rect(camera.to_i32_round(), viewport, zoom);
-                visible
-                    .overlaps(rect)
-                    .then(|| o.current_scale().fractional_scale() * zoom)
+                let visible = driftwm::canvas::visible_canvas_rect(camera, viewport, zoom);
+                let scale = o.current_scale().fractional_scale();
+                visible.overlaps(rect).then_some(RectScales {
+                    drawn: scale * zoom,
+                    output: scale,
+                })
             })
-            .fold(None, |best: Option<f64>, s| {
-                Some(best.map_or(s, |b| b.max(s)))
+            .reduce(|a, b| RectScales {
+                drawn: a.drawn.max(b.drawn),
+                output: a.output.max(b.output),
             })
     }
 
-    /// Rasterization scale for a closing window's bake: the rect's render scale,
-    /// never below 1.0, so a zoomed-out close still bakes at full logical
-    /// resolution (as does a rect no output currently shows).
-    pub(crate) fn flatten_scale_for_canvas_rect(&self, rect: Rectangle<i32, Logical>) -> f64 {
-        self.canvas_rect_render_scale(rect)
-            .map_or(1.0, |scale| scale.max(1.0))
+    /// Rasterization scale for the bake of `window` closing at canvas `rect`:
+    /// the rect's capped render scale, never below 1.0, so a zoomed-out close
+    /// still bakes at full logical resolution (as does a rect no output
+    /// currently shows).
+    pub(crate) fn flatten_scale_for_canvas_rect(
+        &self,
+        window: &Window,
+        rect: Rectangle<f64, Logical>,
+    ) -> f64 {
+        let sharp = held_sharp_scale(window);
+        self.canvas_rect_scales(rect)
+            .map_or(1.0, |scales| scales.capped(sharp).max(1.0))
     }
 
     /// Flatten the captured content of a closing window into a queued snapshot
@@ -1243,7 +1283,7 @@ impl DriftWm {
                 self.output_name_drawable(&site.output)
             } else {
                 let stage_pos = self.stage.position_of(window).unwrap_or_default();
-                self.canvas_rect_drawable(Rectangle::new(stage_pos, geom_size))
+                self.canvas_rect_drawable(CanvasRect::new(stage_pos, geom_size).to_f64())
             };
         if !drawable {
             self.backend = Some(backend);
@@ -1259,58 +1299,49 @@ impl DriftWm {
         // A bare window bakes with no clip, no border and no shadow, matching the
         // nothing it draws live.
         let policy = self.baked_chrome_policy(surface, fullscreen_output.is_some());
-        let corner_radius = policy.corner_radius;
         let chrome = if policy.bare {
             None
         } else {
-            let applied = driftwm::config::applied_rule(surface);
-            let mode = driftwm::config::effective_decoration_mode(
-                applied.as_ref().and_then(|r| r.decoration.as_ref()),
-                &self.config.decorations.default_mode,
-            );
-            let bw = driftwm::config::effective_border_width(
-                applied.as_ref(),
-                mode,
-                &self.config.decorations,
-            );
-            let focused = self
-                .seat
-                .get_keyboard()
-                .and_then(|kb| kb.current_focus())
-                .is_some_and(|f| f.0 == *surface);
-            let border_color = if focused {
-                driftwm::config::effective_border_color_focused(
-                    applied.as_ref(),
-                    &self.config.decorations,
-                )
-            } else {
-                driftwm::config::effective_border_color(applied.as_ref(), &self.config.decorations)
-            };
-            let shadow_on = driftwm::config::effective_shadow_enabled(
-                applied.as_ref(),
-                mode,
-                &self.config.decorations,
-            );
+            // The live frame's trim: a frame flush with or hanging past its
+            // output's usable area draws square and without a shadow. Judged on
+            // the rect baked here, since an unmap before the destroy has
+            // already reset the configured size the live frame reads.
+            let mut live = crate::render::WindowChrome::resolve(self, surface, false);
+            let coverage = self
+                .output_for_window(window)
+                .and_then(|output| {
+                    let (camera, zoom) = self.world_view(&output);
+                    let (render_loc, zoom) =
+                        self.window_render_transform(window, Some(&output), camera, zoom)?;
+                    Some(live.coverage(
+                        render_loc + window.geometry().loc.to_f64(),
+                        geom_size,
+                        zoom,
+                        (!self.is_pinned(window)).then_some(camera),
+                        self.usable_area_on(&output),
+                    ))
+                })
+                .unwrap_or(driftwm::canvas::Coverage::None);
+            live.cover(coverage);
+            // The live frame's test: a popup holding the keyboard keeps the
+            // window's ring focused.
+            let focused = self.focus_root_window().as_ref() == Some(window);
+            let drawn = live.border_and_shadow(focused);
             let bar_h = self.config.decorations.title_bar_height;
             let deco_key = crate::decorations::DecorationKey::Surface(id.clone());
-            let bar = self.decorations.get(&deco_key).map(|d| {
-                (
-                    &d.title_bar,
-                    Rectangle::new(
-                        Point::from((geom_loc.x as f64, (geom_loc.y - bar_h) as f64)),
-                        Size::from((geom_size.w as f64, bar_h as f64)),
-                    ),
-                )
-            });
+            let bar = self
+                .decorations
+                .get(&deco_key)
+                .map(|d| (&d.title_bar, bar_h));
             Some(crate::render::CloseChrome {
                 geometry: Rectangle::new(geom_loc.to_f64(), geom_size.to_f64()),
-                corner_radius,
+                corner_radius: live.content_clip().unwrap_or_default(),
                 corner_clip: corner_clip.as_ref(),
                 border_shader: border_shader.as_ref(),
-                border_width: bw,
-                border_color,
+                border_width: drawn.border_width,
+                border_color: drawn.border_color,
                 focused,
-                shadow_shader: shadow_on.then_some(shadow_shader.as_ref()).flatten(),
+                shadow_shader: drawn.shadow.then_some(shadow_shader.as_ref()).flatten(),
                 bar,
             })
         };
@@ -1359,18 +1390,22 @@ impl DriftWm {
                 .flatten()
         } else {
             let stage_pos = self.stage.position_of(window).unwrap_or_default();
-            let window_origin = Point::from((
-                (stage_pos.x - geom_loc.x) as f64,
-                (stage_pos.y - geom_loc.y) as f64,
-            ));
-            let flatten_scale =
-                self.flatten_scale_for_canvas_rect(Rectangle::new(stage_pos, geom_size));
+            let window_origin = (stage_pos - geom_loc).to_f64();
+            let flatten_scale = self.flatten_scale_for_canvas_rect(
+                window,
+                CanvasRect::new(stage_pos, geom_size).to_f64(),
+            );
+            let camera = self
+                .output_for_window(window)
+                .map(|o| output_state(&o).camera)
+                .unwrap_or_default();
             backend
                 .with_renderer(|r| {
                     crate::render::snapshot_canvas(
                         r,
                         &px,
                         window_origin,
+                        camera,
                         flatten_scale,
                         scale_amplitude,
                         alpha_only,
@@ -1401,7 +1436,7 @@ impl DriftWm {
     ) -> bool {
         let name = output.name();
         let viewport = output_logical_size(output);
-        let visible = driftwm::canvas::visible_canvas_rect(camera.to_i32_round(), viewport, zoom);
+        let visible = driftwm::canvas::visible_canvas_rect(camera, viewport, zoom);
 
         for snapshot in &self.closing_snapshots {
             match snapshot.pinned_output() {
@@ -1411,14 +1446,14 @@ impl DriftWm {
                     }
                 }
                 None => {
-                    if visible.overlaps(snapshot.canvas_rect().to_i32_round()) {
+                    if visible.overlaps(round_loc_and_size(snapshot.canvas_rect())) {
                         return true;
                     }
                 }
             }
         }
         for fade in &self.standin_fades {
-            let rect = Rectangle::new(fade.loc, fade.suspended.size.get());
+            let rect = CanvasRect::new(fade.loc, fade.suspended.size.get()).to_f64();
             if visible.overlaps(rect) {
                 return true;
             }
@@ -1443,7 +1478,7 @@ impl DriftWm {
                     }
                 }
                 Some((super::window_animation::AnimSpace::Canvas, rect)) => {
-                    if visible.overlaps(rect.to_i32_round()) {
+                    if visible.overlaps(round_loc_and_size(rect)) {
                         return true;
                     }
                 }
@@ -1464,13 +1499,10 @@ impl DriftWm {
     fn animation_open_canvas_rect(
         &self,
         id: driftwm::stage::ElementId,
-    ) -> Option<Rectangle<i32, Logical>> {
+    ) -> Option<Rectangle<f64, Logical>> {
         let window = self.stage.window_by_id(id)?;
         let loc = self.stage.position_of(window)?;
-        Some(Rectangle::new(
-            loc,
-            driftwm::stage::StageElement::size(window),
-        ))
+        Some(CanvasRect::new(loc, driftwm::stage::StageElement::size(window)).to_f64())
     }
 
     /// One entry point for the close-animation capture: on buffer removal the
