@@ -55,6 +55,12 @@ compositor). Nothing reads TOML at runtime.
   parts, which `dl.config` refuses. Every option and binding remembers the file and line that set
   it, so errors name it. A key bound twice is an error naming both places; `dl.unbind` writes
   `none`, which also removes a driftwm default.
+- driftly's own default binds are `lua/defaults.lua` in `driftly-config`, run after the prelude
+  and before the file: they unbind driftwm's six `Alt` window buttons and bind them on
+  `Super+Alt`. A bind of the file on the same key replaces a default with no error, and
+  `bindings.disable_defaults` drops the defaults of that kind. `driftly_config::defaults()` is
+  the result for an empty file; the compositor uses it when `driftly.lua` is missing or broken,
+  and `driftly binds` when it is missing, so the defaults hold in every session.
 - `require` and `dofile` load files next to `driftly.lua`, and every file loaded is recorded.
 - the compositor gets the table without `whiteboard` and deserializes it into driftwm's existing
   `ConfigFile` (`src/config/toml.rs`), so every driftwm option keeps its meaning and its
@@ -726,7 +732,7 @@ Small hook calls in upstream files; everything else is in new files under `src/d
 | `Cargo.toml` | path dependencies on `driftly-core` and `driftly-config`; the `driftly` crates as workspace members; `pulldown-cmark` as a workspace dependency, shared with `driftly-core`; cosmic-text 0.19 instead of 0.17, for text decorations (drop this hook when upstream moves) |
 | `Cargo.toml`, `src/state/init.rs` | `MAX_UNREAD_BYTES_PER_CLIENT` (1 MiB) replaces wayland-backend's 4 KiB cap on what waits for a client that has stopped reading; the setter needs `wayland-server`'s `libwayland_1_23` feature. At 4 KiB a 1000 Hz mouse over a window stalled for a third of a second disconnected it, which looked like Hytale crashing while it loaded (test in `tests/stalled_client.rs`) |
 | `src/main.rs` | `mod driftly;` |
-| `src/canvas.rs` | `ZOOM_OUT_BEYOND_FIT` 0.1 instead of 0.5 and `ZOOM_MAX_LIMIT` 100 instead of 8; `src/driftly/config.rs` fills in a missing `zoom.max` with that limit |
+| `src/canvas.rs` | `ZOOM_OUT_BEYOND_FIT` 0.1 instead of 0.5 and `ZOOM_MAX_LIMIT` 100 instead of 8; `src/driftly/config.rs` fills in a missing `zoom.max` with that limit, also when `driftly.lua` is missing or broken |
 | `src/backend/udev.rs` | `is_intel_ccs` drops every Intel CCS modifier from scan-out, also those of Battlemage, which upstream's list lacks |
 | `src/render/mod.rs` | `mod annotations;` with `#[path = "../driftly/render.rs"]` |
 | `src/tests/mod.rs` | `mod activation;`, `mod annotations;`, `mod tiling;`, `mod safety;`, the focus warp, the virtual pointer, the stalled client and the `lua_types` generator tests, each with `#[path]` into `src/driftly/tests/` |
@@ -734,7 +740,7 @@ Small hook calls in upstream files; everything else is in new files under `src/d
 | `src/tests/client.rs` | binds `zwlr_virtual_pointer_manager_v1`; `create_virtual_pointer` |
 | `src/state/init.rs` | `virtual_pointer::create_global`, the `zwlr_virtual_pointer_v1` global wayvnc needs for input |
 | `src/input/motion.rs`, `src/input/mod.rs` | `on_pointer_motion_absolute` (`motion.rs`) maps a virtual pointer's motion through `virtual_pointer_target` (its own output, or the whole layout) instead of the active output; `native_screen_pos` split out of `event_screen_pos` (`mod.rs`) for it, since a virtual pointer sends the advertised transform's native orientation even where that transform is render-only |
-| `src/config/mod.rs` | `mod driftly;` with `#[path = "../driftly/config.rs"]`; every load and reload goes through `driftly::load` |
+| `src/config/mod.rs` | `mod driftly;` with `#[path = "../driftly/config.rs"]`; every load and reload goes through `driftly::load`; `load_from_collect` takes `driftly::defaults()` instead of `ConfigFile::default()` when the file is missing or broken |
 | `src/config/toml.rs` | the default config path is `driftly.lua`, after `--config` and `DRIFTWM_CONFIG` |
 | `src/state/reload.rs` | a reload goes through `Config::reload_from`, which keeps the running config when the file is missing or broken; `watch_config` watches every file in `config_files` (`WatchedFile`, `watch_loaded_files`), not the config alone |
 | `src/state/mod.rs`, `src/state/init.rs` | the `annotations` and `tiling` fields; `session_env_for` names the desktop `driftly` |
@@ -754,7 +760,7 @@ Small hook calls in upstream files; everything else is in new files under `src/d
 | `src/ipc/client.rs` | print the new response |
 | `src/render/mod.rs` | compile shaders; push attached items before each window, and before each stand-in's chrome; the `above` and `below` buckets and the blur prefix |
 | `src/input/pointer_focus.rs` | `annotation_cursor` in `update_decoration_cursor` before the layer check; it returns when an annotation set the cursor |
-| `src/input/pointer.rs` | `annotation_button` first in `on_pointer_button`, ahead of the mouse bindings, so an Alt press on a frame's tab or border (`annotation_frame_grip_under`, which ignores windows above the frame) moves the frame alone instead of upstream's `alt+left` move-window, never while the board is locked or hidden; `annotation_scroll` in `on_pointer_axis` once `recent_pan` and the context are known |
+| `src/input/pointer.rs` | `annotation_button` first in `on_pointer_button`, ahead of the mouse bindings, so an Alt press on a frame's tab or border (`annotation_frame_grip_under`, which ignores windows above the frame) moves the frame alone, ahead of the app under the pointer, never while the board is locked or hidden; `annotation_scroll` in `on_pointer_axis` once `recent_pan` and the context are known |
 | `src/input/keyboard.rs` | `execute_action` of a key binding goes through `driftly_key_confirmed` (`src/driftly/safety.rs`): while the daemon is connected (`Annotations::daemon_connected`, an annotation subscriber), a key bound to `quit` first shows "Press again to log out" and quits on a second press within 3 s, kept as an `Instant` in `annotations.quit_asked` so a test can age it; `msg action quit` (the power menu) is not asked |
 | `src/input/keyboard.rs` | `annotation_key` in the key filter with the level-0 keysym (`raw_latin_sym_or_raw_current_sym`) beside the shifted one (Escape and Enter during a pick, every key while typing or while the actions menu is open, every key without Super in whiteboard mode) |
 | `src/text.rs` | `with_text_engine`; the three buffer setters in `shape_line` without the font system argument, as cosmic-text 0.19 takes them |

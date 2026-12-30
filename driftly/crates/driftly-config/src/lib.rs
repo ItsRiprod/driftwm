@@ -284,7 +284,9 @@ impl Loaded {
             );
             match slots.get(&slot) {
                 Some(&index)
-                    if !defaults[index] && bind.action != "none" && binds[index].action != "none" =>
+                    if !defaults[index]
+                        && bind.action != "none"
+                        && binds[index].action != "none" =>
                 {
                     return Err(Error::Invalid {
                         message: format!(

@@ -17,7 +17,7 @@ The mouse:
 
 - Drag the empty canvas to move the view. Hold **Super** and drag to move the view from anywhere, even over a window.
 - Scroll the mouse wheel on the empty canvas to zoom. On a trackpad over the empty canvas, pinch to zoom and swipe with two fingers to move.
-- Hold **Alt** and drag a window to move it. **Alt** and the right button resizes it.
+- Hold **Super + Alt** and drag a window to move it. **Super + Alt** and the right button resizes it.
 
 A frame is a numbered area on the canvas that keeps its windows tidy, like a workspace. Windows opened in a frame share its space side by side. **Super + Ctrl + Space** lists your frames, and **Super + S** shows or hides a scratchpad frame.
 

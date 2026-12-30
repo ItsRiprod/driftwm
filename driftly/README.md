@@ -377,6 +377,24 @@ that fails says why in the chip at the top of the screen: every binding in the m
 `driftly --notify ...`. Any key that starts a program that is not installed says so there too
 ("rofi is not installed"); driftwm checks the program itself, so this works without the daemon.
 
+driftly moves driftwm's window buttons from `Alt` to `Super+Alt`, so that `Alt` with a mouse button
+goes to the app under the pointer (video editors, Blender, Krita and GIMP use it). These are
+defaults of driftly, with every `driftly.lua`, with none and with a broken one:
+
+| Mouse, over a window | Does |
+|---|---|
+| `super+alt` + left drag | move the window |
+| `super+alt+shift` + left drag | move the window and its cluster |
+| `super+alt` + right drag | resize the window, its cluster gives way |
+| `super+alt+shift` + right drag | resize the window alone |
+| `super+alt` + middle click | maximize or restore, its cluster moves along |
+| `super+alt+shift` + middle click | maximize or restore the window alone |
+
+A `dl.bind` on one of these keys, or on the `Alt` key it replaced, takes its place with no
+`dl.unbind` first: `dl.bind("ALT + mouse:left", dl.dsp.move_window(), { on = "window" })` brings
+driftwm's Alt+drag back. `bindings.disable_defaults = { "mouse" }` removes them along with
+driftwm's. They are in `driftly/crates/driftly-config/lua/defaults.lua`.
+
 ## Whiteboard mode
 
 `mod+alt+space` (`driftly mode toggle`) turns whiteboard mode on. While it is on, and no note is
@@ -532,7 +550,7 @@ Dragging a frame by its title tab or its border carries the windows more than ha
 the annotations inside it along, a frame without a title too. Tiled windows keep their layout and a
 filled window stays filled. Hold Alt when you press on the tab or the border to move the frame
 alone, even where a window lies under the pointer; away from a frame's tab and border, Alt+drag
-moves the window as in driftwm. One board undo
+belongs to the app under the pointer. One board undo
 (`z` in whiteboard mode, `driftly undo`) puts the frame and the windows back; a window you moved
 yourself since stays where you put it.
 
@@ -786,7 +804,7 @@ dl.window_rule({ name = "terminals", match = { class = "com.mitchellh.ghostty" }
 | Function | Does |
 |---|---|
 | `dl.config({ ... })` | deep-merges any driftwm option, with the same names and nesting as the sections of driftwm's `config.reference.toml`. It refuses `autostart`, `env`, `outputs`, `window_rules`, `keybindings` and the binding tables of `mouse`, `gestures` and `touch`, which have their own functions |
-| `dl.bind(KEYS, ACTION, { description, on })` | a key or mouse binding. Modifiers are `SUPER`, `ALT`, `CTRL`, `SHIFT` and `MOD` (driftwm's `mod_key`). A mouse button is `"ALT + mouse:left"` with `on = "window"`, `"canvas"` or `"anywhere"`. Binding a key that `driftly.lua` already binds is an error naming both places |
+| `dl.bind(KEYS, ACTION, { description, on })` | a key or mouse binding. Modifiers are `SUPER`, `ALT`, `CTRL`, `SHIFT` and `MOD` (driftwm's `mod_key`). A mouse button is `"ALT + mouse:left"` with `on = "window"`, `"canvas"` or `"anywhere"`. Binding a key that `driftly.lua` already binds is an error naming both places; a bind over a default of driftwm or driftly replaces it |
 | `dl.unbind(KEYS)` | removes a binding, also one of driftwm's defaults, so the key can be bound again |
 | `dl.dsp.ACTION(ARGS...)` | a driftwm action, by its name with dashes as underscores: `dl.dsp.exec("ghostty")`, `dl.dsp.spawn("cmd")`, `dl.dsp.focus_nearest("left")`, `dl.dsp.go_to_bookmark(1)`, `dl.dsp.reload_config()`. `dl.dsp.exec_cmd` is the same as `exec` |
 | `dl.gesture({ fingers, direction, mods, on, action })` | a trackpad gesture; `touch = true` makes it a touchscreen gesture, which takes no `mods`. `dl.unbind({ fingers = ..., direction = ... })` removes one |
