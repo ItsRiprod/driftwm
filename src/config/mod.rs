@@ -614,12 +614,12 @@ impl Config {
             }
             Ok(None) => {
                 tracing::info!("No config file found, using defaults");
-                (ConfigFile::default(), vec![])
+                (driftly::defaults(), vec![])
             }
             Err(e) => {
                 let msg = format!("config error: {e}");
                 tracing::error!("{msg}");
-                (ConfigFile::default(), vec![msg])
+                (driftly::defaults(), vec![msg])
             }
         };
         let (cfg, extra) = Self::from_raw_collect(raw, nested);

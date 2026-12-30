@@ -7,6 +7,8 @@ use serde_json::{Map, Value};
 
 const PRELUDE: &str = include_str!("prelude.lua");
 const PRELUDE_NAME: &str = "=driftly";
+const DEFAULTS: &str = include_str!("../lua/defaults.lua");
+const DEFAULTS_NAME: &str = "=driftly.defaults";
 const MODULES: [(&str, &str); 2] = [
     ("driftly.whiteboard", include_str!("../lua/whiteboard.lua")),
     ("driftly.frames", include_str!("../lua/frames.lua")),
@@ -30,6 +32,7 @@ pub struct Loaded {
     pub files: Vec<PathBuf>,
     settings: Map<String, Value>,
     sites: HashMap<String, String>,
+    defaults: usize,
 }
 
 #[derive(Debug)]
@@ -39,6 +42,15 @@ pub enum Error {
         message: String,
         files: Vec<PathBuf>,
     },
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Missing => f.write_str("driftly.lua does not exist"),
+            Error::Invalid { message, .. } => f.write_str(message),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -64,22 +76,28 @@ pub fn default_path() -> PathBuf {
 }
 
 pub fn load(path: &Path) -> Result<Loaded, Error> {
-    let source = match std::fs::read(path) {
-        Ok(source) => source,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::Missing),
-        Err(e) => {
-            return Err(Error::Invalid {
-                message: format!("{}: {e}", pretty(&path.to_string_lossy())),
-                files: vec![path.to_owned()],
-            });
-        }
-    };
+    match std::fs::read(path) {
+        Ok(source) => run(path, &source),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::Missing),
+        Err(e) => Err(Error::Invalid {
+            message: format!("{}: {e}", pretty(&path.to_string_lossy())),
+            files: vec![path.to_owned()],
+        }),
+    }
+}
+
+/// What a `driftly.lua` with nothing in it gives: driftly's own defaults.
+pub fn defaults() -> Result<Loaded, Error> {
+    run(&default_path(), b"")
+}
+
+fn run(path: &Path, source: &[u8]) -> Result<Loaded, Error> {
     let lua = Lua::new();
     let state = match lua.create_table() {
         Ok(state) => state,
         Err(e) => return Err(invalid(e, vec![path.to_owned()])),
     };
-    match evaluate(&lua, &state, path, &source).and_then(|()| collect(&lua, &state)) {
+    match evaluate(&lua, &state, path, source).and_then(|()| collect(&lua, &state)) {
         Ok(loaded) => loaded.resolve(),
         Err(e) => Err(invalid(e, files(&state, path))),
     }
@@ -118,6 +136,8 @@ fn evaluate(lua: &Lua, state: &Table, path: &Path, source: &[u8]) -> mlua::Resul
     lua.load(PRELUDE)
         .set_name(PRELUDE_NAME)
         .call::<()>((site, state.clone()))?;
+    lua.load(DEFAULTS).set_name(DEFAULTS_NAME).exec()?;
+    state.set("defaults", state.get::<Table>("ops")?.raw_len())?;
     lua.load(source)
         .set_name(format!("@{}", path.to_string_lossy()))
         .exec()
@@ -165,6 +185,7 @@ fn collect(lua: &Lua, state: &Table) -> mlua::Result<Loaded> {
         files,
         settings,
         sites,
+        defaults: state.get("defaults")?,
     })
 }
 
@@ -243,9 +264,18 @@ impl Loaded {
 
     fn resolve(mut self) -> Result<Loaded, Error> {
         let mod_key = self.mod_key().to_string();
+        let disabled: Vec<String> = self
+            .setting("bindings.disable_defaults")
+            .and_then(|kinds| serde_json::from_value(kinds.clone()).ok())
+            .unwrap_or_default();
         let mut binds: Vec<Bind> = Vec::new();
+        let mut defaults: Vec<bool> = Vec::new();
         let mut slots: HashMap<String, usize> = HashMap::new();
-        for bind in std::mem::take(&mut self.binds) {
+        for (index, bind) in std::mem::take(&mut self.binds).into_iter().enumerate() {
+            let default = index < self.defaults;
+            if default && disabled.iter().any(|kind| kind == kind_of(&bind.section)) {
+                continue;
+            }
             let slot = format!(
                 "{}|{}|{}",
                 bind.section,
@@ -253,7 +283,9 @@ impl Loaded {
                 canonical(&bind.trigger, &mod_key)
             );
             match slots.get(&slot) {
-                Some(&index) if bind.action != "none" && binds[index].action != "none" => {
+                Some(&index)
+                    if !defaults[index] && bind.action != "none" && binds[index].action != "none" =>
+                {
                     return Err(Error::Invalid {
                         message: format!(
                             "{}: {} is already bound at {}; dl.unbind it first",
@@ -262,15 +294,27 @@ impl Loaded {
                         files: self.files,
                     });
                 }
-                Some(&index) => binds[index] = bind,
+                Some(&index) => {
+                    binds[index] = bind;
+                    defaults[index] = default;
+                }
                 None => {
                     slots.insert(slot, binds.len());
                     binds.push(bind);
+                    defaults.push(default);
                 }
             }
         }
         self.binds = binds;
         Ok(self)
+    }
+}
+
+/// The name `bindings.disable_defaults` has for a binding section.
+fn kind_of(section: &str) -> &str {
+    match section {
+        "keybindings" => "keys",
+        other => other,
     }
 }
 

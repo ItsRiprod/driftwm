@@ -37,6 +37,18 @@ pub(super) fn load(path: &Path) -> Result<Option<ConfigFile>, String> {
         }
     };
     remember(loaded.files.clone());
+    compositor(&loaded).map(Some)
+}
+
+/// The config for a session whose `driftly.lua` is missing or broken.
+pub(super) fn defaults() -> ConfigFile {
+    driftly_config::defaults()
+        .ok()
+        .and_then(|loaded| compositor(&loaded).ok())
+        .unwrap_or_default()
+}
+
+fn compositor(loaded: &Loaded) -> Result<ConfigFile, String> {
     let mod_key = match loaded.mod_key() {
         "alt" => ModKey::Alt,
         "mod3" => ModKey::Mod3,
@@ -46,9 +58,9 @@ pub(super) fn load(path: &Path) -> Result<Option<ConfigFile>, String> {
         validate(bind, mod_key).map_err(|e| format!("{}: {}: {e}", bind.site, bind.trigger))?;
     }
     let mut config: ConfigFile =
-        serde_path_to_error::deserialize(loaded.compositor()).map_err(|e| describe(&loaded, e))?;
+        serde_path_to_error::deserialize(loaded.compositor()).map_err(|e| describe(loaded, e))?;
     config.zoom.max.get_or_insert(ZOOM_MAX_LIMIT);
-    Ok(Some(config))
+    Ok(config)
 }
 
 fn remember(files: Vec<PathBuf>) {

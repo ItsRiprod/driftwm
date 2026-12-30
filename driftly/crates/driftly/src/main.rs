@@ -1048,24 +1048,19 @@ fn mode_listing(config: &config::Config) -> Value {
 }
 
 fn binds() -> Result<Value, String> {
-    match driftly_config::load(&driftly_config::default_path()) {
-        Ok(loaded) => {
-            let config = config::Config::parse(loaded.whiteboard())
-                .unwrap_or_else(|_| config::Config::builtin());
-            Ok(serde_json::json!({
-                "mod_key": loaded.mod_key(),
-                "disable_defaults": loaded.setting("bindings.disable_defaults"),
-                "binds": loaded.binds,
-                "mode": mode_listing(&config),
-            }))
-        }
-        Err(driftly_config::Error::Missing) => Ok(serde_json::json!({
-            "mod_key": "super",
-            "binds": [],
-            "mode": mode_listing(&config::Config::builtin()),
-        })),
-        Err(driftly_config::Error::Invalid { message, .. }) => Err(message),
-    }
+    let loaded = match driftly_config::load(&driftly_config::default_path()) {
+        Err(driftly_config::Error::Missing) => driftly_config::defaults(),
+        loaded => loaded,
+    };
+    let loaded = loaded.map_err(|error| error.to_string())?;
+    let config =
+        config::Config::parse(loaded.whiteboard()).unwrap_or_else(|_| config::Config::builtin());
+    Ok(serde_json::json!({
+        "mod_key": loaded.mod_key(),
+        "disable_defaults": loaded.setting("bindings.disable_defaults"),
+        "binds": loaded.binds,
+        "mode": mode_listing(&config),
+    }))
 }
 
 fn monitors() -> Result<Value, String> {

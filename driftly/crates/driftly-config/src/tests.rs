@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::{Error, Loaded, load};
+use super::{Error, Loaded, defaults, load};
 
 struct Dir(PathBuf);
 
@@ -33,6 +33,23 @@ fn run(tag: &str, text: &str) -> Result<Loaded, Error> {
     load(&dir.write("driftly.lua", text))
 }
 
+fn over_defaults(own: Value) -> Value {
+    let mut config = defaults().unwrap().compositor();
+    layer(&mut config, own);
+    config
+}
+
+fn layer(into: &mut Value, from: Value) {
+    match (into, from) {
+        (Value::Object(into), Value::Object(from)) => {
+            for (key, value) in from {
+                layer(into.entry(key).or_insert(Value::Null), value);
+            }
+        }
+        (into, from) => *into = from,
+    }
+}
+
 fn message(result: Result<Loaded, Error>) -> String {
     match result {
         Err(Error::Invalid { message, .. }) => message,
@@ -57,7 +74,7 @@ fn binds_become_driftwm_binding_tables() {
     .unwrap();
     assert_eq!(
         loaded.compositor(),
-        json!({
+        over_defaults(json!({
             "keybindings": {
                 "super+Return": "exec ghostty",
                 "super+shift+q": "close-window",
@@ -66,10 +83,15 @@ fn binds_become_driftwm_binding_tables() {
             "mouse": { "on-window": { "alt+left": "move-window" } },
             "gestures": { "on-canvas": { "alt+3-finger-swipe": "pan-viewport" } },
             "touch": { "anywhere": { "3-finger-tap": "center-window" } },
-        })
+        }))
     );
-    assert_eq!(loaded.binds[0].description.as_deref(), Some("Terminal"));
-    assert!(loaded.binds[0].site.ends_with("driftly.lua:3"));
+    let terminal = loaded
+        .binds
+        .iter()
+        .find(|bind| bind.trigger == "super+Return")
+        .unwrap();
+    assert_eq!(terminal.description.as_deref(), Some("Terminal"));
+    assert!(terminal.site.ends_with("driftly.lua:3"));
 }
 
 #[test]
@@ -94,7 +116,7 @@ fn unbind_frees_a_key_for_a_new_bind() {
     .unwrap();
     assert_eq!(
         loaded.compositor(),
-        json!({ "keybindings": { "super+q": "quit" } })
+        over_defaults(json!({ "keybindings": { "super+q": "quit" } }))
     );
 }
 
@@ -121,7 +143,7 @@ fn startup_programs_come_from_the_start_event() {
     .unwrap();
     assert_eq!(
         loaded.compositor(),
-        json!({ "autostart": ["mako", "waybar"] })
+        over_defaults(json!({ "autostart": ["mako", "waybar"] }))
     );
     let text = message(run("start-outside", "dl.exec_cmd(\"mako\")\n"));
     assert!(text.contains("driftly.lua:1"), "{text}");
@@ -143,7 +165,7 @@ fn settings_monitors_rules_and_env_merge_into_the_config() {
     .unwrap();
     assert_eq!(
         loaded.compositor(),
-        json!({
+        over_defaults(json!({
             "input": { "keyboard": { "repeat_rate": 25, "repeat_delay": 600 } },
             "navigation": { "bookmarks": {} },
             "env": { "QT_QPA_PLATFORMTHEME": "kde" },
@@ -152,7 +174,7 @@ fn settings_monitors_rules_and_env_merge_into_the_config() {
                 { "name": "*", "scale": 1.5, "position": "auto" },
             ],
             "window_rules": [{ "app_id": "rofi", "blur": true }],
-        })
+        }))
     );
     assert_eq!(loaded.whiteboard(), json!({ "scale": 2 }));
     assert!(
@@ -248,4 +270,88 @@ fn a_missing_file_is_not_an_error() {
         load(&std::env::temp_dir().join("driftly-config-none/driftly.lua")),
         Err(Error::Missing)
     ));
+}
+
+#[test]
+fn an_empty_config_moves_the_window_mouse_buttons_from_alt_to_super_alt() {
+    let loaded = run("defaults", "").unwrap();
+    assert_eq!(
+        loaded.compositor(),
+        json!({
+            "mouse": { "on-window": {
+                "alt+left": "none",
+                "alt+shift+left": "none",
+                "alt+right": "none",
+                "alt+shift+right": "none",
+                "alt+middle": "none",
+                "alt+shift+middle": "none",
+                "super+alt+left": "move-window",
+                "super+alt+shift+left": "move-snapped-windows",
+                "super+alt+right": "resize-window-snapped",
+                "super+alt+shift+right": "resize-window",
+                "super+alt+middle": "maximize-window-snapped",
+                "super+alt+shift+middle": "maximize-window",
+            } },
+        })
+    );
+    assert!(
+        loaded
+            .binds
+            .iter()
+            .all(|bind| bind.site.starts_with("driftly.defaults:"))
+    );
+    assert_eq!(loaded.compositor(), defaults().unwrap().compositor());
+}
+
+#[test]
+fn a_bind_over_a_default_replaces_it_without_an_unbind() {
+    let loaded = run(
+        "over-default",
+        r#"
+        dl.bind("MOD + ALT + mouse:left", dl.dsp.resize_window(), { on = "window" })
+        dl.bind("ALT + mouse:left", dl.dsp.move_window(), { on = "window" })
+        "#,
+    )
+    .unwrap();
+    let on_window = &loaded.compositor()["mouse"]["on-window"];
+    assert_eq!(on_window["mod+alt+left"], json!("resize-window"));
+    assert_eq!(on_window["alt+left"], json!("move-window"));
+    assert_eq!(
+        on_window.get("super+alt+left"),
+        None,
+        "the default this bind replaced is gone, under either spelling of the key"
+    );
+    assert_eq!(on_window["super+alt+right"], json!("resize-window-snapped"));
+}
+
+#[test]
+fn a_second_bind_over_a_replaced_default_names_both_lines() {
+    let text = message(run(
+        "over-default-twice",
+        "dl.bind(\"SUPER + ALT + mouse:left\", dl.dsp.resize_window(), { on = \"window\" })\ndl.bind(\"SUPER + ALT + mouse:left\", dl.dsp.move_window(), { on = \"window\" })\n",
+    ));
+    assert!(
+        text.contains("driftly.lua:2: super+alt+left is already bound"),
+        "{text}"
+    );
+    assert!(text.contains("driftly.lua:1"), "{text}");
+}
+
+#[test]
+fn disabling_the_default_mouse_bindings_drops_the_defaults_of_driftly_too() {
+    let loaded = run(
+        "disabled",
+        r#"
+        dl.config({ bindings = { disable_defaults = { "mouse" } } })
+        dl.bind("CTRL + mouse:left", dl.dsp.move_window(), { on = "window" })
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        loaded.compositor(),
+        json!({
+            "bindings": { "disable_defaults": ["mouse"] },
+            "mouse": { "on-window": { "ctrl+left": "move-window" } },
+        })
+    );
 }
