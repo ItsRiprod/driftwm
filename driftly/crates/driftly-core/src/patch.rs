@@ -101,6 +101,7 @@ mod tests {
             shape: Shape::Rect {
                 rect: crate::model::Rect::new(x, 0.0, 40.0, 40.0),
                 fill: false,
+                label: String::new(),
             },
             style: Style {
                 color: Color([255, 255, 255, 255]),

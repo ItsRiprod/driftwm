@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+dist=$root/dist
+. "$root/dev/lib.sh"
+
+[[ $# -eq 0 ]] || {
+    echo "usage: driftly/dev/rollback" >&2
+    exit 2
+}
+[[ -L $dist/current ]] || fail "$dist/current does not exist; run dev/install"
+current=$(readlink "$dist/current")
+current=${current%/}
+previous=$(previous_build "$dist" "${current##*/}") || fail "no build older than ${current##*/} in $dist starts"
+previous=${previous##*/}
+ln -sfn "$previous" "$dist/current.new"
+mv -T "$dist/current.new" "$dist/current"
+echo "switched dist/current from ${current##*/} to $previous; it takes effect at the next login to the driftly session"

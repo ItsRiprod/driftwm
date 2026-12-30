@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use driftly_core::protocol::Event;
+use driftly_core::protocol::{Event, MAX_HINT, Request};
 
 use crate::command::{Command, Reply};
 use crate::compositor::{self, StateInfo};
@@ -45,10 +45,26 @@ impl Responder {
             }
             Self::Notify => {
                 if let Reply::Err(error) = reply {
-                    let _ = crate::desktop::launch(notification(error));
+                    report(error);
                 }
             }
         }
+    }
+}
+
+pub fn report(error: &str) {
+    if cfg!(test) {
+        return;
+    }
+    let text = error.chars().take(MAX_HINT).collect();
+    let shown = compositor::Compositor::connect().and_then(|mut compositor| {
+        compositor.request(&Request::Notice {
+            text,
+            seconds: None,
+        })
+    });
+    if shown.is_err() {
+        let _ = crate::desktop::launch(notification(error));
     }
 }
 

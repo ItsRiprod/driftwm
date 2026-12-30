@@ -36,6 +36,7 @@ const FADE_ROWS: f32 = 1.5;
 const FOLLOW_ROWS: f32 = 2.0;
 const MAX_RASTER: f64 = 8192.0;
 const FOLDED_ROW: f32 = 0.01;
+const UNDO_DEPTH: usize = 100;
 
 #[derive(Clone, Copy)]
 pub enum Key {
@@ -472,8 +473,16 @@ fn same_but_text(a: &Source, b: &Source) -> bool {
     (a.1, a.2, a.3, a.4, a.5, a.6) == (b.1, b.2, b.3, b.4, b.5, b.6)
 }
 
+#[derive(Default)]
+struct Undo {
+    back: Vec<(String, Cursor)>,
+    forth: Vec<(String, Cursor)>,
+    typing: bool,
+}
+
 pub struct TextView {
     editor: Editor<'static>,
+    undo: Undo,
     source: Source,
     kind: TextKind,
     theme: CodeTheme,
@@ -541,6 +550,7 @@ impl TextView {
             editor.action(fs, Action::Motion(Motion::BufferEnd));
             Self {
                 editor,
+                undo: Undo::default(),
                 kind,
                 theme,
                 runners,
@@ -769,6 +779,7 @@ impl TextView {
     }
 
     pub fn begin(&mut self) {
+        self.undo = Undo::default();
         self.editor.set_selection(Selection::None);
         let end = self.editor.with_buffer(|buffer| {
             let line = buffer.lines.len() - 1;
@@ -1079,11 +1090,55 @@ impl TextView {
             return false;
         };
         let (cursor, selection) = (self.editor.cursor(), self.editor.selection());
-        self.replace(&text, cursor, selection);
+        self.tracked(false, |view| view.replace(&text, cursor, selection));
+        true
+    }
+
+    fn tracked(&mut self, typing: bool, edit: impl FnOnce(&mut Self)) {
+        let before = (self.text(), self.editor.cursor());
+        edit(self);
+        if self.text() == before.0 {
+            return;
+        }
+        if !(typing && self.undo.typing) {
+            self.undo.back.push(before);
+            if self.undo.back.len() > UNDO_DEPTH {
+                self.undo.back.remove(0);
+            }
+        }
+        self.undo.forth.clear();
+        self.undo.typing = typing;
+    }
+
+    pub fn undo(&mut self, redo: bool) -> bool {
+        let now = (self.text(), self.editor.cursor());
+        let undo = &mut self.undo;
+        let (from, to) = match redo {
+            true => (&mut undo.forth, &mut undo.back),
+            false => (&mut undo.back, &mut undo.forth),
+        };
+        let Some((text, cursor)) = from.pop() else {
+            return false;
+        };
+        to.push(now);
+        undo.typing = false;
+        self.replace(&text, cursor, Selection::None);
+        self.follow(FOLLOW_ROWS);
         true
     }
 
     pub fn apply(&mut self, key: Key, room: usize) {
+        match key {
+            Key::Motion { .. } | Key::SelectAll => {
+                self.undo.typing = false;
+                self.apply_key(key, room);
+            }
+            Key::Insert(c) => self.tracked(!c.is_whitespace(), |view| view.apply_key(key, room)),
+            _ => self.tracked(false, |view| view.apply_key(key, room)),
+        }
+    }
+
+    fn apply_key(&mut self, key: Key, room: usize) {
         if let Some(rewrite) = self.restructure(key, room) {
             self.rewrite(rewrite);
             return;
@@ -1125,9 +1180,11 @@ impl TextView {
     }
 
     pub fn insert(&mut self, text: &str) {
-        self.editor.delete_selection();
-        self.editor.insert_string(text, None);
-        self.edited();
+        self.tracked(false, |view| {
+            view.editor.delete_selection();
+            view.editor.insert_string(text, None);
+            view.edited();
+        });
     }
 
     pub fn selected(&self) -> Option<String> {
@@ -1136,12 +1193,15 @@ impl TextView {
 
     pub fn cut(&mut self) -> Option<String> {
         let text = self.selected()?;
-        self.editor.delete_selection();
-        self.edited();
+        self.tracked(false, |view| {
+            view.editor.delete_selection();
+            view.edited();
+        });
         Some(text)
     }
 
     pub fn point(&mut self, x: f64, y: f64, drag: bool) {
+        self.undo.typing = false;
         let scale = f64::from(self.scale);
         let pad = self.margin();
         let y = ((y - pad) * scale) as f32;

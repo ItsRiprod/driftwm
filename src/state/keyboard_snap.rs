@@ -19,6 +19,9 @@ impl DriftWm {
     /// scrolling along with it once its leading edge reaches `outer_gap` from
     /// the usable edge.
     pub(crate) fn move_to_snap_focused(&mut self, dir: &Direction) {
+        if self.tile_move_to_snap(dir) {
+            return;
+        }
         let Some((horizontal, forward)) = axis_of(dir) else {
             return;
         };
@@ -112,6 +115,7 @@ impl DriftWm {
         self.map_window(element.clone(), to, false);
         self.animate_element_move_from(element, from, None);
         self.user_moved(element, super::Settle::Corner);
+        self.tile_moved(element, from, None);
         to
     }
 

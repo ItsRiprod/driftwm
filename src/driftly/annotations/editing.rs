@@ -1,8 +1,12 @@
+use std::cell::RefCell;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use driftly_core::model::{Id, Rect, Shape};
+use driftly_core::fence;
+use driftly_core::markdown::Lines;
+use driftly_core::model::{Id, Point, Rect, Shape};
 use driftly_core::protocol::{Event, Typed};
 use smithay::backend::input::AxisSource;
 use smithay::input::SeatHandler;
@@ -16,6 +20,7 @@ use smithay::utils::{Logical, Point as SmithayPoint};
 use smithay::wayland::selection::data_device::{
     SelectionRequestError, request_data_device_client_selection, set_data_device_selection,
 };
+use smithay::wayland::selection::{SelectionSource, SelectionTarget};
 
 use super::editor::{Key, TextKind, TextView, Typeset, key_for};
 use super::rewrite::Position;
@@ -23,12 +28,14 @@ use super::{Editing, Laser};
 use crate::state::DriftWm;
 
 const MAX_PASTE: usize = 1 << 20;
+const PASTE_WAIT: Duration = Duration::from_secs(3);
 const TEXT_MIME_TYPES: [&str; 4] = [
     "text/plain;charset=utf-8",
     "text/plain",
     "UTF8_STRING",
     "STRING",
 ];
+type Pasted = dyn FnOnce(&mut DriftWm, String);
 const LASER_TICK: Duration = Duration::from_millis(16);
 const EDGE_TICK: Duration = Duration::from_millis(16);
 const WHEEL_NOTCH: f64 = 15.0;
@@ -99,7 +106,11 @@ impl PointerGrab<DriftWm> for EditGrab {
 }
 
 impl DriftWm {
-    pub(crate) fn begin_annotation_edit(&mut self, id: Id) -> Result<(), String> {
+    pub(crate) fn begin_annotation_edit(
+        &mut self,
+        id: Id,
+        at: Option<Point>,
+    ) -> Result<(), String> {
         let item = self
             .annotations
             .item(id)
@@ -129,6 +140,9 @@ impl DriftWm {
             repeat: None,
             drag: None,
         });
+        if let (Some(at), Some(rect)) = (at, self.annotation_edit_rect()) {
+            self.with_edited(|view| view.point(at[0] - rect.x, at[1] - rect.y, false));
+        }
         self.mark_all_dirty();
         Ok(())
     }
@@ -184,6 +198,15 @@ impl DriftWm {
         Some(Typed { id, text, cursor })
     }
 
+    fn typed_run_block(&self) -> Option<(Id, usize)> {
+        let typed = self.annotation_typing()?;
+        let line = Lines::of(&typed.text).line(typed.cursor.min(typed.text.len()));
+        fence::run_blocks(&typed.text)
+            .into_iter()
+            .find(|run| run.lines.contains(&line))
+            .map(|run| (typed.id, run.ordinal))
+    }
+
     fn edited_is_note(&self) -> bool {
         self.annotations
             .editing
@@ -234,8 +257,22 @@ impl DriftWm {
         let note = self.edited_is_note();
         match sym.raw() {
             keysyms::KEY_Escape => self.finish_annotation_edit(),
-            keysyms::KEY_Return | keysyms::KEY_KP_Enter if !note || modifiers.ctrl => {
+            keysyms::KEY_Return | keysyms::KEY_KP_Enter if note && modifiers.ctrl => {
+                match self.typed_run_block() {
+                    Some((id, block)) => self.emit_annotation(&Event::RunWanted { id, block }),
+                    None => self.finish_annotation_edit(),
+                }
+            }
+            keysyms::KEY_Return | keysyms::KEY_KP_Enter if !note => {
                 self.finish_annotation_edit();
+            }
+            keysyms::KEY_z | keysyms::KEY_Z if modifiers.ctrl => {
+                if self
+                    .with_edited(|view| view.undo(modifiers.shift))
+                    .unwrap_or(false)
+                {
+                    self.mark_all_dirty();
+                }
             }
             keysyms::KEY_v if modifiers.ctrl => self.paste_into_edit(),
             keysyms::KEY_c if modifiers.ctrl => {
@@ -386,6 +423,7 @@ impl DriftWm {
                 .collect(),
             (),
         );
+        self.emit_annotation(&Event::ClipboardChanged);
     }
 
     pub(crate) fn annotation_send_selection(&mut self, fd: OwnedFd) {
@@ -417,6 +455,45 @@ impl DriftWm {
         let Some(id) = self.annotations.editing.as_ref().map(|editing| editing.id) else {
             return;
         };
+        self.read_clipboard(move |state, text| {
+            if state.annotations.is_editing(id) {
+                state.insert_into_edit(&text);
+            }
+        });
+    }
+
+    pub(crate) fn paste_annotation_text(&mut self) -> Result<(), String> {
+        let pointer = self.seat.get_pointer().unwrap().current_location();
+        let at = [pointer.x, pointer.y];
+        let window = self.window_ref_under(pointer);
+        let started = self.read_clipboard(move |state, text| {
+            state.emit_annotation(&Event::ClipboardText { text, at, window });
+        });
+        if started {
+            Ok(())
+        } else {
+            Err("the clipboard holds no text".into())
+        }
+    }
+
+    pub(crate) fn annotation_selection_changed(
+        &mut self,
+        target: SelectionTarget,
+        source: Option<SelectionSource>,
+    ) {
+        let text = source.is_some_and(|source| {
+            source
+                .mime_types()
+                .iter()
+                .any(|mime| TEXT_MIME_TYPES.contains(&mime.as_str()))
+        });
+        if target == SelectionTarget::Clipboard && text && !self.annotations.subscribers.is_empty()
+        {
+            self.emit_annotation(&Event::ClipboardChanged);
+        }
+    }
+
+    fn read_clipboard(&mut self, done: impl FnOnce(&mut DriftWm, String) + 'static) -> bool {
         let mut own = false;
         let reader = TEXT_MIME_TYPES.iter().find_map(|mime| {
             let (reader, writer) = std::io::pipe().ok()?;
@@ -436,9 +513,9 @@ impl DriftWm {
         let Some(reader) = reader else {
             if own {
                 let text = self.annotations.clipboard.clone();
-                self.insert_into_edit(&text);
+                done(self, text);
             }
-            return;
+            return own;
         };
         let fd = reader.as_raw_fd();
         // SAFETY: `fd` is the pipe end owned by `reader`, alive for both calls.
@@ -447,36 +524,64 @@ impl DriftWm {
             flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
         };
         if !nonblocking {
-            return;
+            return false;
         }
         let mut received: Vec<u8> = Vec::new();
+        let waiting: Rc<RefCell<Option<Box<Pasted>>>> = Rc::new(RefCell::new(Some(Box::new(done))));
+        let expired = waiting.clone();
         let source = Generic::new(reader, Interest::READ, Mode::Level);
         let registered = self
             .loop_handle
             .insert_source(source, move |_, reader, state| {
                 let mut chunk = [0u8; 4096];
+                let finish = |state: &mut DriftWm, text: String| {
+                    let done = waiting.borrow_mut().take();
+                    if let Some(done) = done {
+                        done(state, text);
+                    }
+                    Ok(PostAction::Remove)
+                };
                 loop {
                     let mut pipe: &std::io::PipeReader = reader;
                     match pipe.read(&mut chunk) {
                         Ok(0) => {
-                            if state.annotations.is_editing(id) {
-                                state.insert_into_edit(&String::from_utf8_lossy(&received));
-                            }
-                            return Ok(PostAction::Remove);
+                            let text = String::from_utf8_lossy(&received).into_owned();
+                            return finish(state, text);
                         }
-                        Ok(n) if received.len() + n > MAX_PASTE => return Ok(PostAction::Remove),
+                        Ok(n) if received.len() + n > MAX_PASTE => {
+                            return finish(state, String::new());
+                        }
                         Ok(n) => received.extend_from_slice(&chunk[..n]),
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {
                             return Ok(PostAction::Continue);
                         }
                         Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                        Err(_) => return Ok(PostAction::Remove),
+                        Err(_) => return finish(state, String::new()),
                     }
                 }
             });
-        if let Err(e) = registered {
-            tracing::warn!("annotations: failed to register the paste reader: {e}");
+        let token = match registered {
+            Ok(token) => token,
+            Err(e) => {
+                tracing::warn!("annotations: failed to register the paste reader: {e}");
+                return false;
+            }
+        };
+        let bounded = self.loop_handle.insert_source(
+            Timer::from_duration(PASTE_WAIT),
+            move |_, _, state: &mut DriftWm| {
+                let done = expired.borrow_mut().take();
+                if let Some(done) = done {
+                    state.loop_handle.remove(token);
+                    done(state, String::new());
+                }
+                TimeoutAction::Drop
+            },
+        );
+        if let Err(e) = bounded {
+            tracing::warn!("annotations: failed to bound the paste reader: {e}");
         }
+        true
     }
 
     pub(crate) fn annotation_edit_rect(&self) -> Option<Rect> {
@@ -518,8 +623,8 @@ impl DriftWm {
             return None;
         }
         let item = self.annotations.item(id)?;
-        let shape = self.annotation_shape(item)?;
-        if TextKind::of(&shape) != TextKind::Markdown {
+        let shape = self.annotations.local_shape(item);
+        if TextKind::of(shape) != TextKind::Markdown {
             return None;
         }
         let rect = self.annotation_rect(item)?;

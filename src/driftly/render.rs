@@ -85,8 +85,6 @@ const OUTLINE_SELECTION: u32 = 0;
 const OUTLINE_CANDIDATE: u32 = 1;
 const OUTLINE_GROUP: u32 = 2;
 const OUTLINE_MARQUEE: u32 = 3;
-const OUTLINE_CHOSEN: u32 = 4;
-const CHOSEN_SHOWN: usize = 7;
 
 type Layout = &'static [(&'static str, usize)];
 
@@ -796,6 +794,26 @@ impl<R: DriftRenderer> Painter<'_, R> {
                 placement,
             );
         }
+        if let Shape::Rect { rect, label, .. } | Shape::Ellipse { rect, label, .. } = shape
+            && (live || !label.is_empty())
+        {
+            let [r, g, b, _] = style.color.0;
+            let center = [rect.x + rect.w / 2.0, rect.y + rect.h / 2.0];
+            title_rect = self.chip(
+                &Chip {
+                    id,
+                    live,
+                    part: PART_LABEL,
+                    text: label,
+                    font_size: style.font_size,
+                    text_color: [r, g, b, 255],
+                    back: LABEL_BACK,
+                    pad: LABEL_PAD,
+                },
+                |width, height| [center[0] - width / 2.0, center[1] - height / 2.0],
+                placement,
+            );
+        }
         let outline = outline::outline(shape)?;
         self.outline(id, PART_STROKE, &outline, style, placement);
         title_rect
@@ -943,7 +961,7 @@ impl<R: DriftRenderer> Painter<'_, R> {
             points: rect.corners().to_vec(),
             closed: true,
         };
-        let key = SELECTION_ID - u64::from(index.min(OUTLINE_CHOSEN + CHOSEN_SHOWN as u32));
+        let key = SELECTION_ID - u64::from(index.min(OUTLINE_MARQUEE));
         self.stroke(
             key,
             PART_OUTLINE,
@@ -1070,6 +1088,33 @@ pub(super) fn push_attached<R: DriftRenderer>(
     annotations.remember(painted);
 }
 
+fn top_chip<R: DriftRenderer>(state: &DriftWm, painter: &mut Painter<R>, output: &Output) {
+    let Some(text) = state.annotation_top_chip(output) else {
+        return;
+    };
+    let text = text.as_ref();
+    let screen = Placement {
+        origin: Point::from((0.0, 0.0)),
+        zoom: 1.0,
+        animation: None,
+    };
+    let width = f64::from(output_logical_size(output).w);
+    painter.chip(
+        &Chip {
+            id: PICK_ID,
+            live: false,
+            part: PART_HINT,
+            text,
+            font_size: 15.0 * state.annotations.ui_scale,
+            text_color: HINT_TEXT,
+            back: HINT_BACK,
+            pad: HINT_PAD,
+        },
+        |chip_width, _| [(width - chip_width) / 2.0, HINT_TOP],
+        &screen,
+    );
+}
+
 fn pick_overlay<R: DriftRenderer>(
     state: &DriftWm,
     painter: &mut Painter<R>,
@@ -1088,22 +1133,6 @@ fn pick_overlay<R: DriftRenderer>(
     let size = output_logical_size(output);
     let (width, height) = (f64::from(size.w), f64::from(size.h));
     let locked = state.annotations.locked;
-    if !locked && !pick.pick.hint.is_empty() {
-        painter.chip(
-            &Chip {
-                id: PICK_ID,
-                live: false,
-                part: PART_HINT,
-                text: &pick.pick.hint,
-                font_size: 15.0 * ui,
-                text_color: HINT_TEXT,
-                back: HINT_BACK,
-                pad: HINT_PAD,
-            },
-            |chip_width, _| [(width - chip_width) / 2.0, HINT_TOP],
-            &screen,
-        );
-    }
     match &pick.pick.mode {
         PickMode::Draw { tool, style, fill } => {
             let shape = pick.press.and_then(|from| {
@@ -1153,17 +1182,7 @@ fn pick_overlay<R: DriftRenderer>(
             ui,
             canvas,
         ),
-        PickMode::Target { .. } | PickMode::Windows => {}
-    }
-    let margin = 4.0 / canvas.zoom;
-    for (index, window) in pick.chosen.iter().enumerate().take(CHOSEN_SHOWN) {
-        painter.outline_rect(
-            OUTLINE_CHOSEN + index as u32,
-            window.rect.inflate(margin, margin),
-            false,
-            ui,
-            canvas,
-        );
+        PickMode::Target { .. } => {}
     }
     let candidate = match &pick.candidate {
         Some(Candidate::Window(window)) => Some(window.rect),
@@ -1175,6 +1194,7 @@ fn pick_overlay<R: DriftRenderer>(
         None => None,
     };
     if let Some(rect) = candidate {
+        let margin = 4.0 / canvas.zoom;
         painter.outline_rect(
             OUTLINE_CANDIDATE,
             rect.inflate(margin, margin),
@@ -1357,15 +1377,17 @@ fn layer_elements<R: DriftRenderer>(
         f64::from(size.h) / zoom,
     );
     let mut cache = std::mem::take(&mut state.annotations.render);
-    let items: Vec<(&Item, Cow<Shape>)> = state
+    let items: Vec<(&Item, &Shape)> = state
         .annotations
         .shown()
         .iter()
         .rev()
         .filter(|item| item.layer == layer && state.annotation_in_view(item, wires, &visible, zoom))
-        .filter_map(|item| Some((item, state.annotation_shape(item)?)))
+        .map(|item| (item, state.annotations.local_shape(item)))
         .collect();
     let picking = layer == Layer::Above && state.annotations.pick.is_some();
+    let noticing = layer == Layer::Above
+        && (state.annotations.notice.is_some() || state.annotations.mode.is_some());
     let pointing = layer == Layer::Above && state.annotations.laser.is_some();
     let group = (layer == Layer::Above)
         .then(|| state.annotation_group_bounds(wires))
@@ -1378,6 +1400,7 @@ fn layer_elements<R: DriftRenderer>(
         .filter(|menu| layer == Layer::Above && menu.output == output.name());
     if items.is_empty()
         && !picking
+        && !noticing
         && !pointing
         && group.is_none()
         && marquee.is_none()
@@ -1429,6 +1452,9 @@ fn layer_elements<R: DriftRenderer>(
             state.annotations.ui_scale,
             &placement,
         );
+    }
+    if picking || noticing {
+        top_chip(state, &mut painter, output);
     }
     if picking {
         pick_overlay(state, &mut painter, output, &placement);

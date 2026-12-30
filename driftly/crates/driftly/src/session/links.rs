@@ -4,7 +4,7 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use driftly_core::markdown::note_link;
-use driftly_core::model::{Id, NoteStyle, Shape};
+use driftly_core::model::{Id, NoteStyle, Point, Shape};
 use driftly_core::protocol::{Request, Response};
 use serde_json::{Value, json};
 
@@ -27,7 +27,7 @@ pub(super) enum Placed {
 enum Then {
     Nothing,
     Reply(Vec<Id>, Responder),
-    Edit(Id, Responder),
+    Edit(Id, Option<Point>, Responder),
     Toggle(Id, usize, usize),
     Run(Wanted, Option<Responder>),
     Link(Id, String, Responder),
@@ -88,7 +88,7 @@ impl Files {
         let (_, id, reply) = self.choosing.take_if(|(open, ..)| *open == token)?;
         match chosen {
             Ok(Some(path)) => return Some((id, path, reply)),
-            Ok(None) => respond(&reply, Ok(json!({ "cancelled": true }))),
+            Ok(None) => respond(&reply, Ok(super::cancelled())),
             Err(error) => respond(&reply, Err(error)),
         }
         None
@@ -323,7 +323,7 @@ impl Session {
         for waiter in std::mem::take(&mut self.files.waiters) {
             match waiter.then {
                 Then::Reply(..) => self.answer(waiter),
-                Then::Edit(_, reply)
+                Then::Edit(_, _, reply)
                 | Then::Link(_, _, reply)
                 | Then::Place(_, Placed::Reply(reply)) => respond(&reply, Err(reason.into())),
                 Then::Run(_, reply) => answer_run(reply.as_ref(), Err(reason.into())),
@@ -418,13 +418,19 @@ impl Session {
         }
     }
 
-    pub(super) fn type_into(&mut self, id: Id) -> Result<(), String> {
-        self.compositor.request(&Request::Edit { id: Some(id) })?;
+    pub(super) fn type_into(&mut self, id: Id, at: Option<Point>) -> Result<(), String> {
+        self.compositor
+            .request(&Request::Edit { id: Some(id), at })?;
         self.typing = Some(id);
         Ok(())
     }
 
-    pub(super) fn begin_edit(&mut self, id: Id, reply: Responder) -> Result<Option<Value>, String> {
+    pub(super) fn begin_edit(
+        &mut self,
+        id: Id,
+        at: Option<Point>,
+        reply: Responder,
+    ) -> Result<Option<Value>, String> {
         let object = self.board.object(id).ok_or("the annotation is gone")?;
         if object.shape.text().is_none() {
             return Err(format!(
@@ -434,11 +440,11 @@ impl Session {
         }
         match object.shape.file().map(str::to_string) {
             Some(path) => {
-                self.wait_for(vec![path], Then::Edit(id, reply), true, Some(EDIT_WAIT));
+                self.wait_for(vec![path], Then::Edit(id, at, reply), true, Some(EDIT_WAIT));
                 Ok(None)
             }
             None => {
-                self.type_into(id)?;
+                self.type_into(id, at)?;
                 Ok(Some(json!({ "id": id })))
             }
         }
@@ -838,10 +844,10 @@ impl Session {
                 respond(&reply, Ok(answer));
                 Ok(())
             }
-            Then::Edit(id, reply) => {
+            Then::Edit(id, at, reply) => {
                 let started = match self.board.object(id) {
                     Some(_) => refuse(&self.files.links, &self.board.objects, id, "edit")
-                        .and_then(|()| self.type_into(id))
+                        .and_then(|()| self.type_into(id, at))
                         .map(|()| json!({ "id": id })),
                     None => Err("the annotation is gone".to_string()),
                 };
@@ -973,7 +979,6 @@ mod tests {
             color: Color([255, 255, 255, 255]),
             width: 4.0,
             placement: Placement::Below,
-            around: Vec::new(),
             anchors: [None, None],
             font: None,
         }

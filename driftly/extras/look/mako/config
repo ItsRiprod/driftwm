@@ -1,0 +1,37 @@
+font=Noto Sans 10
+background-color=#141418ee
+text-color=#d8d8d8
+border-color=#33ccff
+border-size=2
+border-radius=12
+padding=12
+margin=8
+width=420
+height=180
+max-icon-size=72
+icon-location=left
+icon-border-radius=6
+markup=1
+actions=1
+format=<b>%s</b>\n%b
+default-timeout=6000
+layer=overlay
+anchor=top-right
+max-visible=5
+sort=-time
+on-button-left=invoke-default-action
+on-button-right=exec makoctl menu -n "$id" -- rofi -dmenu -i -p Action -theme-str 'window {width: 320px;} listview {lines: 6;}'
+on-button-middle=dismiss-all
+
+[urgency=low]
+border-color=#595959
+
+[urgency=critical]
+border-color=#ff3355
+default-timeout=10
+
+[app-name=Capture]
+border-color=#00ff99
+
+[app-name=Satty]
+border-color=#00ff99

@@ -597,11 +597,9 @@ impl DriftWm {
         window: &StageWindow,
         edges: xdg_toplevel::ResizeEdge,
     ) -> ClusterResizeSnapshot {
-        self.cluster_snapshot_for_resize_with_rects(
-            window,
-            edges,
-            &self.snap_rects_for_layer(window, true),
-        )
+        let mut rects = self.snap_rects_for_layer(window, true);
+        self.tile_cluster_rects(window, &mut rects);
+        self.cluster_snapshot_for_resize_with_rects(window, edges, &rects)
     }
 
     /// [`Self::cluster_snapshot_for_resize`] over a caller-supplied rect list, so

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+lock="Lock"
+suspend="Suspend"
+logout="Log out"
+reboot="Reboot"
+shutdown="⏻  Shut down"
+
+choice=$(printf '%s\n' "$lock" "$suspend" "$logout" "$reboot" "$shutdown" |
+    rofi -dmenu -i -no-custom -p "Power" -mesg "Uptime: $(uptime -p | sed 's/^up //')" \
+        -theme-str 'window {width: 340px;} listview {lines: 5;}')
+
+confirm() {
+    [[ $(printf 'No\nYes\n' | rofi -dmenu -i -no-custom -p "$1?" \
+        -theme-str 'window {width: 300px;} listview {lines: 2;}') == "Yes" ]]
+}
+
+case "$choice" in
+    "$lock") loginctl lock-session ;;
+    "$suspend") systemctl suspend ;;
+    "$logout") confirm "Log out" && driftwm msg action quit ;;
+    "$reboot") confirm "Reboot" && systemctl reboot ;;
+    "$shutdown") confirm "Shut down" && systemctl poweroff ;;
+esac

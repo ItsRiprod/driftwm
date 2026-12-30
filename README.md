@@ -1,3 +1,5 @@
+> **This is driftly**, a fork of driftwm with a whiteboard, frames and a ready desktop. Install, keys and everything driftly adds are in [driftly/README.md](driftly/README.md). The rest of this page is upstream driftwm's.
+
 <h1 align="center"><img alt="driftwm" src="website/logo.svg" width="500"></h1>
 <p align="center">A trackpad-first infinite canvas Wayland compositor.</p>
 <p align="center">
@@ -53,7 +55,7 @@ To update later:
 
 1. pulls (`git pull --ff-only`) when the checkout has no uncommitted changes; otherwise, or when the branch follows no remote branch, it skips the pull and builds the checkout as it is, and a pull that fails is reported and the build goes on,
 2. builds with `cargo build --release --locked` at low priority (`CARGO_BUILD_JOBS=8` in front limits it to 8 cores),
-3. runs `driftly/dev/install`, which copies `driftwm`, `driftly`, the rofi scripts and `config.reference.toml` into `driftly/dist/<stamp>` and points `driftly/dist/current` at it, unless `dist/current` already holds exactly those files; it also installs `~/.config/xdg-desktop-portal/driftly-portals.conf` and `~/.config/systemd/user/driftly-shutdown.target`, and writes a starter `~/.config/driftly/driftly.lua` when there is none,
+3. runs `driftly/dev/install`, which copies `driftwm`, `driftly`, the rofi scripts, `config.reference.toml` and `driftly/extras` (helper scripts, welcome notes, look configs) into `driftly/dist/<stamp>` and points `driftly/dist/current` at it, unless `dist/current` already holds exactly those files; it also installs `~/.config/xdg-desktop-portal/driftly-portals.conf` and `~/.config/systemd/user/driftly-shutdown.target`, and writes a starter `~/.config/driftly/driftly.lua` when there is none,
 4. checks `driftly.lua` with `driftwm --check-config`,
 5. says so when the running session is still on an older build. A new build takes effect at the next login.
 
@@ -63,14 +65,14 @@ To update later:
 
    ```
    base-devel git python seatd libinput libdisplay-info mesa libxkbcommon xdg-desktop-portal
-   xdg-desktop-portal-wlr pipewire wireplumber libnotify rofi rustup
+   xdg-desktop-portal-wlr pipewire wireplumber libnotify rofi foot rustup
    ```
 
 2. runs `driftly/dev/update`,
 3. installs `/usr/share/wayland-sessions/driftly.desktop` when it is missing or out of date,
 4. moves over from the old fork session: removes its old login entry, moves `~/.local/share/driftmark-native` to `~/.local/share/driftly`, deletes the old `driftmark/` build folder, and names old config files it no longer reads.
 
-Optional: `xwayland-satellite` for X11 apps, `hyprpicker` for the color picker key, and a terminal (`Super+Return` runs the first of foot, alacritty, kitty and friends; bind another one in the config). Lua is built in, so no `lua` package is needed.
+Everything else (notifications, the bar, the lock screen, screenshots, X11 apps) is optional and has an install button in the welcome notes ([driftly/README.md](driftly/README.md#starter-config-and-extras)). Lua is built in, so no `lua` package is needed.
 
 Other distributions: install Rust 1.88 or newer, `python3` and the build dependencies under [Other distros](docs/install.md#other-distros), then run `cargo build --release` and `driftly/dev/install`, and install the login entry:
 
@@ -89,7 +91,7 @@ require("driftly.frames")
 dl.bind("SUPER + Return", dl.dsp.exec("ghostty"), { description = "Terminal" })
 ```
 
-`driftly.whiteboard` adds the whiteboard keys (on `mod+alt`) and starts the `driftly` daemon at login. `driftly.frames` adds the frame keys (`mod+1` to `9`, `mod+ctrl` for frames, `mod+ctrl+space` for the menu). The session puts `driftly/dist/current` first on `PATH`, so `driftly` and `driftwm msg` in bindings and scripts run the installed build.
+`driftly.whiteboard` adds the whiteboard keys (`mod+alt+space` for whiteboard mode) and starts the `driftly` daemon at login. `driftly.frames` adds the frame keys (`mod+1` to `9`, `mod+ctrl` for frames, `mod+ctrl+space` for the menu). The session puts `driftly/dist/current` first on `PATH`, so `driftly` and `driftwm msg` in bindings and scripts run the installed build.
 
 Saving `driftly.lua`, or any file it loads, reloads the config. A mistake keeps the previous config and shows the error with its file and line in driftwm's error bar. At login a broken config does not stop the session: driftwm starts on its defaults and shows the error. The config API is in [driftly/README.md](driftly/README.md#configuration).
 

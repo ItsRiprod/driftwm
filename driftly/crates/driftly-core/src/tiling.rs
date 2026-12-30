@@ -4,9 +4,6 @@ use crate::model::{Point, Rect};
 
 const CASCADE: f64 = 32.0;
 const SLACK: f64 = 24.0;
-const EDGE_MARGIN: f64 = 60.0;
-const SPANS: f64 = 0.75;
-const LONG_SIDE: f64 = 0.35;
 const CELL_ASPECT: f64 = 1.6;
 const EPSILON: f64 = 1e-6;
 
@@ -33,6 +30,26 @@ impl Direction {
             Self::Up => [0.0, -1.0],
             Self::Down => [0.0, 1.0],
         }
+    }
+
+    fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+            Self::Up => Self::Down,
+            Self::Down => Self::Up,
+        }
+    }
+
+    fn outward(self) -> f64 {
+        match self {
+            Self::Left | Self::Up => -1.0,
+            Self::Right | Self::Down => 1.0,
+        }
+    }
+
+    fn axis(self) -> usize {
+        usize::from(!self.horizontal())
     }
 }
 
@@ -182,6 +199,16 @@ fn span(rect: &Rect, horizontal: bool) -> (f64, f64) {
     }
 }
 
+fn borders(rect: &Rect, other: &Rect, side: Direction, gap: f64) -> bool {
+    let distance = match side {
+        Direction::Left => rect.x - other.right(),
+        Direction::Right => other.x - rect.right(),
+        Direction::Up => rect.y - other.bottom(),
+        Direction::Down => other.y - rect.bottom(),
+    };
+    (-SLACK..=gap + SLACK).contains(&distance)
+}
+
 fn heirs_on(
     gone: &Rect,
     others: &[(u64, Rect)],
@@ -193,14 +220,8 @@ fn heirs_on(
     let group: Vec<&(u64, Rect)> = others
         .iter()
         .filter(|(_, rect)| {
-            let distance = match side {
-                Direction::Left => gone.x - rect.right(),
-                Direction::Right => rect.x - gone.right(),
-                Direction::Up => gone.y - rect.bottom(),
-                Direction::Down => rect.y - gone.bottom(),
-            };
             let (from, to) = span(rect, horizontal);
-            (-SLACK..=gap + SLACK).contains(&distance) && from >= start - SLACK && to <= end + SLACK
+            borders(gone, rect, side, gap) && from >= start - SLACK && to <= end + SLACK
         })
         .collect();
     let spans: Vec<(f64, f64)> = group
@@ -236,6 +257,293 @@ fn heirs_on(
     )
 }
 
+pub fn neighbor_on(
+    rect: &Rect,
+    others: &[(u64, Rect)],
+    side: Direction,
+    gap: f64,
+) -> Option<(u64, Rect)> {
+    let horizontal = side.horizontal();
+    let (start, end) = span(rect, horizontal);
+    let shared = |other: &Rect| {
+        let (from, to) = span(other, horizontal);
+        to.min(end) - from.max(start)
+    };
+    others
+        .iter()
+        .filter(|(_, other)| borders(rect, other, side, gap) && shared(other) > 0.0)
+        .max_by(|a, b| shared(&a.1).total_cmp(&shared(&b.1)).then(b.0.cmp(&a.0)))
+        .copied()
+}
+
+pub fn tidy(area: &Rect, rects: &[Rect]) -> bool {
+    rects.iter().enumerate().all(|(i, rect)| {
+        inside(area, rect) && rects[i + 1..].iter().all(|other| apart(rect, other, 0.0))
+    })
+}
+
+fn remap_span(
+    (start, end): (f64, f64),
+    (from, to): (f64, f64),
+    (onto, until): (f64, f64),
+    gap: f64,
+) -> (f64, f64) {
+    let scale = (until - onto + gap) / (to - from + gap);
+    let at = |c: f64| onto + (c - from) * scale;
+    (at(start).round(), (at(end + gap) - gap).round())
+}
+
+pub fn remap(rect: &Rect, from: &Rect, to: &Rect, gap: f64) -> Rect {
+    let (x, right) = remap_span(
+        (rect.x, rect.right()),
+        (from.x, from.right()),
+        (to.x, to.right()),
+        gap,
+    );
+    let (y, bottom) = remap_span(
+        (rect.y, rect.bottom()),
+        (from.y, from.bottom()),
+        (to.y, to.bottom()),
+        gap,
+    );
+    Rect::new(x, y, right - x, bottom - y)
+}
+
+pub fn halve_toward(rect: &Rect, gap: f64, side: Direction) -> [Rect; 2] {
+    let [first, second] = halve_along(rect, gap, !side.horizontal());
+    if side.outward() < 0.0 {
+        [second, first]
+    } else {
+        [first, second]
+    }
+}
+
+pub fn nearest_side(rect: &Rect, at: Point) -> Direction {
+    let distance = |side: Direction| (edge(rect, side) - at[side.axis()]).abs();
+    Direction::ALL
+        .into_iter()
+        .min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
+        .unwrap_or(Direction::Right)
+}
+
+pub fn slot_in(
+    area: &Rect,
+    window: &Rect,
+    others: &[(u64, Rect)],
+    side: Direction,
+    partner: Option<u64>,
+    gap: f64,
+) -> (Rect, Vec<(u64, Rect)>) {
+    let whole = Rect::new(
+        area.x.round(),
+        area.y.round(),
+        area.w.floor(),
+        area.h.floor(),
+    );
+    let count = if others.len() == 1 { 2 } else { 3 };
+    let mut cells = stack(&whole, count, gap, !side.horizontal());
+    let slot = if side.outward() < 0.0 {
+        cells.remove(0)
+    } else {
+        cells.remove(count - 1)
+    };
+    let rest = cells[0].union(&cells[cells.len() - 1]);
+    let placed: Vec<Rect> = others.iter().map(|(_, rect)| *rect).collect();
+    if tidy(&rest, &placed) {
+        return (slot, others.to_vec());
+    }
+    let mut laid = others.to_vec();
+    let mut rects: Vec<Rect> = laid.iter().map(|(_, rect)| *rect).collect();
+    rects.push(*window);
+    if tidy(&whole, &rects) {
+        for (id, grown) in heirs(window, others, partner, gap) {
+            if let Some(entry) = laid.iter_mut().find(|(other, _)| *other == id) {
+                entry.1 = grown;
+            }
+        }
+    }
+    let rects: Vec<Rect> = laid.iter().map(|(_, rect)| *rect).collect();
+    if tidy(&whole, &rects) {
+        let mapped = laid
+            .into_iter()
+            .map(|(id, rect)| (id, remap(&rect, &whole, &rest, gap)))
+            .collect();
+        return (slot, mapped);
+    }
+    let columns = columns(&rest, laid.len(), gap);
+    let order = reading_order(laid, columns);
+    (
+        slot,
+        order
+            .into_iter()
+            .zip(grid(&rest, rects.len(), gap))
+            .collect(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tile {
+    pub id: u64,
+    pub rect: Rect,
+    pub min: [f64; 2],
+    pub max: [f64; 2],
+}
+
+fn edge(rect: &Rect, side: Direction) -> f64 {
+    match side {
+        Direction::Left => rect.x,
+        Direction::Right => rect.right(),
+        Direction::Up => rect.y,
+        Direction::Down => rect.bottom(),
+    }
+}
+
+fn move_edge(rect: &mut Rect, side: Direction, by: f64) {
+    match side {
+        Direction::Left => {
+            rect.x += by;
+            rect.w -= by;
+        }
+        Direction::Right => rect.w += by,
+        Direction::Up => {
+            rect.y += by;
+            rect.h -= by;
+        }
+        Direction::Down => rect.h += by,
+    }
+}
+
+fn length(rect: &Rect, axis: usize) -> f64 {
+    if axis == 0 { rect.w } else { rect.h }
+}
+
+fn meets(rect: &Rect, other: &Rect, side: Direction, gap: f64) -> bool {
+    let horizontal = side.horizontal();
+    let (start, end) = span(rect, horizontal);
+    let (from, to) = span(other, horizontal);
+    borders(rect, other, side, gap) && to.min(end) - from.max(start) > 0.0
+}
+
+fn line(rect: &Rect, others: &[Tile], side: Direction, gap: f64) -> (Vec<usize>, Vec<usize>) {
+    let mut near: Vec<usize> = Vec::new();
+    let mut far: Vec<usize> = Vec::new();
+    let mut grown = true;
+    while grown {
+        grown = false;
+        for (i, tile) in others.iter().enumerate() {
+            if near.contains(&i) || far.contains(&i) {
+                continue;
+            }
+            let mut behind = std::iter::once(rect).chain(near.iter().map(|&n| &others[n].rect));
+            if behind.any(|r| meets(r, &tile.rect, side, gap)) {
+                far.push(i);
+                grown = true;
+            } else if far
+                .iter()
+                .any(|&f| meets(&others[f].rect, &tile.rect, side.opposite(), gap))
+            {
+                near.push(i);
+                grown = true;
+            }
+        }
+    }
+    (near, far)
+}
+
+fn room(others: &[Tile], (near, far): &(Vec<usize>, Vec<usize>), side: Direction) -> (f64, f64) {
+    let axis = side.axis();
+    let (mut low, mut high) = (f64::NEG_INFINITY, f64::INFINITY);
+    for &i in near {
+        let size = length(&others[i].rect, axis);
+        low = low.max(others[i].min[axis] - size);
+        high = high.min(others[i].max[axis] - size);
+    }
+    for &i in far {
+        let size = length(&others[i].rect, axis);
+        low = low.max(size - others[i].max[axis]);
+        high = high.min(size - others[i].min[axis]);
+    }
+    (low.min(0.0), high.max(0.0))
+}
+
+pub fn shared_edges(
+    rect: &Rect,
+    others: &[Tile],
+    sides: &[Direction],
+    gap: f64,
+) -> Vec<(u64, Vec<Direction>)> {
+    let mut edges: Vec<(u64, Vec<Direction>)> = Vec::new();
+    for &side in sides {
+        let (near, far) = line(rect, others, side, gap);
+        let moving = near
+            .into_iter()
+            .map(|i| (i, side))
+            .chain(far.into_iter().map(|i| (i, side.opposite())));
+        for (i, moved) in moving {
+            match edges.iter_mut().find(|(id, _)| *id == others[i].id) {
+                Some((_, sides)) => sides.push(moved),
+                None => edges.push((others[i].id, vec![moved])),
+            }
+        }
+    }
+    edges
+}
+
+pub fn resize_shared(
+    start: &Rect,
+    want: &Rect,
+    others: &[Tile],
+    gap: f64,
+) -> (Rect, Vec<(u64, Rect)>) {
+    let growth = |side: Direction| (edge(want, side) - edge(start, side)) * side.outward();
+    let mut got = *start;
+    let mut rects: Vec<Rect> = others.iter().map(|tile| tile.rect).collect();
+    for sides in [
+        [Direction::Left, Direction::Right],
+        [Direction::Up, Direction::Down],
+    ] {
+        let wanted = sides.map(growth);
+        let lines = [0, 1].map(|i| {
+            if wanted[i] == 0.0 {
+                Default::default()
+            } else {
+                line(start, others, sides[i], gap)
+            }
+        });
+        let rooms = [0, 1].map(|i| room(others, &lines[i], sides[i]));
+        let mut given = [0, 1].map(|i| wanted[i].clamp(rooms[i].0, rooms[i].1));
+        if wanted[0] != 0.0 && wanted[1] != 0.0 && wanted[0].signum() == wanted[1].signum() {
+            let mut left = wanted[0] + wanted[1] - given[0] - given[1];
+            for i in [1, 0] {
+                let more = (given[i] + left).clamp(rooms[i].0, rooms[i].1);
+                left -= more - given[i];
+                given[i] = more;
+            }
+        }
+        for (i, side) in sides.into_iter().enumerate() {
+            if given[i] == 0.0 {
+                continue;
+            }
+            let by = given[i] * side.outward();
+            move_edge(&mut got, side, by);
+            let (near, far) = &lines[i];
+            for &n in near {
+                move_edge(&mut rects[n], side, by);
+            }
+            for &f in far {
+                move_edge(&mut rects[f], side.opposite(), by);
+            }
+        }
+    }
+    let moves = others
+        .iter()
+        .zip(rects)
+        .filter(|(tile, rect)| tile.rect != *rect)
+        .map(|(tile, rect)| (tile.id, rect))
+        .collect();
+    (got, moves)
+}
+
 pub fn heirs(
     gone: &Rect,
     others: &[(u64, Rect)],
@@ -250,83 +558,6 @@ pub fn heirs(
             (strangers, group.len())
         })
         .unwrap_or_default()
-}
-
-pub fn shove(
-    area: &Rect,
-    mine: &Rect,
-    others: &[(u64, Rect)],
-    direction: Direction,
-    gap: f64,
-    zoom: f64,
-) -> (Rect, Vec<(u64, Rect)>) {
-    let horizontal = direction.horizontal();
-    let spans = |rect: &Rect| {
-        if horizontal {
-            rect.h >= area.h * SPANS
-        } else {
-            rect.w >= area.w * SPANS
-        }
-    };
-    let long = if horizontal {
-        mine.w >= area.w * LONG_SIDE
-    } else {
-        mine.h >= area.h * LONG_SIDE
-    };
-    let off_edge = match direction {
-        Direction::Left => mine.x - area.x,
-        Direction::Right => area.right() - mine.right(),
-        Direction::Up => mine.y - area.y,
-        Direction::Down => area.bottom() - mine.bottom(),
-    };
-    let settled = off_edge <= EDGE_MARGIN / zoom && spans(mine) && long;
-    let (mine, rows) = if settled {
-        (
-            *mine,
-            horizontal == others.iter().any(|(_, rect)| spans(rect)),
-        )
-    } else {
-        let halves = halve_along(area, gap, !horizontal);
-        let near = matches!(direction, Direction::Left | Direction::Up);
-        (halves[usize::from(!near)], horizontal)
-    };
-    let rest = match direction {
-        Direction::Left => Rect::new(
-            mine.right() + gap,
-            area.y,
-            area.right() - mine.right() - gap,
-            area.h,
-        ),
-        Direction::Right => Rect::new(area.x, area.y, mine.x - gap - area.x, area.h),
-        Direction::Up => Rect::new(
-            area.x,
-            mine.bottom() + gap,
-            area.w,
-            area.bottom() - mine.bottom() - gap,
-        ),
-        Direction::Down => Rect::new(area.x, area.y, area.w, mine.y - gap - area.y),
-    };
-    let mut order: Vec<&(u64, Rect)> = others.iter().collect();
-    order.sort_by(|a, b| {
-        let (ca, cb) = (center(&a.1), center(&b.1));
-        if rows {
-            ca[1].total_cmp(&cb[1]).then(ca[0].total_cmp(&cb[0]))
-        } else {
-            ca[0].total_cmp(&cb[0]).then(ca[1].total_cmp(&cb[1]))
-        }
-    });
-    if rest.w <= 0.0 || rest.h <= 0.0 {
-        return (mine, Vec::new());
-    }
-    let cells = stack(&rest, order.len(), gap, rows);
-    (
-        mine,
-        order
-            .iter()
-            .zip(cells)
-            .map(|((id, _), cell)| (*id, cell))
-            .collect(),
-    )
 }
 
 fn halve_along(area: &Rect, gap: f64, rows: bool) -> [Rect; 2] {
@@ -518,35 +749,226 @@ mod tests {
         );
     }
 
+    fn tile(id: u64, rect: Rect) -> Tile {
+        Tile {
+            id,
+            rect,
+            min: [1.0, 1.0],
+            max: [f64::INFINITY, f64::INFINITY],
+        }
+    }
+
     #[test]
-    fn a_shove_takes_the_half_on_that_side_and_stacks_the_rest() {
-        let area = Rect::new(0.0, 0.0, 1012.0, 612.0);
-        let mine = Rect::new(300.0, 200.0, 300.0, 200.0);
-        let others = [
-            (2, Rect::new(700.0, 400.0, 200.0, 100.0)),
-            (3, Rect::new(100.0, 10.0, 200.0, 100.0)),
-        ];
-        let (placed, rest) = shove(&area, &mine, &others, Direction::Left, 12.0, 1.0);
-        assert_eq!(placed, Rect::new(0.0, 0.0, 500.0, 612.0));
+    fn a_moved_shared_edge_takes_every_window_along_the_line_and_stops_at_the_limits() {
+        let top = Rect::new(0.0, 0.0, 500.0, 300.0);
+        let bottom = tile(2, Rect::new(0.0, 312.0, 500.0, 300.0));
+        let right = tile(3, Rect::new(512.0, 0.0, 500.0, 612.0));
+        let wider = Rect::new(0.0, 0.0, 600.0, 300.0);
+        let (got, moves) = resize_shared(&top, &wider, &[bottom, right], 12.0);
+        assert_eq!(got, wider);
         assert_eq!(
-            rest,
+            moves,
             vec![
-                (3, Rect::new(512.0, 0.0, 500.0, 300.0)),
-                (2, Rect::new(512.0, 312.0, 500.0, 300.0))
+                (2, Rect::new(0.0, 312.0, 600.0, 300.0)),
+                (3, Rect::new(612.0, 0.0, 400.0, 612.0))
             ]
         );
-        let now = [(3, rest[0].1), (2, rest[1].1)];
-        let (again, columns) = shove(&area, &placed, &now, Direction::Left, 12.0, 1.0);
-        assert_eq!(again, placed, "a window already on that side stays");
         assert_eq!(
-            columns,
+            shared_edges(&top, &[bottom, right], &Direction::ALL, 12.0),
             vec![
-                (3, Rect::new(512.0, 0.0, 244.0, 612.0)),
-                (2, Rect::new(768.0, 0.0, 244.0, 612.0))
-            ],
-            "and the rest flips between rows and columns"
+                (2, vec![Direction::Right, Direction::Up]),
+                (3, vec![Direction::Left])
+            ]
         );
-        let (down, _) = shove(&area, &placed, &now, Direction::Down, 12.0, 1.0);
-        assert_eq!(down, Rect::new(0.0, 312.0, 1012.0, 300.0));
+        assert_eq!(
+            shared_edges(&top, &[bottom, right], &[Direction::Right], 12.0),
+            vec![(2, vec![Direction::Right]), (3, vec![Direction::Left])],
+            "only the edges the resize moves"
+        );
+
+        let held = Tile {
+            min: [450.0, 1.0],
+            ..right
+        };
+        let (got, _) = resize_shared(&top, &wider, &[bottom, held], 12.0);
+        assert_eq!(got.w, 550.0, "the neighbor's minimum stops the edge");
+        let (got, moves) = resize_shared(
+            &top,
+            &Rect::new(-50.0, 0.0, 550.0, 300.0),
+            &[bottom, right],
+            12.0,
+        );
+        assert_eq!(
+            got,
+            Rect::new(-50.0, 0.0, 550.0, 300.0),
+            "an edge with no neighbor moves past the frame"
+        );
+        assert!(moves.is_empty());
+        let (got, moves) = resize_shared(
+            &top,
+            &Rect::new(40.0, 0.0, 460.0, 300.0),
+            &[bottom, right],
+            12.0,
+        );
+        assert_eq!(got.x, 40.0, "and inward");
+        assert!(moves.is_empty());
+        let (got, moves) = resize_shared(
+            &top,
+            &Rect::new(0.0, 0.0, 1100.0, 300.0),
+            &[bottom, right],
+            12.0,
+        );
+        assert_eq!(
+            got.w, 999.0,
+            "past the frame a shared edge still stops only at the neighbor's minimum"
+        );
+        assert_eq!(moves[1], (3, Rect::new(1011.0, 0.0, 1.0, 612.0)));
+    }
+
+    #[test]
+    fn a_tidy_layout_lies_inside_the_area_without_overlap() {
+        let area = Rect::new(0.0, 0.0, 1012.0, 612.0);
+        let left = Rect::new(0.0, 0.0, 500.0, 612.0);
+        let right = Rect::new(512.0, 0.0, 500.0, 612.0);
+        assert!(tidy(&area, &[left, right]));
+        assert!(!tidy(&area, &[left, Rect::new(400.0, 0.0, 500.0, 612.0)]));
+        assert!(!tidy(&area, &[Rect::new(600.0, 0.0, 500.0, 612.0)]));
+    }
+
+    #[test]
+    fn a_remap_scales_the_layout_and_keeps_the_gap() {
+        let from = Rect::new(0.0, 0.0, 1012.0, 612.0);
+        let to = Rect::new(100.0, 0.0, 2012.0, 612.0);
+        assert_eq!(
+            remap(&Rect::new(0.0, 0.0, 500.0, 612.0), &from, &to, 12.0),
+            Rect::new(100.0, 0.0, 1000.0, 612.0)
+        );
+        assert_eq!(
+            remap(&Rect::new(512.0, 0.0, 500.0, 612.0), &from, &to, 12.0),
+            Rect::new(1112.0, 0.0, 1000.0, 612.0)
+        );
+    }
+
+    #[test]
+    fn halving_toward_a_side_gives_the_new_half_on_that_side() {
+        let rect = Rect::new(0.0, 0.0, 1012.0, 612.0);
+        let [keep, new] = halve_toward(&rect, 12.0, Direction::Left);
+        assert_eq!(new, Rect::new(0.0, 0.0, 500.0, 612.0));
+        assert_eq!(keep, Rect::new(512.0, 0.0, 500.0, 612.0));
+        let [keep, new] = halve_toward(&rect, 12.0, Direction::Down);
+        assert_eq!(keep, Rect::new(0.0, 0.0, 1012.0, 300.0));
+        assert_eq!(new, Rect::new(0.0, 312.0, 1012.0, 300.0));
+        assert_eq!(nearest_side(&rect, [900.0, 300.0]), Direction::Right);
+        assert_eq!(nearest_side(&rect, [500.0, 20.0]), Direction::Up);
+    }
+
+    #[test]
+    fn a_window_slotted_in_takes_the_side_and_the_others_keep_their_arrangement() {
+        let area = Rect::new(0.0, 0.0, 1012.0, 612.0);
+        let top = Rect::new(0.0, 0.0, 1012.0, 300.0);
+        let bottom = Rect::new(0.0, 312.0, 1012.0, 300.0);
+        assert_eq!(
+            slot_in(&area, &top, &[(2, bottom)], Direction::Left, Some(2), 12.0),
+            (
+                Rect::new(0.0, 0.0, 500.0, 612.0),
+                vec![(2, Rect::new(512.0, 0.0, 500.0, 612.0))]
+            ),
+            "a stacked pair ends side by side"
+        );
+
+        let a = Rect::new(0.0, 0.0, 500.0, 300.0);
+        let c = Rect::new(0.0, 312.0, 500.0, 300.0);
+        let b = Rect::new(512.0, 0.0, 500.0, 612.0);
+        let (slot, laid) = slot_in(&area, &b, &[(1, a), (3, c)], Direction::Up, None, 12.0);
+        assert_eq!(
+            slot,
+            Rect::new(0.0, 0.0, 1012.0, 196.0),
+            "a third with more"
+        );
+        assert_eq!(
+            laid,
+            vec![
+                (1, Rect::new(0.0, 208.0, 1012.0, 196.0)),
+                (3, Rect::new(0.0, 416.0, 1012.0, 196.0))
+            ],
+            "the hole reflows, then the rest is mapped below"
+        );
+
+        let loose = Rect::new(300.0, 200.0, 400.0, 300.0);
+        let left = Rect::new(0.0, 0.0, 500.0, 612.0);
+        let right = Rect::new(512.0, 0.0, 500.0, 612.0);
+        let (slot, laid) = slot_in(
+            &area,
+            &loose,
+            &[(1, left), (2, right)],
+            Direction::Right,
+            None,
+            12.0,
+        );
+        assert_eq!(slot, Rect::new(683.0, 0.0, 329.0, 612.0));
+        assert_eq!(
+            laid,
+            vec![
+                (1, Rect::new(0.0, 0.0, 330.0, 612.0)),
+                (2, Rect::new(342.0, 0.0, 329.0, 612.0))
+            ],
+            "a loose window leaves no hole to reflow"
+        );
+
+        let piled = Rect::new(100.0, 100.0, 500.0, 400.0);
+        let (_, laid) = slot_in(
+            &area,
+            &left,
+            &[(2, right), (3, piled)],
+            Direction::Left,
+            None,
+            12.0,
+        );
+        assert_eq!(
+            laid,
+            vec![
+                (3, Rect::new(341.0, 0.0, 671.0, 300.0)),
+                (2, Rect::new(341.0, 312.0, 671.0, 300.0))
+            ],
+            "windows that overlap are tiled the way frame tile does"
+        );
+
+        let (slot, laid) = slot_in(
+            &area,
+            &loose,
+            &[(1, left), (2, right)],
+            Direction::Right,
+            None,
+            12.0,
+        );
+        let (again, kept) = slot_in(&area, &slot, &laid, Direction::Right, None, 12.0);
+        assert_eq!(
+            (again, kept),
+            (slot, laid),
+            "a second press changes nothing"
+        );
+    }
+
+    #[test]
+    fn the_neighbor_on_a_side_is_the_one_sharing_the_longest_edge() {
+        let window = Rect::new(0.0, 0.0, 500.0, 612.0);
+        let short = Rect::new(512.0, 0.0, 500.0, 200.0);
+        let long = Rect::new(512.0, 212.0, 500.0, 400.0);
+        let others = [(2, short), (3, long)];
+        assert_eq!(
+            neighbor_on(&window, &others, Direction::Right, 12.0),
+            Some((3, long))
+        );
+        assert_eq!(neighbor_on(&window, &others, Direction::Left, 12.0), None);
+        assert_eq!(
+            neighbor_on(&short, &[(1, window), (3, long)], Direction::Down, 12.0),
+            Some((3, long))
+        );
+        let corner = Rect::new(512.0, 624.0, 500.0, 300.0);
+        assert_eq!(
+            neighbor_on(&window, &[(4, corner)], Direction::Right, 12.0),
+            None,
+            "a window touching only a corner is no neighbor"
+        );
     }
 }

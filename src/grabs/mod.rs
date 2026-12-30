@@ -157,6 +157,7 @@ pub use resize_grab::{
     ResizeGrab, ResizeState, SizeConstraints, has_bottom, has_left, has_right, has_top,
     locked_ratio_for,
 };
+pub(crate) use resize_grab::{constrain_to_ratio, finish_client_resize, send_resizing_configure};
 pub use screen_space_click::ScreenSpaceClickGrab;
 pub use touch_gesture_grab::TouchGestureGrab;
 pub(crate) use touch_gesture_grab::edge_from_origin;

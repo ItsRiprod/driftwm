@@ -1,0 +1,81 @@
+* {
+    bg:        #141418d9;
+    bg-alt:    #1f1f26cc;
+    bg-sel:    #33ccff26;
+    fg:        #d8d8d8;
+    fg-dim:    #8a8a96;
+    accent:    #33ccff;
+    accent2:   #00ff99;
+
+    font:             "Noto Sans 12";
+    background-color: transparent;
+    text-color:       @fg;
+    margin:  0;
+    padding: 0;
+    spacing: 0;
+}
+
+window {
+    width:            560px;
+    location:         center;
+    anchor:           center;
+    background-color: @bg;
+    border:           2px;
+    border-color:     @accent;
+    border-radius:    14px;
+}
+
+mainbox {
+    padding:  14px;
+    spacing:  12px;
+    children: [ inputbar, message, listview, mode-switcher ];
+}
+
+inputbar {
+    padding:          10px 14px;
+    spacing:          10px;
+    background-color: @bg-alt;
+    border-radius:    10px;
+    children:         [ prompt, entry ];
+}
+prompt { text-color: @accent; font: "Noto Sans Bold 12"; }
+entry  { placeholder: "Search…"; placeholder-color: @fg-dim; cursor: text; }
+
+listview {
+    lines:         8;
+    columns:       1;
+    fixed-height:  true;
+    scrollbar:     false;
+    spacing:       4px;
+}
+
+element {
+    padding:       8px 12px;
+    spacing:       12px;
+    border-radius: 8px;
+    cursor:        pointer;
+}
+element normal.normal, element alternate.normal { background-color: transparent; }
+element selected.normal {
+    background-color: @bg-sel;
+    text-color:       @accent;
+    border:           0 0 0 3px;
+    border-color:     @accent2;
+}
+element-icon { size: 26px; vertical-align: 0.5; cursor: inherit; }
+element-text { vertical-align: 0.5; text-color: inherit; cursor: inherit; }
+element normal.urgent, element alternate.urgent { text-color: #ff6633; }
+element normal.active, element alternate.active { text-color: @accent2; }
+
+mode-switcher { spacing: 8px; }
+button {
+    padding:          6px;
+    border-radius:    8px;
+    background-color: @bg-alt;
+    text-color:       @fg-dim;
+    cursor:           pointer;
+}
+button selected { background-color: @bg-sel; text-color: @accent; }
+
+message  { padding: 8px; background-color: @bg-alt; border-radius: 8px; }
+textbox  { text-color: @fg; }

@@ -31,6 +31,7 @@ fn rect(id: u64, layer: Layer, x: f64, y: f64) -> Item {
         shape: Shape::Rect {
             rect: Rect::new(x, y, 200.0, 100.0),
             fill: true,
+            label: String::new(),
         },
         style: Style {
             color: Color([255, 214, 10, 255]),
@@ -185,30 +186,6 @@ fn an_item_follows_its_window_and_vanishes_with_it() {
     assert_eq!(f.state().annotation_query()[0].bounds, None);
 }
 
-#[test]
-fn a_frame_around_windows_resolves_to_their_union() {
-    let (mut f, lower, upper) = scene();
-    let mut frame = rect(1, Layer::Below, 0.0, 0.0);
-    frame.shape = Shape::Frame {
-        rect: Rect::new(0.0, 0.0, 10.0, 10.0),
-        title: String::new(),
-        fill: false,
-        around: vec![lower, upper],
-        pad: 20.0,
-        slot: Some(3),
-    };
-    f.state().annotations.set(vec![frame]).unwrap();
-    tick_until_settled(&mut f);
-    let item = f.state().annotations.items[0].clone();
-    let shape = f.state().annotation_shape(&item).unwrap();
-    assert_eq!(shape.bounds(), Rect::new(480.0, 280.0, 640.0, 440.0));
-    assert_eq!(
-        shape.slot(),
-        Some(3),
-        "resolving the rectangle keeps the space number"
-    );
-}
-
 fn view(f: &mut Fixture) -> Response {
     let (server, client) = UnixStream::pair().unwrap();
     serve(&server, Request::View, f.state()).unwrap();
@@ -249,8 +226,12 @@ fn a_pick_needs_a_subscriber_and_ends_when_it_leaves() {
     let pick = || Request::Pick {
         pick: Pick {
             token: 5,
-            mode: PickMode::Windows,
+            mode: PickMode::Target {
+                items: false,
+                windows: true,
+            },
             hint: "choose".into(),
+            tool: String::new(),
         },
     };
     let mut replies = BufReader::new(client.try_clone().unwrap());
@@ -339,6 +320,7 @@ fn a_dropped_end_takes_the_smallest_shape_around_it_then_the_window_then_the_poi
     big.shape = Shape::Rect {
         rect: Rect::new(0.0, 400.0, 600.0, 400.0),
         fill: false,
+        label: String::new(),
     };
     f.state()
         .annotations
@@ -396,7 +378,15 @@ fn editing_item(item: Item) -> (Fixture, UnixStream, BufReader<UnixStream>) {
     let (server, client) = UnixStream::pair().unwrap();
     let mut events = BufReader::new(client);
     serve(&server, Request::Subscribe, f.state()).unwrap();
-    serve(&server, Request::Edit { id: Some(1) }, f.state()).unwrap();
+    serve(
+        &server,
+        Request::Edit {
+            id: Some(1),
+            at: None,
+        },
+        f.state(),
+    )
+    .unwrap();
     let mut line = String::new();
     events.read_line(&mut line).unwrap();
     line.clear();
@@ -406,7 +396,7 @@ fn editing_item(item: Item) -> (Fixture, UnixStream, BufReader<UnixStream>) {
 }
 
 fn press(f: &mut Fixture, modifiers: ModifiersState, sym: Keysym) -> bool {
-    f.state().annotation_key(&modifiers, sym, 0)
+    f.state().annotation_key(&modifiers, sym, None, 0)
 }
 
 fn text_of(f: &mut Fixture) -> String {
@@ -656,6 +646,7 @@ fn present(f: &mut Fixture, runners: &[&str]) {
         scale: 1.0,
         code_theme: CodeTheme::default(),
         runners: runners.iter().map(|lang| lang.to_string()).collect(),
+        keys: Vec::new(),
     };
     assert_eq!(reply(f, ui), Ok(Response::Done));
 }
@@ -710,14 +701,19 @@ fn three_in_a_row() -> Vec<Item> {
     ]
 }
 
+fn mode_on(f: &mut Fixture) {
+    let on = Request::Mode {
+        on: true,
+        pen: "default pen".into(),
+    };
+    assert_eq!(reply(f, on), Ok(Response::Done));
+}
+
 #[test]
-fn a_marquee_selects_only_what_lies_fully_inside_even_when_it_starts_on_an_item() {
+fn in_the_mode_a_drag_on_empty_canvas_selects_only_what_lies_fully_inside() {
     let (mut f, _server, mut events) = board(three_in_a_row());
-    let marquee = [KEY_LEFTMETA, KEY_LEFTALT];
-    for key in marquee {
-        key_press(&mut f, key);
-    }
-    motion(&mut f, Point::from((150.0, 150.0)));
+    mode_on(&mut f);
+    motion(&mut f, Point::from((380.0, 150.0)));
     assert!(
         f.state()
             .annotation_button(BTN_LEFT, ButtonState::Pressed, InputTime::from_millis(0))
@@ -725,7 +721,7 @@ fn a_marquee_selects_only_what_lies_fully_inside_even_when_it_starts_on_an_item(
     motion(&mut f, Point::from((620.0, 320.0)));
     assert_eq!(
         f.state().annotations.marquee,
-        Some(Rect::new(150.0, 150.0, 470.0, 170.0)),
+        Some(Rect::new(380.0, 150.0, 240.0, 170.0)),
         "the live rectangle follows the pointer"
     );
     assert!(f.state().annotations.drag.is_empty(), "nothing is moved");
@@ -734,9 +730,6 @@ fn a_marquee_selects_only_what_lies_fully_inside_even_when_it_starts_on_an_item(
         ButtonState::Released,
         InputTime::from_millis(0)
     ));
-    for key in marquee {
-        key_release(&mut f, key);
-    }
     assert_eq!(f.state().annotations.marquee, None);
     assert_eq!(
         received(&mut events),
@@ -744,16 +737,17 @@ fn a_marquee_selects_only_what_lies_fully_inside_even_when_it_starts_on_an_item(
             ids: vec![2],
             mode: SelectMode::Replace
         }],
-        "the item it started on and the one sticking out are left out"
+        "the one sticking out is left out"
     );
 }
 
 #[test]
-fn shift_makes_the_marquee_add_to_the_selection() {
+fn in_the_mode_shift_makes_the_marquee_add_to_the_selection() {
     let (mut f, _server, mut events) = board(three_in_a_row());
+    mode_on(&mut f);
     drag(
         &mut f,
-        &[KEY_LEFTMETA, KEY_LEFTALT, KEY_LEFTSHIFT],
+        &[KEY_LEFTSHIFT],
         (390.0, 190.0),
         Some((900.0, 310.0)),
     );
@@ -767,10 +761,11 @@ fn shift_makes_the_marquee_add_to_the_selection() {
 }
 
 #[test]
-fn a_marquee_click_toggles_the_item_under_it_and_does_nothing_on_open_canvas() {
+fn in_the_mode_shift_click_toggles_an_item_and_a_plain_click_on_empty_canvas_clears() {
     let (mut f, _server, mut events) = board(three_in_a_row());
+    mode_on(&mut f);
     f.state().annotations.select(vec![2]).unwrap();
-    drag(&mut f, &[KEY_LEFTMETA, KEY_LEFTALT], (150.0, 150.0), None);
+    drag(&mut f, &[KEY_LEFTSHIFT], (150.0, 150.0), None);
     assert_eq!(
         received(&mut events),
         vec![Event::Selected {
@@ -778,8 +773,14 @@ fn a_marquee_click_toggles_the_item_under_it_and_does_nothing_on_open_canvas() {
             mode: SelectMode::Toggle
         }]
     );
-    drag(&mut f, &[KEY_LEFTMETA, KEY_LEFTALT], (50.0, 900.0), None);
-    assert_eq!(received(&mut events), vec![]);
+    drag(&mut f, &[], (50.0, 900.0), None);
+    assert_eq!(
+        received(&mut events),
+        vec![Event::Selected {
+            ids: vec![],
+            mode: SelectMode::Replace
+        }]
+    );
     assert_eq!(
         f.state().annotations.selected,
         vec![2],
@@ -788,9 +789,10 @@ fn a_marquee_click_toggles_the_item_under_it_and_does_nothing_on_open_canvas() {
 }
 
 #[test]
-fn other_modifiers_and_a_lock_leave_the_press_alone() {
+fn the_old_mod_alt_marquee_is_gone_and_a_lock_leaves_the_press_alone() {
     let (mut f, _server, mut events) = board(three_in_a_row());
     motion(&mut f, Point::from((50.0, 900.0)));
+    key_press(&mut f, KEY_LEFTMETA);
     key_press(&mut f, KEY_LEFTALT);
     assert!(!f.state().annotation_button(
         BTN_LEFT,
@@ -798,9 +800,14 @@ fn other_modifiers_and_a_lock_leave_the_press_alone() {
         InputTime::from_millis(0)
     ));
     key_release(&mut f, KEY_LEFTALT);
+    key_release(&mut f, KEY_LEFTMETA);
+    assert!(
+        !f.state()
+            .annotation_button(BTN_LEFT, ButtonState::Pressed, InputTime::from_millis(0)),
+        "outside the mode a plain press on empty canvas pans as before"
+    );
+    mode_on(&mut f);
     f.state().annotations.locked = true;
-    key_press(&mut f, KEY_LEFTMETA);
-    key_press(&mut f, KEY_LEFTALT);
     assert!(!f.state().annotation_button(
         BTN_LEFT,
         ButtonState::Pressed,
@@ -930,6 +937,7 @@ fn dragging_a_member_moves_the_whole_selection_in_one_change_and_arrows_follow()
                     moved(&items[4], 100.0, 50.0),
                 ],
                 revision: 2,
+                carried: None,
             }
         ]
     );
@@ -949,6 +957,7 @@ fn dragging_a_member_moves_the_whole_selection_in_one_change_and_arrows_follow()
         Some(&Event::Changed {
             changes: vec![moved(&items[2], 0.0, 50.0)],
             revision: 3,
+            carried: None,
         }),
         "an item outside the selection moves alone"
     );
@@ -1055,8 +1064,6 @@ fn a_numbered_frame_wears_its_number_on_a_badge() {
             rect: Rect::new(400.0, 400.0, 600.0, 300.0),
             title: "Docs".into(),
             fill: false,
-            around: Vec::new(),
-            pad: 0.0,
             slot,
         };
         item
@@ -1156,6 +1163,7 @@ fn outlined(id: u64, x: f64, y: f64) -> Item {
     item.shape = Shape::Rect {
         rect: Rect::new(x, y, 200.0, 100.0),
         fill: false,
+        label: String::new(),
     };
     item
 }
@@ -1271,8 +1279,6 @@ fn a_frame_below_the_view_is_drawn_while_its_title_reaches_in() {
             rect: Rect::new(400.0, y, 600.0, 300.0),
             title: "Docs".into(),
             fill: false,
-            around: Vec::new(),
-            pad: 0.0,
             slot: None,
         };
         item
@@ -1353,6 +1359,7 @@ fn a_code_block_repaints_its_panel_in_the_theme_the_daemon_sends() {
         scale: 1.0,
         code_theme: CodeTheme::SolarizedLight,
         runners: Vec::new(),
+        keys: Vec::new(),
     };
     assert_eq!(reply(&mut f, light), Ok(Response::Done));
     let second = probe(&render(&mut f));
@@ -1637,6 +1644,7 @@ fn the_place_pick_returns_the_corner_under_the_pointer_and_escape_cancels() {
                 size: [400.0, 200.0],
             },
             hint: "place it".into(),
+            tool: String::new(),
         },
     };
     motion(&mut f, Point::from((1000.0, 600.0)));
@@ -1680,6 +1688,7 @@ fn the_place_pick_returns_the_corner_under_the_pointer_and_escape_cancels() {
             token: 4,
             mode: PickMode::Place { size: [0.0, 200.0] },
             hint: String::new(),
+            tool: String::new(),
         },
     };
     assert!(reply(&mut f, flat).is_err());
@@ -2255,6 +2264,7 @@ fn menu_rows() -> Vec<MenuRow> {
         MenuRow::Action {
             id: 5,
             label: "Delete".into(),
+            key: String::new(),
         },
     ]
 }
@@ -2336,7 +2346,13 @@ fn a_right_click_on_open_canvas_or_with_a_modifier_passes_through() {
 fn a_right_click_while_typing_or_locked_opens_nothing() {
     let (mut f, _server, mut events) = menu_board();
     assert_eq!(
-        reply(&mut f, Request::Edit { id: Some(2) }),
+        reply(
+            &mut f,
+            Request::Edit {
+                id: Some(2),
+                at: None,
+            }
+        ),
         Ok(Response::Done)
     );
     let on_note = Point::from((605.0, 605.0));
@@ -2379,10 +2395,12 @@ fn a_menu_needs_a_subscriber_and_refuses_bad_rows() {
         MenuRow::Action {
             id: 1,
             label: "Duplicate".into(),
+            key: String::new(),
         },
         MenuRow::Action {
             id: 1,
             label: "Delete".into(),
+            key: String::new(),
         },
     ];
     let unnamed = vec![MenuRow::Choices {
@@ -2396,6 +2414,7 @@ fn a_menu_needs_a_subscriber_and_refuses_bad_rows() {
     let long = vec![MenuRow::Action {
         id: 0,
         label: "x".repeat(65),
+        key: String::new(),
     }];
     for rows in [Vec::new(), twice, unnamed, crowded, long] {
         assert!(open_menu(&mut f, around, rows).is_err());
@@ -2527,8 +2546,12 @@ fn a_new_selection_a_lock_a_pick_or_typing_closes_the_menu() {
     let pick = Request::Pick {
         pick: Pick {
             token: 3,
-            mode: PickMode::Windows,
+            mode: PickMode::Target {
+                items: false,
+                windows: true,
+            },
             hint: String::new(),
+            tool: String::new(),
         },
     };
     assert_eq!(reply(&mut f, pick), Ok(Response::Done));
@@ -2537,7 +2560,13 @@ fn a_new_selection_a_lock_a_pick_or_typing_closes_the_menu() {
     opened(&mut f);
     assert!(f.state().annotations.pick.is_none(), "a menu ends a pick");
     assert_eq!(
-        reply(&mut f, Request::Edit { id: Some(2) }),
+        reply(
+            &mut f,
+            Request::Edit {
+                id: Some(2),
+                at: None,
+            }
+        ),
         Ok(Response::Done)
     );
     assert!(closed(&mut f));
@@ -2580,6 +2609,7 @@ fn the_menu_grows_with_the_ui_scale() {
         scale: 2.0,
         code_theme: CodeTheme::default(),
         runners: Vec::new(),
+        keys: Vec::new(),
     };
     assert_eq!(reply(&mut f, ui), Ok(Response::Done));
     opened(&mut f);
@@ -2746,7 +2776,15 @@ fn a_capped_note_is_cut_at_its_cap_even_while_typed_in() {
         from_cut < 170.0,
         "the arrow leaves from the cut edge: {from_cut}"
     );
-    serve(&server, Request::Edit { id: Some(1) }, f.state()).unwrap();
+    serve(
+        &server,
+        Request::Edit {
+            id: Some(1),
+            at: None,
+        },
+        f.state(),
+    )
+    .unwrap();
     assert!(f.state().annotations.is_editing(1));
     assert_eq!(bounds_of(&mut f, 0), cut);
     assert_eq!(leaves(&mut f), from_cut);
@@ -3035,7 +3073,10 @@ fn double_clicking_a_note_handle_returns_it_to_auto_and_double_clicking_text_sti
     assert!(click(&mut f, (130.0, 110.0)));
     assert!(click(&mut f, (130.0, 110.0)));
     assert!(
-        received(&mut events).contains(&Event::EditWanted { id: 1 }),
+        received(&mut events).contains(&Event::EditWanted {
+            id: 1,
+            at: Some([130.0, 110.0])
+        }),
         "a double click on the text asks the daemon to start typing"
     );
     assert!(f.state().annotations.editing.is_none());
@@ -3145,12 +3186,21 @@ fn double_clicking_a_note_asks_the_daemon_and_typing_starts_only_when_it_answers
         [
             Event::Clicked { id: 1 },
             Event::Clicked { id: 1 },
-            Event::EditWanted { id: 1 },
+            Event::EditWanted {
+                id: 1,
+                at: Some([130.0, 110.0])
+            },
         ]
     );
     assert!(f.state().annotations.editing.is_none());
     assert_eq!(
-        reply(&mut f, Request::Edit { id: Some(1) }),
+        reply(
+            &mut f,
+            Request::Edit {
+                id: Some(1),
+                at: None,
+            }
+        ),
         Ok(Response::Done)
     );
     assert!(f.state().annotations.is_editing(1));
@@ -3159,6 +3209,82 @@ fn double_clicking_a_note_asks_the_daemon_and_typing_starts_only_when_it_answers
             .iter()
             .all(|event| !matches!(event, Event::Changed { .. })),
         "the double click moved nothing"
+    );
+}
+
+#[test]
+fn typing_starts_at_the_character_the_double_click_landed_on() {
+    fonts();
+    let (mut f, _server, mut events) = board(vec![note(1, PARAGRAPH)]);
+    assert!(click(&mut f, (130.0, 110.0)));
+    assert!(click(&mut f, (130.0, 110.0)));
+    let at = received(&mut events)
+        .into_iter()
+        .find_map(|event| match event {
+            Event::EditWanted { at, .. } => at,
+            _ => None,
+        })
+        .expect("the double click sends where it landed");
+    assert_eq!(
+        reply(
+            &mut f,
+            Request::Edit {
+                id: Some(1),
+                at: Some(at)
+            }
+        ),
+        Ok(Response::Done)
+    );
+    let cursor = f.state().annotation_typing().unwrap().cursor;
+    assert!(
+        cursor > 0 && cursor < "alpha bravo".len(),
+        "the cursor sits in the first words, not at the end: {cursor}"
+    );
+    assert!(press(&mut f, ModifiersState::default(), Keysym::X));
+    let typed = f.state().annotation_typing().unwrap().text;
+    assert_eq!(typed.find('X'), Some(cursor));
+}
+
+#[test]
+fn ctrl_z_undoes_typing_a_word_at_a_time_and_ctrl_shift_z_redoes_it() {
+    let (mut f, _server, _events) = editing("ab");
+    let plain = ModifiersState::default();
+    let ctrl = ModifiersState {
+        ctrl: true,
+        ..plain
+    };
+    let ctrl_shift = ModifiersState {
+        shift: true,
+        ..ctrl
+    };
+    for sym in [Keysym::space, Keysym::c, Keysym::d, Keysym::BackSpace] {
+        assert!(press(&mut f, plain, sym));
+    }
+    let typed = |f: &mut Fixture| f.state().annotation_typing().unwrap().text;
+    assert_eq!(typed(&mut f), "ab c");
+    assert!(press(&mut f, ctrl, Keysym::z));
+    assert_eq!(typed(&mut f), "ab cd", "the backspace comes back first");
+    assert!(press(&mut f, ctrl, Keysym::z));
+    assert_eq!(typed(&mut f), "ab ", "the typed word goes in one step");
+    assert!(press(&mut f, ctrl, Keysym::z));
+    assert_eq!(typed(&mut f), "ab");
+    assert!(press(&mut f, ctrl, Keysym::z));
+    assert_eq!(
+        typed(&mut f),
+        "ab",
+        "nothing older than the start of typing"
+    );
+    assert!(press(&mut f, ctrl_shift, Keysym::Z));
+    assert_eq!(typed(&mut f), "ab ");
+    assert!(press(&mut f, ctrl_shift, Keysym::Z));
+    assert_eq!(typed(&mut f), "ab cd");
+    assert!(press(&mut f, plain, Keysym::e));
+    assert!(press(&mut f, ctrl_shift, Keysym::Z));
+    assert_eq!(typed(&mut f), "ab cde", "new typing drops what was undone");
+    assert_eq!(
+        text_of(&mut f),
+        "ab",
+        "the item keeps its text until typing ends"
     );
 }
 
@@ -3319,7 +3445,13 @@ fn releasing_a_click_on_a_note_link_asks_the_daemon_to_open_it_and_a_drag_does_n
     assert!(click(&mut f, plain));
     assert_eq!(
         received(&mut events),
-        [Event::Clicked { id: 1 }, Event::EditWanted { id: 1 }]
+        [
+            Event::Clicked { id: 1 },
+            Event::EditWanted {
+                id: 1,
+                at: Some([plain.0, plain.1])
+            }
+        ]
     );
     drag(&mut f, &[], link, Some((link.0 + 200.0, link.1 + 80.0)));
     let seen = received(&mut events);
@@ -3343,4 +3475,702 @@ fn a_link_to_something_other_than_a_markdown_file_is_an_ordinary_click() {
     let link = glyph_on(&mut f, 5..8).expect("the link label is drawn");
     assert!(click(&mut f, link));
     assert_eq!(received(&mut events), [Event::Clicked { id: 1 }]);
+}
+
+const KEY_ESC: u32 = 1;
+const KEY_N: u32 = 49;
+const KEY_SLASH: u32 = 53;
+const KEY_Q: u32 = 16;
+
+fn mode_keys(f: &mut Fixture, keys: &[&str]) {
+    let ui = Request::Ui {
+        scale: 1.0,
+        code_theme: CodeTheme::default(),
+        runners: Vec::new(),
+        keys: keys.iter().map(|key| key.to_string()).collect(),
+    };
+    assert_eq!(reply(f, ui), Ok(Response::Done));
+}
+
+fn tap(f: &mut Fixture, held: &[u32], key: u32) {
+    for modifier in held {
+        key_press(f, *modifier);
+    }
+    key_press(f, key);
+    key_release(f, key);
+    for modifier in held.iter().rev() {
+        key_release(f, *modifier);
+    }
+}
+
+fn client_keys(f: &mut Fixture, client: super::client::ClientId) -> Vec<u32> {
+    f.roundtrip(client);
+    f.client(client)
+        .drain_keyboard_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            super::client::KeyboardEvent::Key { key, state: 1 } => Some(key),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn in_the_mode_plain_keys_reach_the_daemon_and_never_the_focused_window() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let client = f.add_client();
+    map_window(&mut f, client, "term", (400, 300));
+    let (_server, mut events) = subscribed(&mut f);
+    mode_keys(&mut f, &["n", "Shift+n", "?"]);
+    tap(&mut f, &[], KEY_N);
+    assert_eq!(
+        client_keys(&mut f, client),
+        [KEY_N],
+        "outside the mode the window types"
+    );
+    mode_on(&mut f);
+    tap(&mut f, &[], KEY_N);
+    tap(&mut f, &[KEY_LEFTSHIFT], KEY_N);
+    tap(&mut f, &[KEY_LEFTSHIFT], KEY_SLASH);
+    tap(&mut f, &[], KEY_Q);
+    assert_eq!(
+        received(&mut events),
+        [
+            Event::ModeKey { key: "n".into() },
+            Event::ModeKey {
+                key: "Shift+n".into()
+            },
+            Event::ModeKey { key: "?".into() },
+        ],
+        "an unbound key is swallowed"
+    );
+    assert_eq!(
+        client_keys(&mut f, client),
+        [KEY_LEFTSHIFT, KEY_LEFTSHIFT],
+        "only the modifiers reach the window"
+    );
+    tap(&mut f, &[], KEY_ESC);
+    assert_eq!(received(&mut events), [Event::ModeEnded]);
+    assert!(f.state().annotations.mode.is_none());
+    tap(&mut f, &[], KEY_N);
+    assert_eq!(client_keys(&mut f, client), [KEY_N]);
+}
+
+#[test]
+fn escape_in_the_mode_cancels_the_pick_then_clears_the_selection_then_ends_the_mode() {
+    let (mut f, _server, mut events) = board(three_in_a_row());
+    mode_on(&mut f);
+    let pick = Request::Pick {
+        pick: Pick {
+            token: 2,
+            mode: PickMode::Draw {
+                tool: driftly_core::tools::Tool::Rect,
+                style: Style {
+                    color: Color([255, 214, 10, 255]),
+                    width: 4.0,
+                    font_size: 16.0,
+                },
+                fill: false,
+            },
+            hint: "drag".into(),
+            tool: "Box".into(),
+        },
+    };
+    assert_eq!(reply(&mut f, pick), Ok(Response::Done));
+    f.state().annotations.select(vec![2]).unwrap();
+    let plain = ModifiersState::default();
+    assert!(press(&mut f, plain, Keysym::Escape));
+    assert!(f.state().annotations.pick.is_none());
+    assert!(f.state().annotations.mode.is_some());
+    assert!(press(&mut f, plain, Keysym::Escape));
+    assert!(f.state().annotations.mode.is_some());
+    assert!(
+        f.state().annotations.selected.is_empty(),
+        "the selection clears before the daemon answers"
+    );
+    assert!(press(&mut f, plain, Keysym::Escape));
+    assert!(f.state().annotations.mode.is_none());
+    assert!(
+        !press(&mut f, plain, Keysym::Escape),
+        "outside the mode Escape is the app's"
+    );
+    assert_eq!(
+        received(&mut events),
+        [
+            Event::PickCancelled { token: 2 },
+            Event::Selected {
+                ids: vec![],
+                mode: SelectMode::Replace
+            },
+            Event::ModeEnded,
+        ]
+    );
+}
+
+#[test]
+fn keys_with_super_pass_and_turning_the_mode_off_drops_the_armed_tool() {
+    let (mut f, _server, mut events) = board(Vec::new());
+    mode_keys(&mut f, &["n"]);
+    mode_on(&mut f);
+    let logo = ModifiersState {
+        logo: true,
+        ..ModifiersState::default()
+    };
+    assert!(!press(&mut f, logo, Keysym::n));
+    let pick = Request::Pick {
+        pick: Pick {
+            token: 4,
+            mode: PickMode::Target {
+                items: false,
+                windows: true,
+            },
+            hint: String::new(),
+            tool: "Frame".into(),
+        },
+    };
+    assert_eq!(reply(&mut f, pick), Ok(Response::Done));
+    let off = Request::Mode {
+        on: false,
+        pen: String::new(),
+    };
+    assert_eq!(reply(&mut f, off), Ok(Response::Done));
+    assert!(f.state().annotations.pick.is_none());
+    assert_eq!(received(&mut events), [Event::PickCancelled { token: 4 }]);
+}
+
+#[test]
+fn the_mode_needs_a_daemon_and_ends_when_it_leaves() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let on = Request::Mode {
+        on: true,
+        pen: String::new(),
+    };
+    assert!(reply(&mut f, on).is_err());
+    let (server, _events) = subscribed(&mut f);
+    mode_on(&mut f);
+    f.state().annotation_client_gone(server.as_raw_fd());
+    assert!(f.state().annotations.mode.is_none());
+}
+
+#[test]
+fn the_mode_ends_with_its_chip_when_any_subscriber_leaves_or_stops_reading() {
+    let (mut f, server, _first) = board(Vec::new());
+    let (_other, mut others) = subscribed(&mut f);
+    mode_keys(&mut f, &["n"]);
+    mode_on(&mut f);
+    let output = f.state().active_output().unwrap();
+    f.state().active_outputs.insert(output);
+    f.state().redraws_needed.clear();
+    f.state().annotation_client_gone(server.as_raw_fd());
+    assert!(f.state().annotations.mode.is_none());
+    assert!(
+        !f.state().redraws_needed.is_empty(),
+        "the chip goes on the next frame"
+    );
+    assert_eq!(received(&mut others), [Event::ModeEnded]);
+
+    let (mut f, _server, first) = board(Vec::new());
+    let (_other, mut others) = subscribed(&mut f);
+    mode_keys(&mut f, &["n"]);
+    mode_on(&mut f);
+    drop(first);
+    let output = f.state().active_output().unwrap();
+    f.state().active_outputs.insert(output);
+    f.state().redraws_needed.clear();
+    assert!(press(&mut f, ModifiersState::default(), Keysym::n));
+    assert!(f.state().annotations.mode.is_none());
+    assert!(!f.state().redraws_needed.is_empty());
+    assert_eq!(
+        received(&mut others),
+        [Event::ModeKey { key: "n".into() }, Event::ModeEnded]
+    );
+}
+
+#[test]
+fn the_mode_chip_shows_on_every_output() {
+    let (mut f, _server, _events) = board(Vec::new());
+    let second = f.add_output(2, (1920, 1080));
+    mode_on(&mut f);
+    let first = f
+        .state()
+        .active_output()
+        .filter(|output| *output != second)
+        .expect("the first output is active");
+    for output in [&first, &second] {
+        assert_eq!(
+            f.state().annotation_top_chip(output).as_deref(),
+            Some("Whiteboard  ·  default pen"),
+            "{}",
+            output.name()
+        );
+    }
+}
+
+#[test]
+fn the_mode_ends_when_a_window_opens() {
+    let (mut f, _server, mut events) = board(Vec::new());
+    mode_on(&mut f);
+    window(&mut f, "fresh", (0, 0));
+    assert!(f.state().annotations.mode.is_none());
+    assert_eq!(received(&mut events), [Event::ModeEnded]);
+}
+
+#[test]
+fn a_mode_key_table_with_an_unknown_key_is_refused_whole() {
+    let (mut f, _server, _events) = board(Vec::new());
+    mode_keys(&mut f, &["n"]);
+    let ui = Request::Ui {
+        scale: 2.0,
+        code_theme: CodeTheme::default(),
+        runners: Vec::new(),
+        keys: vec!["b".into(), "Ctrl+Nope".into()],
+    };
+    let error = reply(&mut f, ui).unwrap_err();
+    assert!(error.contains("Ctrl+Nope"), "{error}");
+    assert_eq!(f.state().annotations.ui_scale, 1.0);
+    assert_eq!(f.state().annotations.keys.len(), 1);
+    let ui = Request::Ui {
+        scale: 1.0,
+        code_theme: CodeTheme::default(),
+        runners: Vec::new(),
+        keys: vec!["Super+x".into()],
+    };
+    assert!(reply(&mut f, ui).is_err());
+}
+
+#[test]
+fn shifted_symbols_and_shifted_keys_both_find_their_mode_key() {
+    use crate::driftly::annotations::mode::{lookup, parse};
+    let specs: Vec<String> = [
+        "?",
+        "Shift+minus",
+        "Ctrl+1",
+        "Shift+n",
+        "n",
+        "b",
+        "+",
+        "Ctrl++",
+        "slash",
+        "Ctrl+c",
+        "Ctrl+v",
+    ]
+    .iter()
+    .map(|spec| spec.to_string())
+    .collect();
+    let keys = parse(&specs).unwrap();
+    let shift = ModifiersState {
+        shift: true,
+        ..ModifiersState::default()
+    };
+    let ctrl = ModifiersState {
+        ctrl: true,
+        ..ModifiersState::default()
+    };
+    let found = |modifiers: &ModifiersState, sym, raw| lookup(&keys, modifiers, sym, raw);
+    assert_eq!(
+        found(&shift, Keysym::question, Some(Keysym::slash)),
+        Some("?")
+    );
+    assert_eq!(
+        found(&shift, Keysym::underscore, Some(Keysym::minus)),
+        Some("Shift+minus")
+    );
+    assert_eq!(found(&ctrl, Keysym::_1, Some(Keysym::_1)), Some("Ctrl+1"));
+    assert_eq!(found(&shift, Keysym::N, Some(Keysym::n)), Some("Shift+n"));
+    assert_eq!(
+        found(&ModifiersState::default(), Keysym::n, Some(Keysym::n)),
+        Some("n")
+    );
+    assert_eq!(found(&shift, Keysym::exclam, Some(Keysym::_1)), None);
+    assert_eq!(
+        found(&shift, Keysym::B, Some(Keysym::b)),
+        None,
+        "shift and a letter is not the plain letter"
+    );
+    assert_eq!(found(&shift, Keysym::plus, Some(Keysym::equal)), Some("+"));
+    assert_eq!(
+        found(&ctrl, Keysym::plus, Some(Keysym::plus)),
+        Some("Ctrl++")
+    );
+    assert_eq!(
+        found(
+            &ModifiersState::default(),
+            Keysym::slash,
+            Some(Keysym::slash)
+        ),
+        Some("slash"),
+        "slash and question mark share a key and each finds its own"
+    );
+    assert_eq!(found(&ctrl, Keysym::c, Some(Keysym::c)), Some("Ctrl+c"));
+    assert_eq!(found(&ctrl, Keysym::v, Some(Keysym::v)), Some("Ctrl+v"));
+}
+
+#[test]
+fn the_mode_chip_names_the_tool_the_pen_and_the_flags() {
+    let (mut f, _server, _events) = board(Vec::new());
+    assert_eq!(f.state().annotation_mode_chip(), None);
+    let on = Request::Mode {
+        on: true,
+        pen: "pen yellow m".into(),
+    };
+    assert_eq!(reply(&mut f, on), Ok(Response::Done));
+    assert_eq!(
+        f.state().annotation_mode_chip().as_deref(),
+        Some("Whiteboard  ·  pen yellow m")
+    );
+    let pick = Request::Pick {
+        pick: Pick {
+            token: 1,
+            mode: PickMode::Target {
+                items: false,
+                windows: true,
+            },
+            hint: "click".into(),
+            tool: "Frame".into(),
+        },
+    };
+    assert_eq!(reply(&mut f, pick), Ok(Response::Done));
+    f.state().annotations.locked = true;
+    f.state().annotations.hidden = true;
+    assert_eq!(
+        f.state().annotation_mode_chip().as_deref(),
+        Some("Whiteboard  ·  Frame  ·  pen yellow m  ·  locked  ·  hidden")
+    );
+}
+
+#[test]
+fn a_click_on_a_window_with_the_frame_tool_picks_that_window() {
+    let (mut f, _server, mut events) = board(Vec::new());
+    let (_, id) = window(&mut f, "framed", (600, 300));
+    received(&mut events);
+    let pick = Request::Pick {
+        pick: Pick {
+            token: 6,
+            mode: PickMode::Draw {
+                tool: driftly_core::tools::Tool::Frame,
+                style: Style {
+                    color: Color([142, 142, 147, 255]),
+                    width: 2.0,
+                    font_size: 16.0,
+                },
+                fill: false,
+            },
+            hint: String::new(),
+            tool: "Frame".into(),
+        },
+    };
+    assert_eq!(reply(&mut f, pick), Ok(Response::Done));
+    let rect = f.state().annotation_window_ref(id).unwrap().rect;
+    let center = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+    motion(&mut f, Point::from(center));
+    f.state()
+        .annotation_button(BTN_LEFT, ButtonState::Pressed, InputTime::from_millis(0));
+    f.state()
+        .annotation_button(BTN_LEFT, ButtonState::Released, InputTime::from_millis(0));
+    let seen = received(&mut events);
+    assert!(
+        matches!(
+            &seen[..],
+            [Event::Picked { token: 6, picked: driftly_core::protocol::Picked::Window { window } }] if window.id == id
+        ),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn ctrl_return_runs_the_block_the_cursor_is_in_and_elsewhere_ends_typing() {
+    let (mut f, _server, mut events) = editing("```sh run\necho a\n```\nafter");
+    events.get_ref().set_nonblocking(true).unwrap();
+    let plain = ModifiersState::default();
+    let ctrl = ModifiersState {
+        ctrl: true,
+        ..ModifiersState::default()
+    };
+    press(&mut f, plain, Keysym::Up);
+    press(&mut f, plain, Keysym::Up);
+    assert!(press(&mut f, ctrl, Keysym::Return));
+    assert!(f.state().annotations.editing.is_some(), "typing goes on");
+    assert_eq!(
+        received(&mut events),
+        [Event::RunWanted { id: 1, block: 0 }]
+    );
+    press(&mut f, plain, Keysym::Down);
+    press(&mut f, plain, Keysym::Down);
+    assert!(press(&mut f, ctrl, Keysym::Return));
+    assert!(f.state().annotations.editing.is_none());
+}
+
+#[test]
+fn an_action_row_shows_its_mode_key_on_the_right() {
+    let (mut f, _server, _events) = menu_board();
+    let rows = vec![
+        MenuRow::Action {
+            id: 0,
+            label: "Duplicate".into(),
+            key: "d".into(),
+        },
+        MenuRow::Action {
+            id: 1,
+            label: "Link to file...".into(),
+            key: String::new(),
+        },
+    ];
+    let around = Rect::new(100.0, 100.0, 200.0, 100.0);
+    assert_eq!(open_menu(&mut f, around, rows), Ok(Response::Done));
+    let menu = f.state().annotations.menu.as_ref().unwrap();
+    let label = menu
+        .texts
+        .iter()
+        .find(|text| text.text == "Duplicate")
+        .unwrap();
+    let key = menu.texts.iter().find(|text| text.text == "d").unwrap();
+    let cell = &menu.cells[0].rect;
+    assert!(
+        key.at[0] > label.at[0] + 60.0,
+        "{:?} {:?}",
+        key.at,
+        label.at
+    );
+    assert!(key.at[0] < cell.right() && key.at[1] == label.at[1]);
+    assert_eq!(menu.texts.len(), 3);
+}
+
+fn framed_item(id: u64, rect: Rect, fill: bool) -> Item {
+    let mut item = super::annotations::rect(id, Layer::Below, rect.x, rect.y);
+    item.shape = Shape::Frame {
+        rect,
+        title: "work".into(),
+        fill,
+        slot: None,
+    };
+    item
+}
+
+const FRAMED: Rect = Rect {
+    x: 0.0,
+    y: 400.0,
+    w: 600.0,
+    h: 400.0,
+};
+const FRAMED_TAB: Rect = Rect {
+    x: 0.0,
+    y: 370.0,
+    w: 120.0,
+    h: 26.0,
+};
+
+#[test]
+fn an_arrow_end_inside_a_frame_is_a_free_point_and_attaches_only_on_its_edge_or_tab() {
+    let (mut f, left, _) = side_by_side();
+    f.state()
+        .annotations
+        .set(vec![framed_item(1, FRAMED, false)])
+        .unwrap();
+    f.state().annotations.label_rects.insert(1, FRAMED_TAB);
+    let mut drop = |x: f64, y: f64| {
+        f.state()
+            .anchor_under(Point::<f64, Logical>::from((x, y)), u64::MAX)
+    };
+    assert_eq!(drop(300.0, 600.0), Anchor::Point([300.0, 600.0]));
+    assert_eq!(drop(1.0, 600.0), Anchor::Item(1), "on its edge");
+    assert_eq!(drop(60.0, 383.0), Anchor::Item(1), "on its title tab");
+    assert_eq!(drop(200.0, 150.0), Anchor::Window(left));
+}
+
+#[test]
+fn a_filled_frame_takes_the_pointer_only_on_its_edge_and_tab() {
+    let (mut f, _server, mut events) = board(vec![framed_item(1, FRAMED, true)]);
+    f.state().annotations.label_rects.insert(1, FRAMED_TAB);
+    assert_eq!(
+        under(&mut f, 300.0, 600.0),
+        None,
+        "the inside is not the frame"
+    );
+    assert_eq!(under(&mut f, 1.0, 600.0), Some(1));
+    assert_eq!(under(&mut f, 60.0, 383.0), Some(1));
+    motion(&mut f, Point::from((300.0, 600.0)));
+    assert!(
+        !f.state()
+            .annotation_button(BTN_LEFT, ButtonState::Pressed, InputTime::from_millis(0)),
+        "a press inside reaches what is under it"
+    );
+    assert_eq!(received(&mut events), vec![]);
+}
+
+#[test]
+fn the_cursor_shows_what_a_press_would_do() {
+    fonts();
+    let mut items = three_in_a_row();
+    items.push(note(4, "hello"));
+    let (mut f, _server, _events) = board(items);
+    let icon = |f: &mut Fixture, at: (f64, f64)| {
+        motion(f, Point::from(at));
+        f.state().update_decoration_cursor(Point::from(at));
+        f.state().cursor.cursor_status.clone()
+    };
+    let named = smithay::input::pointer::CursorImageStatus::Named;
+    use smithay::input::pointer::CursorIcon;
+    assert_eq!(icon(&mut f, (450.0, 250.0)), named(CursorIcon::Grab));
+    assert_eq!(
+        icon(&mut f, (50.0, 900.0)),
+        smithay::input::pointer::CursorImageStatus::default_named()
+    );
+    assert!(!f.state().cursor.decoration_cursor, "the latch is let go");
+    f.state().annotations.select(vec![2]).unwrap();
+    assert_eq!(icon(&mut f, (600.0, 300.0)), named(CursorIcon::Crosshair));
+    assert_eq!(
+        reply(
+            &mut f,
+            Request::Edit {
+                id: Some(4),
+                at: None
+            }
+        ),
+        Ok(Response::Done)
+    );
+    assert_eq!(icon(&mut f, (110.0, 110.0)), named(CursorIcon::Text));
+    f.state().annotations.locked = true;
+    f.state().finish_annotation_edit();
+    assert_eq!(
+        icon(&mut f, (450.0, 250.0)),
+        smithay::input::pointer::CursorImageStatus::default_named(),
+        "locked annotations take no press"
+    );
+}
+
+#[test]
+fn a_new_pick_for_the_armed_tool_keeps_the_stroke_being_drawn() {
+    let (mut f, _server, mut events) = board(Vec::new());
+    let pick = |token: u64, width: f64| Request::Pick {
+        pick: Pick {
+            token,
+            mode: PickMode::Draw {
+                tool: driftly_core::tools::Tool::Rect,
+                style: Style {
+                    color: Color([255, 214, 10, 255]),
+                    width,
+                    font_size: 16.0,
+                },
+                fill: false,
+            },
+            hint: "drag".into(),
+            tool: "Box".into(),
+        },
+    };
+    motion(&mut f, Point::from((100.0, 100.0)));
+    assert_eq!(reply(&mut f, pick(2, 4.0)), Ok(Response::Done));
+    assert!(
+        f.state()
+            .annotation_button(BTN_LEFT, ButtonState::Pressed, InputTime::from_millis(0))
+    );
+    motion(&mut f, Point::from((200.0, 160.0)));
+    assert_eq!(reply(&mut f, pick(3, 9.0)), Ok(Response::Done));
+    let armed = f.state().annotations.pick.as_ref().unwrap();
+    assert_eq!(armed.pick.token, 3);
+    assert_eq!(armed.press, Some([100.0, 100.0]), "the drag goes on");
+    assert_eq!(received(&mut events), [Event::PickCancelled { token: 2 }]);
+    motion(&mut f, Point::from((300.0, 200.0)));
+    assert!(f.state().annotation_button(
+        BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(0)
+    ));
+    assert!(matches!(
+        &received(&mut events)[..],
+        [Event::Picked { token: 3, .. }]
+    ));
+}
+
+#[test]
+fn a_box_takes_a_label_typed_after_a_double_click() {
+    fonts();
+    let (mut f, _server, mut events) = board(three_in_a_row());
+    assert!(click(&mut f, (450.0, 250.0)));
+    assert!(click(&mut f, (450.0, 250.0)));
+    assert!(
+        received(&mut events)
+            .iter()
+            .any(|event| matches!(event, Event::EditWanted { id: 2, .. })),
+        "a double click on a box asks to type its label"
+    );
+    let edit = Request::Edit {
+        id: Some(2),
+        at: None,
+    };
+    assert_eq!(reply(&mut f, edit), Ok(Response::Done));
+    for sym in [Keysym::d, Keysym::b] {
+        assert!(press(&mut f, ModifiersState::default(), sym));
+    }
+    f.state().finish_annotation_edit();
+    assert!(
+        received(&mut events).iter().any(|event| matches!(
+            event,
+            Event::Edited { id: 2, text, .. } if text == "db"
+        )),
+        "the label goes to the daemon like a title"
+    );
+}
+
+#[test]
+fn paste_text_sends_the_clipboard_and_the_pointer_and_a_copy_tells_the_daemon() {
+    let (mut f, _server, mut events) = editing("ab");
+    events.get_ref().set_nonblocking(true).unwrap();
+    let ctrl = ModifiersState {
+        ctrl: true,
+        ..ModifiersState::default()
+    };
+    assert!(press(&mut f, ctrl, Keysym::a));
+    assert!(press(&mut f, ctrl, Keysym::c));
+    f.state().finish_annotation_edit();
+    assert!(
+        received(&mut events).contains(&Event::ClipboardChanged),
+        "text copied out of a note is newer clipboard text"
+    );
+    motion(&mut f, Point::from((300.0, 700.0)));
+    assert_eq!(reply(&mut f, Request::PasteText), Ok(Response::Done));
+    assert_eq!(
+        received(&mut events),
+        vec![Event::ClipboardText {
+            text: "ab".into(),
+            at: [300.0, 700.0],
+            window: None,
+        }]
+    );
+}
+
+#[test]
+fn paste_text_with_nothing_on_the_clipboard_is_refused() {
+    let (mut f, _server, _events) = board(Vec::new());
+    assert_eq!(
+        reply(&mut f, Request::PasteText),
+        Err("the clipboard holds no text".into())
+    );
+}
+
+#[test]
+fn the_double_click_that_starts_typing_does_not_also_drag() {
+    let (mut f, _server, mut events) = board(three_in_a_row());
+    assert!(click(&mut f, (450.0, 250.0)));
+    motion(&mut f, Point::from((450.0, 250.0)));
+    assert!(
+        f.state()
+            .annotation_button(BTN_LEFT, ButtonState::Pressed, InputTime::from_millis(0))
+    );
+    motion(&mut f, Point::from((520.0, 320.0)));
+    f.state()
+        .annotation_button(BTN_LEFT, ButtonState::Released, InputTime::from_millis(0));
+    let seen = received(&mut events);
+    assert!(
+        seen.iter()
+            .any(|event| matches!(event, Event::EditWanted { id: 2, .. })),
+        "{seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, Event::Changed { .. })),
+        "{seen:?}"
+    );
 }

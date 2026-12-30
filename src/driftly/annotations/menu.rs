@@ -69,6 +69,7 @@ struct Entry {
 struct Measured {
     title: Option<Sized>,
     cells: Vec<Entry>,
+    hint: Option<Sized>,
 }
 
 fn check(menu: &Menu) -> Result<(), String> {
@@ -98,8 +99,13 @@ fn check(menu: &Menu) -> Result<(), String> {
     let mut ids = Vec::new();
     for row in &menu.rows {
         match row {
-            MenuRow::Action { id, label: text } => {
+            MenuRow::Action {
+                id,
+                label: text,
+                key,
+            } => {
                 label(text, false)?;
+                label(key, true)?;
                 ids.push(*id);
             }
             MenuRow::Choices {
@@ -144,7 +150,7 @@ fn measure(
     };
     rows.iter()
         .map(|row| match row {
-            MenuRow::Action { id, label } => Some(Measured {
+            MenuRow::Action { id, label, key } => Some(Measured {
                 title: None,
                 cells: vec![Entry {
                     id: *id,
@@ -152,6 +158,10 @@ fn measure(
                     swatch: None,
                     current: false,
                 }],
+                hint: match key.is_empty() {
+                    true => None,
+                    false => Some(sized(key, TITLE)?),
+                },
             }),
             MenuRow::Choices { label, choices } => Some(Measured {
                 title: Some(sized(label, TITLE)?),
@@ -170,6 +180,7 @@ fn measure(
                         })
                     })
                     .collect::<Option<_>>()?,
+                hint: None,
             }),
         })
         .collect()
@@ -209,9 +220,10 @@ fn layout(
         .map(|row| {
             let cells: f64 = row.cells.iter().map(|cell| cell_width(&cell.text)).sum();
             let gaps = gap * row.cells.len().saturating_sub(1) as f64;
+            let hint = row.hint.as_ref().map_or(0.0, |hint| title_gap + hint.width);
             match row.title {
                 Some(_) => titles + cells + gaps,
-                None => cells,
+                None => cells + hint,
             }
         })
         .fold(0.0, f64::max);
@@ -239,6 +251,10 @@ fn layout(
         if let Some(title) = measured.title {
             place_text(title, x + chip_pad[0], y, TITLE);
             x += titles;
+        }
+        if let Some(hint) = measured.hint {
+            let right = pad + inner - chip_pad[0] - hint.width;
+            place_text(hint, right, y, TITLE);
         }
         for entry in measured.cells {
             let width = if action {

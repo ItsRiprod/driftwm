@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use driftly_core::model::{Color, MAX_NOTE, MIN_NOTE, Route};
-use driftly_core::protocol::CodeTheme;
+use driftly_core::model::{Color, MAX_NOTE, MIN_NOTE, Point, Route};
+use driftly_core::protocol::{CodeTheme, split_mode_key};
 use serde::Deserialize;
 use serde_json::Value;
+
+use crate::command::{Bound, Command};
 
 const PALETTE: [(&str, &str); 10] = [
     ("white", "#ffffff"),
@@ -20,6 +22,78 @@ const PALETTE: [(&str, &str); 10] = [
 ];
 const WIDTHS: [(&str, f64); 4] = [("s", 2.0), ("m", 4.0), ("l", 6.0), ("xl", 10.0)];
 const SIZES: [(&str, f64); 4] = [("s", 14.0), ("m", 18.0), ("l", 24.0), ("xl", 32.0)];
+const KEYS: [(&str, &str, &str); 50] = [
+    ("n", "note", "Note at the pointer, start typing"),
+    ("Shift+n", "note --sticky", "Sticky note at the pointer"),
+    ("b", "mark rect", "Box (drag)"),
+    ("o", "mark ellipse", "Ellipse (drag)"),
+    ("u", "mark underline", "Underline (drag)"),
+    ("m", "mark freehand", "Highlighter pen"),
+    ("f", "mark frame", "Frame: drag one out, or click a window"),
+    ("a", "arrow", "Arrow (drag or click start, then end)"),
+    ("e", "arrow --route elbow", "Right-angle arrow"),
+    ("r", "arrow --route curve", "Curved arrow"),
+    ("s", "select", "Select an annotation by clicking it"),
+    ("space", "actions", "Actions menu for the selection"),
+    ("t", "edit", "Type into the selected note, title or label"),
+    ("Return", "run", "Run the selected note's code block"),
+    ("d", "dup", "Duplicate the selection"),
+    ("Ctrl+c", "copy", "Copy the selection"),
+    (
+        "Ctrl+v",
+        "paste",
+        "Paste at the pointer: the copy, or newer clipboard text as a note",
+    ),
+    ("slash", "menu notes", "Find a note by its first line"),
+    ("Delete", "rm selected", "Delete the selection"),
+    ("BackSpace", "rm", "Delete an annotation by clicking it"),
+    ("Shift+Delete", "clear", "Delete everything on the board"),
+    ("minus", "set --dashed", "Dash the selected arrow"),
+    (
+        "Shift+minus",
+        "set --solid",
+        "Solid line for the selected arrow",
+    ),
+    ("g", "set --fill", "Fill the selection"),
+    ("Shift+g", "set --no-fill", "Unfill the selection"),
+    (
+        "Page_Up",
+        "set --layer above",
+        "Selection above all windows",
+    ),
+    ("Page_Down", "set --layer below", "Selection below windows"),
+    (
+        "k",
+        "set --layer attached",
+        "Attach the selection to a window",
+    ),
+    ("1", "pen --color white", "Pen color white"),
+    ("2", "pen --color yellow", "Pen color yellow"),
+    ("3", "pen --color orange", "Pen color orange"),
+    ("4", "pen --color red", "Pen color red"),
+    ("5", "pen --color pink", "Pen color pink"),
+    ("6", "pen --color purple", "Pen color purple"),
+    ("7", "pen --color blue", "Pen color blue"),
+    ("8", "pen --color teal", "Pen color teal"),
+    ("9", "pen --color green", "Pen color green"),
+    ("0", "pen --reset", "Pen back to defaults"),
+    ("Ctrl+1", "pen --width s", "Pen width small"),
+    ("Ctrl+2", "pen --width m", "Pen width medium"),
+    ("Ctrl+3", "pen --width l", "Pen width large"),
+    ("Ctrl+4", "pen --width xl", "Pen width extra large"),
+    ("z", "undo", "Undo"),
+    ("Shift+z", "redo", "Redo"),
+    ("p", "laser", "Laser pointer on or off"),
+    ("l", "toggle lock", "Annotations ignore the mouse, or not"),
+    ("h", "toggle hide", "Hide or show every annotation"),
+    ("Home", "fit", "Move the view to the whole board"),
+    (
+        "Shift+Home",
+        "fit selected",
+        "Move the view to the selection",
+    ),
+    ("?", "menu mode", "The keys of whiteboard mode"),
+];
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[cfg_attr(test, derive(serde::Serialize))]
@@ -87,6 +161,7 @@ struct File {
     terminal: Terminal,
     runners: BTreeMap<String, Vec<String>>,
     output_dir: String,
+    keys: BTreeMap<String, String>,
 }
 
 impl Default for File {
@@ -101,8 +176,16 @@ impl Default for File {
             terminal: Terminal::default(),
             runners: BTreeMap::new(),
             output_dir: String::new(),
+            keys: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModeKey {
+    pub command: String,
+    pub description: String,
+    pub bound: Bound,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -116,6 +199,18 @@ pub struct Config {
     pub terminal: Option<Terminal>,
     pub runners: BTreeMap<String, Vec<String>>,
     pub output_dir: PathBuf,
+    pub keys: BTreeMap<String, ModeKey>,
+    pub home: Point,
+}
+
+fn home(setting: Option<&Value>) -> Point {
+    let axis = |index: usize| {
+        setting
+            .and_then(|home| home.get(index))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+    };
+    [axis(0), -axis(1)]
 }
 
 fn file_note_extent(value: f64) -> Option<f64> {
@@ -137,6 +232,65 @@ fn output_dir(dir: &str) -> Result<PathBuf, String> {
     crate::paths::expand(dir)
         .map(PathBuf::from)
         .map_err(|e| format!("output_dir: {e}"))
+}
+
+fn canonical(spec: &str) -> Result<String, String> {
+    let (held, key) = split_mode_key(spec.trim());
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(format!("'{spec}' names no key"));
+    }
+    let modifiers = held.split('+').map(str::trim).filter(|_| !held.is_empty());
+    let (mut ctrl, mut alt, mut shift) = (false, false, false);
+    for modifier in modifiers {
+        match modifier.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" => alt = true,
+            "shift" => shift = true,
+            "super" | "logo" | "mod" => {
+                return Err(format!(
+                    "'{spec}': a key with Super is not a mode key; it works as always"
+                ));
+            }
+            other => return Err(format!("'{spec}': unknown modifier {other}")),
+        }
+    }
+    let key = match key.chars().count() {
+        1 => key.to_lowercase(),
+        _ => key.to_string(),
+    };
+    let held = [(ctrl, "Ctrl+"), (alt, "Alt+"), (shift, "Shift+")];
+    let prefix: String = held
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, name)| *name)
+        .collect();
+    Ok(format!("{prefix}{key}"))
+}
+
+fn mode_keys(chosen: &BTreeMap<String, String>) -> Result<BTreeMap<String, ModeKey>, String> {
+    let mut keys = BTreeMap::new();
+    let defaults = KEYS.iter().copied();
+    let chosen = chosen
+        .iter()
+        .map(|(spec, command)| (spec.as_str(), command.as_str(), command.as_str()));
+    for (spec, command, description) in defaults.chain(chosen) {
+        let spec = canonical(spec).map_err(|e| format!("keys: {e}"))?;
+        if command.trim().is_empty() {
+            keys.remove(&spec);
+            continue;
+        }
+        let bound = crate::bound(command).map_err(|e| format!("keys.{spec}: {e}"))?;
+        keys.insert(
+            spec,
+            ModeKey {
+                command: command.trim().to_string(),
+                description: description.to_string(),
+                bound,
+            },
+        );
+    }
+    Ok(keys)
 }
 
 impl Config {
@@ -199,6 +353,8 @@ impl Config {
             terminal: (!terminal.cmd.is_empty()).then_some(terminal),
             runners,
             output_dir: output_dir(&file.output_dir)?,
+            keys: mode_keys(&file.keys)?,
+            home: [0.0, 0.0],
         };
         config
             .color(&config.defaults.mark)
@@ -251,11 +407,22 @@ impl Config {
         match driftly_config::load(&driftly_config::default_path()) {
             Err(driftly_config::Error::Missing) => Ok(Self::builtin()),
             Err(driftly_config::Error::Invalid { message, .. }) => Err(message),
-            Ok(loaded) => Self::parse(loaded.whiteboard()).map_err(|e| {
-                let site = loaded.site_of("whiteboard").unwrap_or("config");
-                format!("{site}: whiteboard.{e}")
-            }),
+            Ok(loaded) => {
+                let mut config = Self::parse(loaded.whiteboard()).map_err(|e| {
+                    let site = loaded.site_of("whiteboard").unwrap_or("config");
+                    format!("{site}: whiteboard.{e}")
+                })?;
+                config.home = home(loaded.setting("navigation.home"));
+                Ok(config)
+            }
         }
+    }
+
+    pub fn key_for(&self, command: &Command) -> Option<&str> {
+        self.keys
+            .iter()
+            .find(|(_, key)| key.bound == Bound::Command(command.clone()))
+            .map(|(spec, _)| spec.as_str())
     }
 
     pub fn file_note_fit(&self) -> (Option<f64>, Option<f64>) {
@@ -329,7 +496,14 @@ mod tests {
     const TYPES_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../types/whiteboard.lua");
     const REGENERATE: &str = "UPDATE_LUA_TYPES=1 cargo test lua_types_are_up_to_date";
     const BOGUS: &str = "zz_probe";
-    const DOCS: [(&str, &str); 27] = [
+
+    #[test]
+    fn home_is_read_with_y_up_and_defaults_to_the_origin() {
+        assert_eq!(home(Some(&json!([300, 120]))), [300.0, -120.0]);
+        assert_eq!(home(None), [0.0, -0.0]);
+        assert_eq!(Config::builtin().home, [0.0, 0.0]);
+    }
+    const DOCS: [(&str, &str); 28] = [
         ("code_theme", "Colors fenced code blocks, panel included"),
         (
             "defaults",
@@ -393,6 +567,10 @@ mod tests {
             "Arguments after cmd that make the terminal run a command, like -e",
         ),
         ("widths", "Stroke width names to 0.5 to 64"),
+        (
+            "keys",
+            "Whiteboard mode keys to driftly commands, like [\"Shift+d\"] = \"dup\"; adds to or overrides the built-in keys, an empty command removes one; modifiers are Ctrl, Alt and Shift",
+        ),
     ];
 
     #[test]
@@ -542,6 +720,7 @@ mod tests {
             (json!(8.0), "number"),
             (json!("#000000"), "string"),
             (json!(["x"]), "string[]"),
+            (json!("undo"), "string"),
         ]
         .into_iter()
         .find(|(sample, _)| Config::parse(at(path, json!({ BOGUS: sample }))).is_ok())
@@ -706,5 +885,41 @@ mod tests {
                 .unwrap_err()
                 .contains("scale")
         );
+    }
+    #[test]
+    fn mode_keys_start_from_the_built_in_table_and_a_config_overrides_or_removes_one() {
+        let builtin = Config::builtin();
+        assert_eq!(builtin.keys.len(), KEYS.len());
+        assert_eq!(builtin.keys["Shift+n"].command, "note --sticky");
+        assert_eq!(
+            builtin.keys["?"].bound,
+            Bound::Program(vec!["menu".into(), "mode".into()])
+        );
+        assert_eq!(
+            builtin.key_for(&Command::Duplicate {
+                target: crate::command::Target::Selected
+            }),
+            Some("d")
+        );
+        let config = Config::parse(json!({
+            "keys": { "shift+D": "dup", "d": "", "x": "rm selected", "control+alt+1": "pen --color red", "+": "fit", "ctrl++": "fit selected" },
+        }))
+        .unwrap();
+        assert!(!config.keys.contains_key("d"));
+        assert_eq!(config.keys["Shift+d"].command, "dup");
+        assert_eq!(config.keys["Shift+d"].description, "dup");
+        assert_eq!(config.keys["Ctrl+Alt+1"].command, "pen --color red");
+        assert_eq!(config.keys["+"].command, "fit");
+        assert_eq!(config.keys["Ctrl++"].command, "fit selected");
+        assert_eq!(config.keys.len(), KEYS.len() + 4);
+        for bad in [
+            json!({ "keys": { "super+x": "undo" } }),
+            json!({ "keys": { "hyper+x": "undo" } }),
+            json!({ "keys": { "x": "no-such-command" } }),
+            json!({ "keys": { "x": "daemon" } }),
+            json!({ "keys": { "shift+": "undo" } }),
+        ] {
+            assert!(Config::parse(bad.clone()).is_err(), "{bad}");
+        }
     }
 }

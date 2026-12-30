@@ -207,6 +207,7 @@ impl DriftWm {
         }
 
         self.with_output_state(|os| os.momentum.stop());
+        self.driftly_report_missing(action);
         match action {
             Action::Exec(cmd) => self.exec_command(cmd),
             Action::ExecTerminal => self.exec_command(&detect_terminal(&self.config.child_env)),

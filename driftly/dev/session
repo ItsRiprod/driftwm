@@ -1,17 +1,33 @@
 #!/bin/sh
 if [ -z "$_DRIFTLY_WRAPPER" ]; then
     export _DRIFTLY_WRAPPER=1
-    exec "$SHELL" -l -c "$0 $@"
+    exec /bin/sh -l -c 'exec "$0" "$@"' "$0" "$@"
 fi
 
 root=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
-bin=$(readlink -f "$root/dist/current")
+. "$root/dev/lib.sh"
+dist=$root/dist
+bin=$(readlink -f "$dist/current") || bin=$dist/current
+message=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/driftly/session-message
 
 if systemctl --user -q is-active driftwm.service driftly.service; then
     echo "A driftwm or driftly session is already running." >&2
     exit 1
 fi
-[ -x "$bin/driftwm" ] || { echo "$bin/driftwm is not installed; run dev/install" >&2; exit 1; }
+
+rm -f "$message"
+if ! starts "$bin"; then
+    broken=${bin##*/}
+    bin=$(previous_build "$dist" "$broken") || {
+        echo "$dist/$broken/driftwm cannot start and no older build in $dist can; run dev/update" >&2
+        exit 1
+    }
+    mkdir -p "${message%/*}"
+    echo "Build $broken could not start (missing, or a system library changed?), so driftly started ${bin##*/}. Run driftly/dev/update to rebuild." >"$message"
+fi
+
+PATH=$bin:$bin/extras/bin:$HOME/.local/bin:$PATH
+export PATH
 
 systemctl --user reset-failed
 systemctl --user import-environment
@@ -24,7 +40,7 @@ systemd-run --user --wait --collect --quiet --unit=driftly \
     -p Wants=graphical-session-pre.target -p After=graphical-session-pre.target \
     -p Wants=xdg-desktop-autostart.target -p Before=xdg-desktop-autostart.target \
     -p UnsetEnvironment="WAYLAND_DISPLAY DISPLAY WAYLAND_SOCKET" \
-    -E PATH="$bin:$PATH" \
+    -E PATH="$PATH" \
     "$bin/driftwm" --backend udev
 
 systemctl --user start --job-mode=replace-irreversibly driftly-shutdown.target

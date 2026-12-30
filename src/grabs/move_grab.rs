@@ -82,6 +82,7 @@ pub struct MoveGrab {
     /// reassigning to whichever output the cursor is on — no snap, no cluster,
     /// no edge-pan (pinned windows ignore the camera).
     pinned_grab_offset: Option<Point<f64, Logical>>,
+    pointer_at: Option<Point<f64, Logical>>,
 }
 
 impl MoveGrab {
@@ -105,6 +106,7 @@ impl MoveGrab {
             cluster_members: to_cluster_members(cluster_members),
             last_mapped_loc: None,
             pinned_grab_offset: None,
+            pointer_at: None,
         }
     }
 
@@ -227,6 +229,7 @@ impl PointerGrab<DriftWm> for MoveGrab {
         _focus: Option<(<DriftWm as SeatHandler>::PointerFocus, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
+        self.pointer_at = Some(event.location);
         // A fullscreen output renders only its fullscreen window — everything
         // else on it is culled — so a window dragged there would just vanish.
         // Freeze the drag while the cursor is over one; the cross-output branch
@@ -355,9 +358,12 @@ impl MoveGrab {
     fn finish(&self, data: &mut DriftWm) {
         if let Some(element) = self.target.resolve(&data.stage) {
             data.cache_moved_snap_rect(&element);
+            let dropped = self.pointer_at.filter(|_| self.cluster_members.is_empty());
+            data.tile_moved(&element, self.initial_window_location, dropped);
         }
-        for (member, _) in self.resolved_members(data) {
+        for (member, offset) in self.resolved_members(data) {
             data.cache_moved_snap_rect(&member);
+            data.tile_moved(&member, self.initial_window_location.moved_by(offset), None);
         }
         // Armed at grab install (guarding relaunch adoption and animation
         // starts); balance it here.

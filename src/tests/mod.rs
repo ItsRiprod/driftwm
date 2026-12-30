@@ -143,6 +143,8 @@ mod resize_ipc;
 mod resize_parity;
 mod restore_relaunch;
 mod rounding_pins;
+#[path = "../driftly/tests/safety.rs"]
+mod safety;
 mod screenshot_write;
 mod scroll_liftoff;
 mod send_to_output;

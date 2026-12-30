@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use driftly_core::model::{Id, Rect};
+use driftly_core::protocol::Carried;
 
 use crate::board::Object;
 
@@ -18,6 +19,7 @@ pub struct Placeholder {
 struct Step {
     objects: Vec<Arc<Object>>,
     placeholders: Vec<Placeholder>,
+    carried: Option<Carried>,
 }
 
 fn shared(objects: &[Object], like: &[Arc<Object>]) -> Vec<Arc<Object>> {
@@ -56,6 +58,7 @@ impl History {
         self.undo.push(Step {
             objects,
             placeholders: Vec::new(),
+            carried: None,
         });
         if self.undo.len() > DEPTH {
             self.undo.remove(0);
@@ -67,6 +70,21 @@ impl History {
         if let Some(step) = self.undo.last_mut() {
             step.placeholders = placeholders;
         }
+    }
+
+    pub fn carried(&mut self, carried: Carried) {
+        if let Some(step) = self.undo.last_mut() {
+            step.carried = Some(carried);
+        }
+    }
+
+    pub fn next_carry(&self, redo: bool) -> Option<Carried> {
+        let steps = if redo { &self.redo } else { &self.undo };
+        let carried = steps.last()?.carried.as_ref()?;
+        Some(match redo {
+            true => carried.clone(),
+            false => carried.reversed(),
+        })
     }
 
     pub fn forget(&mut self) {
@@ -131,6 +149,7 @@ impl History {
         self.redo.push(Step {
             objects: shared(current, &step.objects),
             placeholders,
+            carried: step.carried,
         });
         Ok((owned(step.objects), dismissed))
     }
@@ -173,6 +192,7 @@ impl History {
         self.undo.push(Step {
             objects: shared(current, &step.objects),
             placeholders: created,
+            carried: step.carried,
         });
         Ok(Redone {
             objects: owned(step.objects),
@@ -184,6 +204,8 @@ impl History {
 
 #[cfg(test)]
 mod tests {
+    use driftly_core::protocol::CarriedWindow;
+
     use super::*;
     use crate::board::{Binding, Placement};
     use driftly_core::model::{Color, Shape};
@@ -194,6 +216,7 @@ mod tests {
             shape: Shape::Rect {
                 rect: Rect::new(0.0, 0.0, 20.0, 20.0),
                 fill: false,
+                label: String::new(),
             },
             color: Color([255, 214, 10, 255]),
             width: 4.0,
@@ -207,7 +230,6 @@ mod tests {
                 }),
                 None => Placement::Below,
             },
-            around: Vec::new(),
             anchors: [None, None],
             font: None,
         }
@@ -331,6 +353,44 @@ mod tests {
     }
 
     #[test]
+    fn a_carried_step_moves_its_windows_back_on_undo_and_forward_on_redo() {
+        let mut history = History::default();
+        history.record(&[mark(1, None)]);
+        history.carried(Carried {
+            windows: vec![CarriedWindow {
+                id: 7,
+                at: [100.0, 100.0],
+            }],
+            by: [30.0, -10.0],
+        });
+        let moved = vec![mark(1, None)];
+        let back = history.next_carry(false).unwrap();
+        assert_eq!(
+            (back.windows, back.by),
+            (
+                vec![CarriedWindow {
+                    id: 7,
+                    at: [130.0, 90.0],
+                }],
+                [-30.0, 10.0]
+            ),
+            "undo moves only a window still where the carry left it"
+        );
+        let (restored, _) = history.undo(&moved, |_| Ok(Vec::new())).unwrap();
+        assert_eq!(history.next_carry(false), None);
+        let forth = history.next_carry(true).unwrap();
+        assert_eq!(forth.by, [30.0, -10.0]);
+        history.redo(&restored, |_| Ok(0)).unwrap();
+        assert_eq!(history.next_carry(false).unwrap().by, [-30.0, 10.0]);
+        history.record(&moved);
+        assert_eq!(
+            history.next_carry(false),
+            None,
+            "a later step carries nothing"
+        );
+    }
+
+    #[test]
     fn a_failed_dismissal_keeps_the_step() {
         let mut history = History::default();
         history.record(&[]);
@@ -371,7 +431,7 @@ mod tests {
         );
         let (objects, _) = history.undo(&[], |_| Ok(Vec::new())).unwrap();
         let texts: Vec<Option<&str>> = objects.iter().map(|object| object.shape.text()).collect();
-        assert_eq!(texts, [Some("from disk"), Some("typed by hand"), None]);
+        assert_eq!(texts, [Some("from disk"), Some("typed by hand"), Some("")]);
     }
 
     #[test]

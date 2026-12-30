@@ -1275,12 +1275,7 @@ mod tests {
             std::fs::create_dir_all(root.join("notes")).unwrap();
             let (tx, rx) = channel();
             let (compositor, held) = fake();
-            let places = Places {
-                boards: root.join("boards"),
-                frames: root.join("frames"),
-                runs: root.join("runs"),
-                state: root.join("state.json"),
-            };
+            let places = Places::scratch(&root);
             let mut config = Config::builtin();
             config.output_dir = root.join("output");
             let mut session = Session::new(config, None, tx, compositor, places, Saved::default());
@@ -1484,11 +1479,10 @@ mod tests {
                 color: Color([0, 0, 0, 255]),
                 width: 2.0,
                 placement: Placement::Below,
-                around: Vec::new(),
                 anchors: [None, None],
                 font: None,
             };
-            self.session.add(object).unwrap()
+            self.session.add(object, true).unwrap()
         }
 
         fn written(&mut self, id: Id, part: &str) {
@@ -1774,7 +1768,7 @@ mod tests {
     fn clicking_a_button_while_typing_runs_the_typed_block() {
         let mut desk = Desk::new("typed-click");
         let id = desk.note("```sh run\necho saved\n```");
-        desk.session.type_into(id).unwrap();
+        desk.session.type_into(id, None).unwrap();
         let typed = "```sh run\necho saved\n```\n\n```sh run > temp\necho typed\n```";
         desk.held.lock().unwrap().typing = Some(Typed {
             id,
@@ -1796,7 +1790,7 @@ mod tests {
         let note = desk.run(id, 0).unwrap()["note"].as_u64().unwrap();
         desk.written(note, "first");
         assert!(desk.shown(note).tail);
-        desk.session.type_into(note).unwrap();
+        desk.session.type_into(note, None).unwrap();
         desk.edit(note, "mine");
         assert_eq!(desk.text(note), "mine");
         assert!(!desk.shown(note).tail);
@@ -1840,7 +1834,7 @@ mod tests {
         let note = desk.run(id, 0).unwrap()["note"].as_u64().unwrap();
         desk.ended();
         let first = desk.text(note);
-        desk.session.type_into(note).unwrap();
+        desk.session.type_into(note, None).unwrap();
         desk.run(id, 0).unwrap();
         desk.ended();
         assert_eq!(desk.text(note), first);
@@ -1918,7 +1912,7 @@ mod tests {
         run(&mut desk).unwrap();
         assert_eq!(desk.state(one, 0), Some(RunState::Running));
         desk.stop();
-        desk.session.type_into(two).unwrap();
+        desk.session.type_into(two, None).unwrap();
         let typed = "```sh run\necho one\n```\n\n```sh run > temp\necho typed\n```";
         desk.held.lock().unwrap().typing = Some(Typed {
             id: two,
@@ -2049,8 +2043,6 @@ mod tests {
             rect: Rect::new(-100.0, -100.0, 2000.0, 1000.0),
             title: String::new(),
             fill: false,
-            around: Vec::new(),
-            pad: 0.0,
             slot: None,
         });
         desk.add(Shape::Connector {

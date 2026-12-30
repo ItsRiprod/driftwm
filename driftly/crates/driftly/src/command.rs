@@ -25,7 +25,6 @@ pub enum LayerArg {
 pub enum Geometry {
     Drag { from: Point, to: Point },
     Points(Vec<Point>),
-    Around(Vec<u64>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,9 +77,8 @@ pub enum FrameAction {
         follow: bool,
         create: bool,
     },
-    Move {
-        direction: Direction,
-    },
+    Undo,
+    Redo,
     Tile {
         target: Option<FrameTarget>,
     },
@@ -213,6 +211,7 @@ impl SetArgs {
 #[serde(rename_all = "snake_case")]
 pub enum Command {
     Status,
+    Welcome,
     Quit,
     List,
     Mark(MarkArgs),
@@ -245,6 +244,10 @@ pub enum Command {
     Duplicate {
         target: Target,
     },
+    Copy {
+        target: Target,
+    },
+    Paste,
     Actions {
         target: Option<Target>,
     },
@@ -287,6 +290,15 @@ pub enum Command {
         all: bool,
     },
     Runs,
+    Mode {
+        switch: Switch,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Bound {
+    Command(Command),
+    Program(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

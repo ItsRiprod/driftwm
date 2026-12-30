@@ -37,8 +37,6 @@ pub struct Object {
     pub color: Color,
     pub width: f64,
     pub placement: Placement,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub around: Vec<Binding>,
     #[serde(default, skip_serializing_if = "unanchored")]
     pub anchors: [Option<Binding>; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,7 +55,6 @@ impl Object {
         };
         attached
             .into_iter()
-            .chain(self.around.iter_mut())
             .chain(self.anchors.iter_mut().flatten())
     }
 
@@ -189,7 +186,19 @@ impl Board {
         Ok(())
     }
 
-    pub fn insert_copies(&mut self, mut copies: Vec<Object>) -> Vec<Id> {
+    pub fn insert_copies(&mut self, copies: Vec<Object>) -> Vec<Id> {
+        let copies = self.renumbered(copies);
+        self.push_renumbered(copies)
+    }
+
+    pub fn push_renumbered(&mut self, copies: Vec<Object>) -> Vec<Id> {
+        self.next_id += copies.len() as Id;
+        let ids = copies.iter().map(|copy| copy.id).collect();
+        self.objects.extend(copies);
+        ids
+    }
+
+    pub fn renumbered(&self, mut copies: Vec<Object>) -> Vec<Object> {
         let originals: Vec<Id> = copies.iter().map(|copy| copy.id).collect();
         let first = self.next_id;
         let copied = |id: Id| {
@@ -211,10 +220,7 @@ impl Board {
                 }
             }
         }
-        self.next_id += copies.len() as Id;
-        let ids = copies.iter().map(|copy| copy.id).collect();
-        self.objects.extend(copies);
-        ids
+        copies
     }
 }
 
@@ -427,6 +433,7 @@ pub(crate) mod tests {
                 shape: Shape::Rect {
                     rect: Rect::new(1.0, 2.0, 30.0, 40.0),
                     fill: true,
+                    label: String::new(),
                 },
                 color: Color([255, 214, 10, 255]),
                 width: 4.0,
@@ -437,7 +444,6 @@ pub(crate) mod tests {
                     saved: None,
                     window: Some(9),
                 }),
-                around: Vec::new(),
                 anchors: [None, None],
                 font: None,
             }],
@@ -579,8 +585,6 @@ pub(crate) mod tests {
             rect: Rect::new(0.0, 0.0, 400.0, 300.0),
             title: format!("Frame {id}"),
             fill: false,
-            around: Vec::new(),
-            pad: 0.0,
             slot,
         };
         object
@@ -618,7 +622,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_board_written_before_frame_numbers_loads_and_saves_unchanged() {
-        let text = "{\"version\":2,\"next_id\":2,\"objects\":[{\"id\":1,\"shape\":{\"frame\":{\"rect\":{\"x\":0.0,\"y\":0.0,\"w\":50.0,\"h\":40.0},\"title\":\"Docs\",\"fill\":false,\"around\":[],\"pad\":0.0}},\"color\":\"#8e8e93\",\"width\":4.0,\"placement\":\"below\"}]}";
+        let text = "{\"version\":2,\"next_id\":2,\"objects\":[{\"id\":1,\"shape\":{\"frame\":{\"rect\":{\"x\":0.0,\"y\":0.0,\"w\":50.0,\"h\":40.0},\"title\":\"Docs\",\"fill\":false}},\"color\":\"#8e8e93\",\"width\":4.0,\"placement\":\"below\"}]}";
         let board = Board::parse(text).unwrap();
         assert_eq!(board.objects[0].shape.slot(), None);
         assert_eq!(serde_json::to_string(&board).unwrap(), text);

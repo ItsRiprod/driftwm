@@ -1,5 +1,4 @@
 use std::ffi::OsStr;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 const NAME: &str = "driftly";
@@ -33,11 +32,6 @@ fn xdg(variable: &str, fallback: &str) -> PathBuf {
 
 const MENU_SCRIPT: &str = "rofi-driftly";
 
-fn executable(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-}
-
 fn find_executable(name: &str, search: Option<&OsStr>, home: &Path) -> Option<PathBuf> {
     search
         .map(std::env::split_paths)
@@ -45,7 +39,7 @@ fn find_executable(name: &str, search: Option<&OsStr>, home: &Path) -> Option<Pa
         .flatten()
         .chain([home.join(".local/bin")])
         .map(|dir| dir.join(name))
-        .find(|path| executable(path))
+        .find(|path| driftly_core::program::executable(path))
 }
 
 pub fn menu_script() -> Option<PathBuf> {
@@ -54,6 +48,20 @@ pub fn menu_script() -> Option<PathBuf> {
 
 fn data_dir() -> PathBuf {
     xdg("XDG_DATA_HOME", ".local/share").join(NAME)
+}
+
+pub fn config_home() -> PathBuf {
+    xdg("XDG_CONFIG_HOME", ".config")
+}
+
+pub fn wallpaper_file() -> PathBuf {
+    config_home().join(NAME).join("wallpaper")
+}
+
+pub fn extras() -> Result<PathBuf, String> {
+    let exe =
+        std::env::current_exe().map_err(|e| format!("cannot find the driftly binary: {e}"))?;
+    Ok(exe.parent().unwrap_or(Path::new("/")).join("extras"))
 }
 
 fn boards_dir() -> PathBuf {
@@ -102,9 +110,16 @@ fn runs_dir() -> Result<PathBuf, String> {
     Ok(runtime_dir()?.join(NAME).join("runs"))
 }
 
+pub struct Welcome {
+    pub shipped: PathBuf,
+    pub copied: PathBuf,
+}
+
 pub struct Places {
     pub boards: PathBuf,
     pub frames: PathBuf,
+    pub welcome: Welcome,
+    pub message: PathBuf,
     pub runs: PathBuf,
     pub state: PathBuf,
 }
@@ -114,9 +129,29 @@ impl Places {
         Ok(Self {
             boards: boards_dir(),
             frames: saved_frames_dir(),
+            welcome: Welcome {
+                shipped: extras()?.join("welcome"),
+                copied: data_dir().join("welcome"),
+            },
+            message: runtime_dir()?.join(NAME).join("session-message"),
             runs: runs_dir()?,
             state: state_file(),
         })
+    }
+
+    #[cfg(test)]
+    pub fn scratch(root: &Path) -> Self {
+        Self {
+            boards: root.join("boards"),
+            frames: root.join("frames"),
+            welcome: Welcome {
+                shipped: root.join("shipped"),
+                copied: root.join("welcome"),
+            },
+            message: root.join("session-message"),
+            runs: root.join("runs"),
+            state: root.join("state.json"),
+        }
     }
 }
 
@@ -130,6 +165,7 @@ pub fn compositor_socket() -> Result<PathBuf, String> {
 mod tests {
     use super::*;
     use crate::board::tests::scratch;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn a_tilde_and_a_relative_path_become_absolute() {

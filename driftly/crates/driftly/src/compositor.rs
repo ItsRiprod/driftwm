@@ -35,8 +35,6 @@ pub struct WindowInfo {
     #[serde(default)]
     pub suspended: bool,
     #[serde(default)]
-    pub is_dialog: bool,
-    #[serde(default)]
     pub pid: Option<u32>,
 }
 
@@ -44,10 +42,6 @@ impl WindowInfo {
     pub fn rect(&self) -> Rect {
         let ([x, y], [w, h]) = (self.position, self.size);
         Rect::new((x - w / 2) as f64, (-y - h / 2) as f64, w as f64, h as f64)
-    }
-
-    pub fn tiles(&self) -> bool {
-        !self.is_widget && !self.suspended && !self.is_dialog
     }
 }
 
@@ -244,8 +238,9 @@ pub mod fake {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    use driftly_core::model::{Id, Item, Rect, Shape};
-    use driftly_core::protocol::{MAX_REQUEST, Request, Resolved, Response, Typed};
+    use driftly_core::model::{Anchor, Id, Item, Rect, Shape};
+    use driftly_core::protocol::{Carried, MAX_REQUEST, Pick, Request, Resolved, Response, Typed};
+    use driftly_core::tiling;
     use serde_json::{Value, json};
 
     use super::Compositor;
@@ -258,6 +253,14 @@ pub mod fake {
         pub put: Vec<Id>,
         pub typing: Option<Typed>,
         pub asked: Vec<Value>,
+        pub mode: Option<String>,
+        pub unknown_key: Option<String>,
+        pub keys: Vec<String>,
+        pub picks: Vec<Pick>,
+        pub carried: Vec<Carried>,
+        pub pointer: [f64; 2],
+        pub clipboard: bool,
+        pub notices: Vec<(String, Option<u32>)>,
     }
 
     impl Held {
@@ -276,7 +279,11 @@ pub mod fake {
                     patch.apply(&mut self.items)?;
                 }
                 Request::Query => {
-                    let items = self.items.iter().map(resolved).collect();
+                    let items = self
+                        .items
+                        .iter()
+                        .map(|item| resolved(item, &self.items))
+                        .collect();
                     return Ok(Response::Items { items });
                 }
                 Request::Typing => {
@@ -292,6 +299,57 @@ pub mod fake {
                         zoom: 1.0,
                         usable: screen,
                         area: screen,
+                    });
+                }
+                Request::Notice { text, seconds } => {
+                    self.heard.push("notice");
+                    self.notices.push((text, seconds));
+                    return Ok(Response::Done);
+                }
+                Request::Ui { keys, .. } => {
+                    if let Some(bad) = keys
+                        .iter()
+                        .find(|key| self.unknown_key.as_ref() == Some(key))
+                    {
+                        return Err(format!("keys: unknown key '{bad}'"));
+                    }
+                    self.keys = keys;
+                    return Ok(Response::Done);
+                }
+                Request::Mode { on, pen } => {
+                    self.mode = on.then_some(pen);
+                    return Ok(Response::Done);
+                }
+                Request::Pick { pick } => {
+                    self.picks.push(pick);
+                    return Ok(Response::Done);
+                }
+                Request::CancelPick => {
+                    self.heard.push("cancel_pick");
+                    return Ok(Response::Done);
+                }
+                Request::Pointer => {
+                    return Ok(Response::Pointer {
+                        at: self.pointer,
+                        window: None,
+                    });
+                }
+                Request::PasteText => {
+                    self.heard.push("paste_text");
+                    return match self.clipboard {
+                        true => Ok(Response::Done),
+                        false => Err("the clipboard holds no text".into()),
+                    };
+                }
+                Request::Carry { carried } => {
+                    self.heard.push("carry");
+                    self.carried.push(carried);
+                    return Ok(Response::Done);
+                }
+                Request::Grid { .. } => {
+                    return Ok(Response::Gridded {
+                        windows: Vec::new(),
+                        columns: 1,
                     });
                 }
                 _ => return Ok(Response::Done),
@@ -310,16 +368,28 @@ pub mod fake {
         }
     }
 
-    fn resolved(item: &Item) -> Resolved {
-        let bounds = match &item.shape {
+    fn resolved(item: &Item, all: &[Item]) -> Resolved {
+        let bounds = |item: &Item| match &item.shape {
             Shape::Note { at, .. } => Rect::new(at[0], at[1], 200.0, 100.0),
             shape => shape.bounds(),
+        };
+        let end = |anchor: &Anchor| match anchor {
+            Anchor::Point(point) => Some(*point),
+            Anchor::Item(id) => all
+                .iter()
+                .find(|other| other.id == *id)
+                .map(|other| tiling::center(&bounds(other))),
+            Anchor::Window(_) => None,
+        };
+        let ends = match &item.shape {
+            Shape::Connector { from, to, .. } => end(from).zip(end(to)).map(|(a, b)| [a, b]),
+            _ => None,
         };
         Resolved {
             id: item.id,
             origin: None,
-            bounds: Some(bounds),
-            ends: None,
+            bounds: Some(bounds(item)),
+            ends,
             selected: false,
         }
     }
@@ -345,6 +415,9 @@ pub mod fake {
                             Ok(response) => json!({ "Ok": { "Annotations": response } }),
                             Err(error) => json!({ "Err": error }),
                         }
+                    }
+                    None if value == json!("State") => {
+                        json!({ "Ok": { "State": { "windows": [] } } })
                     }
                     None => {
                         held.asked.push(value.clone());

@@ -61,7 +61,15 @@ fn distance(rect: &Rect, point: Point) -> f64 {
     dx.hypot(dy)
 }
 
-pub fn current(frames: &[Frame], last: Option<Id>, at: Point) -> Option<usize> {
+fn in_view(rect: &Rect, view: &Rect) -> bool {
+    rect.x < view.right()
+        && view.x < rect.right()
+        && rect.y < view.bottom()
+        && view.y < rect.bottom()
+}
+
+pub fn current(frames: &[Frame], last: Option<Id>, view: &Rect) -> Option<usize> {
+    let at = center(view);
     let still = last.and_then(|id| {
         frames
             .iter()
@@ -81,6 +89,7 @@ pub fn current(frames: &[Frame], last: Option<Id>, at: Point) -> Option<usize> {
             frames
                 .iter()
                 .enumerate()
+                .filter(|(_, frame)| in_view(&frame.rect, view))
                 .min_by(|a, b| distance(&a.1.rect, at).total_cmp(&distance(&b.1.rect, at)))
                 .map(|(index, _)| index)
         })
@@ -111,7 +120,7 @@ pub fn toward(origin: Point, direction: Direction, rects: &[Rect]) -> Option<usi
             let (dx, dy) = (point[0] - origin[0], point[1] - origin[1]);
             let along = dx * ux + dy * uy;
             (along > 0.0 && (dx * uy - dy * ux).abs() <= along)
-                .then(|| (index, (dx * dx + dy * dy) / along))
+                .then_some((index, (dx * dx + dy * dy) / along))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(index, _)| index)
@@ -144,7 +153,8 @@ mod tests {
     }
 
     #[test]
-    fn the_current_frame_is_the_last_one_while_the_view_is_in_it_else_the_one_around_or_nearest() {
+    fn the_current_frame_is_the_last_one_while_the_view_is_in_it_else_the_one_around_or_nearest_in_view()
+     {
         let frames = vec![
             frame(1, Some(1), 0.0, 0.0),
             Frame {
@@ -153,16 +163,22 @@ mod tests {
             },
             frame(3, None, 1000.0, 0.0),
         ];
-        assert_eq!(current(&frames, Some(2), [50.0, 50.0]), Some(1));
+        let view = |x: f64, y: f64| Rect::new(x - 300.0, y - 100.0, 600.0, 200.0);
+        assert_eq!(current(&frames, Some(2), &view(50.0, 50.0)), Some(1));
         assert_eq!(
-            current(&frames, None, [50.0, 50.0]),
+            current(&frames, None, &view(50.0, 50.0)),
             Some(0),
             "the smallest around the view"
         );
         assert_eq!(
-            current(&frames, Some(1), [1300.0, 50.0]),
+            current(&frames, Some(1), &view(1300.0, 50.0)),
             Some(2),
-            "nearest when none is around"
+            "the nearest one partly in view when none is around"
+        );
+        assert_eq!(
+            current(&frames, Some(1), &view(1800.0, 50.0)),
+            None,
+            "none when no frame is in view"
         );
         assert_eq!(step(3, Some(2), true), Some(0));
         assert_eq!(step(3, Some(0), false), Some(2));

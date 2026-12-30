@@ -4,6 +4,7 @@ mod compositor;
 mod config;
 mod daemon;
 mod desktop;
+mod doctor;
 mod frame;
 mod history;
 mod linked;
@@ -12,6 +13,7 @@ mod published;
 mod runs;
 mod session;
 mod snapshot;
+mod wallpaper;
 mod window;
 
 use std::io::{BufRead, BufReader, Write};
@@ -21,13 +23,14 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use driftly_core::model::{Anchor, Heads, NoteStyle, Point, Route};
+use driftly_core::protocol::{Request, Response};
 use driftly_core::tiling::Direction;
 use driftly_core::tools::Tool;
 use serde_json::Value;
 
 use command::{
-    ArrowArgs, BlockRef, BoardAction, Command, FitTarget, Flag, FrameAction, FrameTarget, Geometry,
-    LayerArg, MarkArgs, NoteArgs, OpenPlace, Reply, SetArgs, Switch, Target, flip_point,
+    ArrowArgs, BlockRef, BoardAction, Bound, Command, FitTarget, Flag, FrameAction, FrameTarget,
+    Geometry, LayerArg, MarkArgs, NoteArgs, OpenPlace, Reply, SetArgs, Switch, Target, flip_point,
 };
 
 #[derive(Parser)]
@@ -37,7 +40,7 @@ use command::{
     about = "Annotations around windows on the driftwm canvas"
 )]
 struct Cli {
-    /// Also show a failure as a desktop notification
+    /// Also show a failure on screen: in the chip at the top, or as a desktop notification when driftwm cannot show it
     #[arg(long, global = true)]
     notify: bool,
     #[command(subcommand)]
@@ -58,14 +61,6 @@ enum RouteOpt {
     Straight,
     Elbow,
     Curve,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum DirectionOpt {
-    Left,
-    Right,
-    Up,
-    Down,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -92,6 +87,13 @@ enum FlagOpt {
     Lock,
     Hide,
     Laser,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SwitchOpt {
+    On,
+    Off,
+    Toggle,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -134,6 +136,13 @@ struct NotePlace {
 enum WindowSub {
     /// Kill the focused window's process with SIGKILL, for a window that ignores close
     Kill,
+    /// Give the focused window this content size (WxH, or 720p, 1080p, square, vertical), set the zoom to 1 and center it
+    Size { size: String },
+    /// Lock the focused window's size or aspect ratio until it closes, or unlock it; with nothing, print its lock
+    Lock {
+        #[arg(value_enum)]
+        lock: Option<window::LockArg>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -191,10 +200,12 @@ enum FrameSub {
     Next,
     /// Go to the previous frame
     Prev,
-    /// Give the focused window the half of its frame (or of the screen) on that side and stack the other windows in the rest
-    Move { direction: DirectionOpt },
     /// Arrange the windows in a frame in a grid (the current frame unless one is named)
     Tile { target: Option<String> },
+    /// Undo the last change frame send or frame tile made to where windows sit
+    Undo,
+    /// Redo the last undone frame layout change
+    Redo,
     /// List the frames on the board and the saved frames that are not on it, as JSON
     List,
     /// Save a frame with the marks and the windows inside it under its title, replacing a saved frame of that title (the id given, the selected frame, or the frame the view is in); an untitled frame is named first
@@ -218,13 +229,16 @@ enum FrameSub {
 enum MenuTab {
     Frames,
     Hotkeys,
+    Mode,
+    Notes,
+    Wallpaper,
 }
 
 #[derive(Subcommand)]
 enum Sub {
     /// Run the daemon that owns the board
     Daemon,
-    /// Open the menu in rofi on its frames or hotkeys tab
+    /// Open the menu in rofi on its frames, hotkeys, whiteboard mode, notes or wallpaper tab
     Menu {
         #[arg(value_enum, default_value = "frames")]
         tab: MenuTab,
@@ -238,6 +252,22 @@ enum Sub {
     },
     /// Show the daemon's state as JSON
     Status,
+    /// Put the welcome notes in a frame titled Welcome at home, leaving out those already on the board
+    Welcome,
+    /// List what is missing for the desktop (bound programs, portals, password prompts, notifications, X11 apps) with the fix for each; changes nothing
+    Doctor,
+    /// Print a dl.monitor line for each connected monitor, ready to paste into driftly.lua
+    Monitors,
+    /// Set the background to a picture or a .glsl shader; without a path, choose from a menu
+    Wallpaper {
+        path: Option<String>,
+        /// Choose a picture in a file dialog
+        #[arg(long, conflicts_with_all = ["path", "list"])]
+        choose: bool,
+        /// List the shaders that come with driftly as JSON
+        #[arg(long, conflicts_with = "path")]
+        list: bool,
+    },
     /// Stop the daemon
     Quit,
     /// List the annotations on the open board as JSON
@@ -254,9 +284,6 @@ enum Sub {
         /// A freehand stroke as "X,Y X,Y ..."
         #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["from", "to"])]
         points: Option<String>,
-        /// Fit a frame around windows: ids separated by commas, or nothing to click them
-        #[arg(long, num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["from", "to", "points"])]
-        around: Option<String>,
         /// Attach to this window id
         #[arg(long)]
         window: Option<u64>,
@@ -306,7 +333,7 @@ enum Sub {
         #[command(flatten)]
         place: NotePlace,
     },
-    /// Type into a note, a frame's title or an arrow's label (the selection unless an id is given)
+    /// Type into a note, a frame's title or the label of an arrow, a box or an ellipse (the selection unless an id is given)
     Edit {
         target: Option<String>,
     },
@@ -388,7 +415,7 @@ enum Sub {
         #[arg(long)]
         max_height: Option<String>,
     },
-    /// Set a frame's title or an arrow's label (the selection unless --id is given)
+    /// Set a frame's title or the label of an arrow, a box or an ellipse (the selection unless --id is given)
     Label {
         text: String,
         #[arg(long)]
@@ -398,6 +425,12 @@ enum Sub {
     Dup {
         target: Option<String>,
     },
+    /// Copy annotations (the selection unless an id is given) to paste them on any board
+    Copy {
+        target: Option<String>,
+    },
+    /// Paste at the pointer: the copied annotations, or the clipboard's text as a note when it was copied after them
+    Paste,
     /// Open the actions menu for the selection, the annotation given, or one you click when nothing is selected
     Actions {
         target: Option<String>,
@@ -429,7 +462,7 @@ enum Sub {
     Redo,
     /// Remove every annotation from the open board
     Clear,
-    /// Set what new marks look like; also restyles the selection
+    /// Set what new marks look like; with no tool armed, restyles the selection instead
     Pen {
         #[arg(long)]
         color: Option<String>,
@@ -473,6 +506,11 @@ enum Sub {
     },
     /// List the running blocks and each block's last result as JSON
     Runs,
+    /// Whiteboard mode: plain keys run whiteboard commands and the focused window gets none of them
+    Mode {
+        #[arg(value_enum)]
+        state: SwitchOpt,
+    },
 }
 
 fn point(text: &str) -> Result<Point, String> {
@@ -545,15 +583,6 @@ fn anchor(text: &str) -> Result<Anchor, String> {
 
 fn flag(flag: Flag, switch: Switch) -> Command {
     Command::Flag { flag, switch }
-}
-
-fn direction(direction: DirectionOpt) -> Direction {
-    match direction {
-        DirectionOpt::Left => Direction::Left,
-        DirectionOpt::Right => Direction::Right,
-        DirectionOpt::Up => Direction::Up,
-        DirectionOpt::Down => Direction::Down,
-    }
 }
 
 fn route(route: RouteOpt) -> Route {
@@ -643,12 +672,17 @@ fn layer(layer: LayerOpt) -> LayerArg {
 
 fn command(sub: Sub) -> Result<Command, String> {
     Ok(match sub {
-        Sub::Daemon | Sub::Menu { .. } | Sub::Binds | Sub::Window { .. } => {
-            unreachable!(
-                "the daemon, the menu, the binds listing and window actions run before commands are built"
-            )
+        Sub::Daemon
+        | Sub::Menu { .. }
+        | Sub::Binds
+        | Sub::Window { .. }
+        | Sub::Doctor
+        | Sub::Monitors
+        | Sub::Wallpaper { .. } => {
+            unreachable!("commands that run outside the daemon start before commands are built")
         }
         Sub::Status => Command::Status,
+        Sub::Welcome => Command::Welcome,
         Sub::Quit => Command::Quit,
         Sub::List => Command::List,
         Sub::Mark {
@@ -656,7 +690,6 @@ fn command(sub: Sub) -> Result<Command, String> {
             from,
             to,
             points,
-            around,
             window,
             layer: layer_opt,
             fill,
@@ -664,25 +697,15 @@ fn command(sub: Sub) -> Result<Command, String> {
             color,
             width,
         } => {
-            let geometry = match (from, to, points, around) {
-                (Some(from), Some(to), _, _) => Some(Geometry::Drag {
+            let geometry = match (from, to, points) {
+                (Some(from), Some(to), _) => Some(Geometry::Drag {
                     from: point(&from)?,
                     to: point(&to)?,
                 }),
-                (_, _, Some(points), _) => Some(Geometry::Points(
+                (_, _, Some(points)) => Some(Geometry::Points(
                     points
                         .split_whitespace()
                         .map(point)
-                        .collect::<Result<_, _>>()?,
-                )),
-                (_, _, _, Some(ids)) => Some(Geometry::Around(
-                    ids.split(',')
-                        .filter(|id| !id.trim().is_empty())
-                        .map(|id| {
-                            id.trim()
-                                .parse()
-                                .map_err(|_| format!("'{id}' is not a window id"))
-                        })
                         .collect::<Result<_, _>>()?,
                 )),
                 _ => None,
@@ -774,9 +797,6 @@ fn command(sub: Sub) -> Result<Command, String> {
             action: match action {
                 FrameSub::Number { number, id, view } => FrameAction::Number { number, id, view },
                 FrameSub::Unnumber { number } => FrameAction::Unnumber { number },
-                FrameSub::Move { direction: side } => FrameAction::Move {
-                    direction: direction(side),
-                },
                 FrameSub::Go { target, create } => FrameAction::Go {
                     target: frame_target(&target, create)?,
                     create,
@@ -801,6 +821,8 @@ fn command(sub: Sub) -> Result<Command, String> {
                 FrameSub::Tile { target } => FrameAction::Tile {
                     target: optional_target(target.as_deref())?,
                 },
+                FrameSub::Undo => FrameAction::Undo,
+                FrameSub::Redo => FrameAction::Redo,
                 FrameSub::List => FrameAction::List,
                 FrameSub::Save { id } => FrameAction::Save { id },
                 FrameSub::Paste { name, at } => FrameAction::Paste {
@@ -869,6 +891,10 @@ fn command(sub: Sub) -> Result<Command, String> {
         Sub::Dup { target: text } => Command::Duplicate {
             target: target(text.as_deref(), Target::Selected)?,
         },
+        Sub::Copy { target: text } => Command::Copy {
+            target: target(text.as_deref(), Target::Selected)?,
+        },
+        Sub::Paste => Command::Paste,
         Sub::Actions { target: text } => Command::Actions {
             target: text
                 .as_deref()
@@ -933,7 +959,34 @@ fn command(sub: Sub) -> Result<Command, String> {
             all,
         },
         Sub::Runs => Command::Runs,
+        Sub::Mode { state } => Command::Mode {
+            switch: match state {
+                SwitchOpt::On => Switch::On,
+                SwitchOpt::Off => Switch::Off,
+                SwitchOpt::Toggle => Switch::Toggle,
+            },
+        },
     })
+}
+
+pub fn bound(text: &str) -> Result<Bound, String> {
+    let words: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+    let cli = Cli::try_parse_from(std::iter::once("driftly".to_string()).chain(words.clone()))
+        .map_err(|e| {
+            let message = e.to_string();
+            let first = message.lines().next().unwrap_or_default();
+            format!("'{text}': {}", first.trim_start_matches("error: "))
+        })?;
+    match cli.command {
+        Sub::Daemon => Err(format!("'{text}': the daemon cannot be bound to a key")),
+        Sub::Menu { .. }
+        | Sub::Binds
+        | Sub::Window { .. }
+        | Sub::Doctor
+        | Sub::Monitors
+        | Sub::Wallpaper { .. } => Ok(Bound::Program(words)),
+        sub => command(sub).map(Bound::Command),
+    }
 }
 
 fn send(command: &Command) -> Result<Value, String> {
@@ -960,10 +1013,17 @@ fn send(command: &Command) -> Result<Value, String> {
 fn menu(tab: MenuTab) -> Result<Value, String> {
     let script = paths::menu_script()
         .ok_or("rofi-driftly is not installed: put it on PATH or in ~/.local/bin")?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if !driftly_core::program::installed("rofi", &path) {
+        return Err("rofi is not installed".into());
+    }
     let own = std::env::current_exe().map_err(|e| e.to_string())?;
     let tab = match tab {
         MenuTab::Frames => "frames",
         MenuTab::Hotkeys => "hotkeys",
+        MenuTab::Mode => "mode",
+        MenuTab::Notes => "notes",
+        MenuTab::Wallpaper => "wallpaper",
     };
     let error = std::process::Command::new(&script)
         .arg("--open")
@@ -973,18 +1033,51 @@ fn menu(tab: MenuTab) -> Result<Value, String> {
     Err(format!("could not start {}: {error}", script.display()))
 }
 
+fn mode_listing(config: &config::Config) -> Value {
+    config
+        .keys
+        .iter()
+        .map(|(key, bound)| {
+            serde_json::json!({
+                "key": key,
+                "command": bound.command,
+                "description": bound.description,
+            })
+        })
+        .collect()
+}
+
 fn binds() -> Result<Value, String> {
     match driftly_config::load(&driftly_config::default_path()) {
-        Ok(loaded) => Ok(serde_json::json!({
-            "mod_key": loaded.mod_key(),
-            "disable_defaults": loaded.setting("bindings.disable_defaults"),
-            "binds": loaded.binds,
-        })),
-        Err(driftly_config::Error::Missing) => {
-            Ok(serde_json::json!({ "mod_key": "super", "binds": [] }))
+        Ok(loaded) => {
+            let config = config::Config::parse(loaded.whiteboard())
+                .unwrap_or_else(|_| config::Config::builtin());
+            Ok(serde_json::json!({
+                "mod_key": loaded.mod_key(),
+                "disable_defaults": loaded.setting("bindings.disable_defaults"),
+                "binds": loaded.binds,
+                "mode": mode_listing(&config),
+            }))
         }
+        Err(driftly_config::Error::Missing) => Ok(serde_json::json!({
+            "mod_key": "super",
+            "binds": [],
+            "mode": mode_listing(&config::Config::builtin()),
+        })),
         Err(driftly_config::Error::Invalid { message, .. }) => Err(message),
     }
+}
+
+fn monitors() -> Result<Value, String> {
+    let Response::Outputs { outputs } =
+        compositor::Compositor::connect()?.request(&Request::Outputs)?
+    else {
+        return Err("bad reply from driftwm".into());
+    };
+    for monitor in &outputs {
+        println!("{}", monitor.line());
+    }
+    Ok(Value::Null)
 }
 
 fn main() -> ExitCode {
@@ -993,9 +1086,23 @@ fn main() -> ExitCode {
         Sub::Daemon => daemon::run().map(|()| Value::Null),
         Sub::Menu { tab } => menu(tab),
         Sub::Binds => binds(),
+        Sub::Doctor => doctor::run(),
+        Sub::Monitors => monitors(),
+        Sub::Wallpaper {
+            path: Some(path), ..
+        } => wallpaper::set(&path),
+        Sub::Wallpaper { choose: true, .. } => wallpaper::choose(),
+        Sub::Wallpaper { list: true, .. } => wallpaper::list(),
+        Sub::Wallpaper { .. } => menu(MenuTab::Wallpaper),
         Sub::Window {
             action: WindowSub::Kill,
         } => window::kill().map(|()| Value::Null),
+        Sub::Window {
+            action: WindowSub::Size { size },
+        } => window::size(&size),
+        Sub::Window {
+            action: WindowSub::Lock { lock },
+        } => window::lock(lock),
         sub => command(sub).and_then(|command| send(&command)),
     };
     match result {
@@ -1010,7 +1117,7 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("driftly: {error}");
             if cli.notify {
-                let _ = daemon::notification(&error).spawn();
+                daemon::report(&error);
             }
             ExitCode::FAILURE
         }
@@ -1227,5 +1334,73 @@ mod tests {
                 tab: MenuTab::Hotkeys
             }
         ));
+    }
+
+    #[test]
+    fn the_setup_commands_parse_and_bind_as_programs_except_welcome() {
+        let built = |args: &[&str]| command(Cli::try_parse_from(args).unwrap().command);
+        assert_eq!(built(&["driftly", "welcome"]), Ok(Command::Welcome));
+        for text in [
+            "doctor",
+            "monitors",
+            "wallpaper",
+            "wallpaper --choose",
+            "wallpaper ~/a.png",
+        ] {
+            assert!(matches!(bound(text), Ok(Bound::Program(_))), "{text}");
+        }
+        assert!(Cli::try_parse_from(["driftly", "wallpaper", "a.png", "--choose"]).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(["driftly", "menu", "wallpaper"])
+                .unwrap()
+                .command,
+            Sub::Menu {
+                tab: MenuTab::Wallpaper
+            }
+        ));
+    }
+
+    #[test]
+    fn the_welcome_notes_have_valid_run_blocks_that_call_real_commands_and_links_that_resolve() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extras/welcome");
+        let mut notes: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        notes.sort();
+        assert_eq!(notes.len(), 7);
+        let names: Vec<String> = notes
+            .iter()
+            .map(|note| note.file_stem().unwrap().to_string_lossy().into_owned())
+            .collect();
+        for note in &notes {
+            let text = std::fs::read_to_string(note).unwrap();
+            for block in driftly_core::fence::run_blocks(&text) {
+                assert!(block.spec.is_ok(), "{}: {}", note.display(), block.info);
+                for line in block.body.lines().map(str::trim) {
+                    if let Some(rest) = line.strip_prefix("driftly ") {
+                        let words = std::iter::once("driftly").chain(rest.split_whitespace());
+                        assert!(
+                            Cli::try_parse_from(words).is_ok(),
+                            "{}: {line}",
+                            note.display()
+                        );
+                    }
+                }
+            }
+            for link in text
+                .split("[[")
+                .skip(1)
+                .filter_map(|rest| rest.split_once("]]"))
+            {
+                assert!(
+                    names.contains(&link.0.to_string()),
+                    "{}: [[{}]]",
+                    note.display(),
+                    link.0
+                );
+            }
+        }
     }
 }

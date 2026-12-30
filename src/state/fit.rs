@@ -308,6 +308,9 @@ impl DriftWm {
     }
 
     pub fn toggle_fit_window(&mut self, window: &Window) {
+        if self.tile_fill(window, None) {
+            return;
+        }
         if self.stage.is_fit(window) {
             self.unfit_window(window);
         } else {
@@ -626,6 +629,9 @@ impl DriftWm {
     }
 
     pub fn toggle_fit_window_snapped(&mut self, window: &Window) {
+        if self.tile_fill(window, None) {
+            return;
+        }
         if self.stage.is_fit(window) {
             self.unfit_window_snapped(window);
         } else {
@@ -652,6 +658,9 @@ impl DriftWm {
             }
             return;
         }
+        if self.tile_fill(window, Some(true)) {
+            return;
+        }
         if self.config.decoration_fit_snapped {
             self.fit_window_snapped(window);
         } else {
@@ -666,6 +675,9 @@ impl DriftWm {
             if let Some(toplevel) = window.toplevel() {
                 toplevel.send_configure();
             }
+            return;
+        }
+        if self.tile_fill(window, Some(false)) {
             return;
         }
         if self.config.decoration_fit_snapped {

@@ -7,21 +7,46 @@ use smithay::utils::{Logical, Point, Size};
 
 use super::{content_at, frame_rect};
 use crate::driftly::annotations::shows_at;
-use crate::state::{DriftWm, PointerOver, StageWindow};
+use crate::state::{DriftWm, PointerOver, StageWindow, output_logical_size};
 use driftwm::canvas::{CanvasLoc, Chrome, internal_to_rule};
 use driftwm::config::AppliedWindowRule;
 use driftwm::window_ext::is_dialog;
 
 impl DriftWm {
-    fn hovered(&self, placing: &Window) -> Option<StageWindow> {
+    fn pointer_on_canvas(&self) -> Option<Point<f64, Logical>> {
         if self.session_lock.is_locked() || !matches!(self.pointer_over, PointerOver::Canvas) {
             return None;
         }
-        let at = self.seat.get_pointer()?.current_location();
+        Some(self.seat.get_pointer()?.current_location())
+    }
+
+    pub(super) fn hovered(
+        &self,
+        placing: &StageWindow,
+        at: Point<f64, Logical>,
+    ) -> Option<StageWindow> {
         let (element, _) = self.topmost_under(at, |element, hit| {
             element != placing && shows_at(element, hit)
         })?;
         (!self.element_under_interactive_grab(&element)).then_some(element)
+    }
+
+    fn tile_first(&self, at: Point<f64, Logical>, id: u64) -> Option<Rect> {
+        let frame = self.tile_frame_at(at)?;
+        let reserved = self
+            .tiling
+            .opening
+            .values()
+            .any(|slot| tiling::majority(&frame, slot));
+        if reserved || !self.tiles_in(&frame, Some(id)).is_empty() {
+            return None;
+        }
+        let area = self.tile_inner(&frame);
+        let screen = output_logical_size(&self.active_output()?);
+        let (w, h) = (f64::from(screen.w), f64::from(screen.h));
+        let [x, y] = tiling::center(&area);
+        let wanted = Rect::new(x - w / 2.0, y - h / 2.0, w, h);
+        Some(tiling::free_spot(&area, &wanted, &[], self.tiling.gap))
     }
 
     fn tile_claim(
@@ -45,15 +70,22 @@ impl DriftWm {
         {
             return None;
         }
-        let anchor = self.hovered(window)?;
-        if !self.tiles(&anchor) {
-            return None;
-        }
-        let slot = self.tile_rect(&anchor)?;
-        self.tile_frame_of(&slot)?;
-        let anchor = self.stage.id_of(&anchor)?.0;
         let id = self.stage.id_of(window)?.0;
-        Some(self.tile_pair(anchor, &slot, id))
+        let at = self.pointer_on_canvas()?;
+        let split = self
+            .hovered(&StageWindow::Client(window.clone()), at)
+            .filter(|anchor| self.tiles(anchor))
+            .and_then(|anchor| {
+                let slot = self.tile_rect(&anchor)?;
+                self.tile_frame_of(&slot)?;
+                Some((self.stage.id_of(&anchor)?.0, slot))
+            });
+        match split {
+            Some((anchor, slot)) => {
+                Some(self.tile_pair(anchor, tiling::halve(&slot, self.tiling.gap), id))
+            }
+            None => self.tile_first(at, id),
+        }
     }
 
     pub(crate) fn tile_opening(
@@ -63,6 +95,7 @@ impl DriftWm {
         rule: Option<AppliedWindowRule>,
         placing: bool,
     ) -> (Option<AppliedWindowRule>, bool) {
+        self.end_annotation_mode();
         let slot = match self.tiling.opening.remove(&root.id()) {
             Some(slot) if placing => slot,
             Some(slot) => {
@@ -111,7 +144,7 @@ impl DriftWm {
             .map(Some)
             .into_iter()
             .chain([None])
-            .map(|frame| self.tile_area(frame, view).0)
+            .map(|frame| self.tile_area(frame, view))
             .find_map(|area| {
                 tiling::nearest_free(
                     &area,

@@ -7,14 +7,22 @@ for name in driftwm driftly; do
 done
 files=("$built/driftwm" "$built/driftly" "$root/../config.reference.toml" "$root"/rofi/rofi-*)
 types=("$root"/types/*.lua)
+mapfile -t extras < <(cd "$root" && find extras -type f | sort)
+mapfile -t wallpapers < <(cd "$root/.." && find extras/wallpapers -type f | sort)
 installed() {
     local file
-    [[ $(find "$root/dist/current/" -type f 2>/dev/null | wc -l) -eq $((${#files[@]} + ${#types[@]})) ]] || return 1
+    [[ $(find "$root/dist/current/" -type f 2>/dev/null | wc -l) -eq $((${#files[@]} + ${#types[@]} + ${#extras[@]} + ${#wallpapers[@]})) ]] || return 1
     for file in "${files[@]}"; do
         cmp -s "$file" "$root/dist/current/${file##*/}" || return 1
     done
     for file in "${types[@]}"; do
         cmp -s "$file" "$root/dist/current/types/${file##*/}" || return 1
+    done
+    for file in "${extras[@]}"; do
+        cmp -s "$root/$file" "$root/dist/current/$file" || return 1
+    done
+    for file in "${wallpapers[@]}"; do
+        cmp -s "$root/../$file" "$root/dist/current/$file" || return 1
     done
 }
 in_use() {
@@ -32,6 +40,8 @@ else
     cp "${files[@]}" "$root/dist/$stamp/"
     mkdir -p "$root/dist/$stamp/types"
     cp "${types[@]}" "$root/dist/$stamp/types/"
+    cp -r "$root/extras" "$root/dist/$stamp/"
+    cp -r "$root/../extras/wallpapers" "$root/dist/$stamp/extras/"
     ln -sfn "$stamp" "$root/dist/current.new"
     mv -T "$root/dist/current.new" "$root/dist/current"
     mapfile -t old < <(find "$root/dist" -mindepth 1 -maxdepth 1 -type d ! -name "$stamp" | sort | head -n -2)

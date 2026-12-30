@@ -103,12 +103,8 @@ fn dragged_rect(rect: &Rect, handle: Handle, to: Point) -> Rect {
 pub fn reshape(shape: &Shape, handle: Handle, to: Point) -> Shape {
     let mut reshaped = shape.clone();
     match &mut reshaped {
-        Shape::Rect { rect, .. } | Shape::Ellipse { rect, .. } => {
+        Shape::Rect { rect, .. } | Shape::Ellipse { rect, .. } | Shape::Frame { rect, .. } => {
             *rect = dragged_rect(rect, handle, to);
-        }
-        Shape::Frame { rect, around, .. } => {
-            *rect = dragged_rect(rect, handle, to);
-            around.clear();
         }
         Shape::Underline { from, to: end } => match handle {
             Handle::Start => *from = to,
@@ -159,10 +155,13 @@ pub fn hit(shape: &Shape, style: &Style, p: Point, tolerance: f64) -> bool {
     let Some(outline) = outline(shape) else {
         return false;
     };
-    if outline.fill.is_some_and(|fill| fill.contains(p)) {
-        return true;
-    }
-    distance_to_path(&outline.path, p) <= style.width / 2.0 + tolerance
+    outline.fill.is_some_and(|fill| fill.contains(p))
+        || distance_to_path(&outline.path, p) <= style.width / 2.0 + tolerance
+}
+
+pub fn on_line(shape: &Shape, style: &Style, p: Point, tolerance: f64) -> bool {
+    outline(shape)
+        .is_some_and(|outline| distance_to_path(&outline.path, p) <= style.width / 2.0 + tolerance)
 }
 
 pub fn handle_at(shape: &Shape, p: Point, reach: f64) -> Option<Handle> {
@@ -197,6 +196,7 @@ mod tests {
         Shape::Rect {
             rect: Rect::new(0.0, 0.0, 100.0, 60.0),
             fill,
+            label: String::new(),
         }
     }
 
@@ -206,6 +206,12 @@ mod tests {
         assert!(!hit(&rect(false), &STYLE, [50.0, 30.0], 3.0));
         assert!(hit(&rect(true), &STYLE, [50.0, 30.0], 3.0));
         assert!(!hit(&rect(true), &STYLE, [50.0, 80.0], 3.0));
+    }
+
+    #[test]
+    fn the_line_of_a_filled_shape_is_its_edge_only() {
+        assert!(on_line(&rect(true), &STYLE, [50.0, 1.0], 3.0));
+        assert!(!on_line(&rect(true), &STYLE, [50.0, 30.0], 3.0));
     }
 
     #[test]
@@ -237,20 +243,16 @@ mod tests {
     }
 
     #[test]
-    fn reshaping_a_frame_around_windows_makes_it_a_plain_frame() {
+    fn a_reshaped_frame_keeps_its_number() {
         let frame = Shape::Frame {
             rect: Rect::new(0.0, 0.0, 100.0, 60.0),
             title: "Config".into(),
             fill: false,
-            around: vec![3, 4],
-            pad: 32.0,
             slot: Some(2),
         };
-        let Shape::Frame { around, slot, .. } = reshape(&frame, Handle::TopRight, [120.0, -10.0])
-        else {
+        let Shape::Frame { slot, .. } = reshape(&frame, Handle::TopRight, [120.0, -10.0]) else {
             panic!("still a frame");
         };
-        assert!(around.is_empty());
         assert_eq!(slot, Some(2), "a reshaped frame keeps its number");
     }
 

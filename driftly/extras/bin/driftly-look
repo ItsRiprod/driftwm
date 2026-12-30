@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+look=$(cd "$(dirname "$(readlink -f "$0")")/../look" && pwd)
+config_home=${XDG_CONFIG_HOME:-$HOME/.config}
+stamp=$(date +%Y%m%d-%H%M%S)
+
+declare -A target=([waybar]=waybar [rofi]=rofi [mako]=mako [lock]=hypr)
+declare -A shadows=([waybar]=config)
+[[ $# -eq 1 && -n ${target[$1]:-} ]] || {
+    echo "usage: driftly-look waybar|rofi|mako|lock" >&2
+    exit 2
+}
+
+dir=$config_home/${target[$1]}
+mkdir -p "$dir"
+for file in "$look/$1"/*; do
+    dest=$dir/${file##*/}
+    if cmp -s "$file" "$dest"; then
+        echo "$dest is already the driftly look"
+        continue
+    fi
+    if [[ -e $dest ]]; then
+        mv "$dest" "$dest.$stamp.bak"
+        echo "kept your old $dest as $dest.$stamp.bak"
+    fi
+    install -m644 "$file" "$dest"
+    echo "wrote $dest"
+done
+
+for name in ${shadows[$1]:-}; do
+    hidden=$dir/$name
+    if [[ -e $hidden ]]; then
+        mv "$hidden" "$hidden.$stamp.bak"
+        echo "kept your old $hidden as $hidden.$stamp.bak; $1 would read it instead of the new files"
+    fi
+done
+
+apply() {
+    if ! command -v "$1" >/dev/null; then
+        echo "$1 is not installed yet; the Packages note has its button"
+    elif pgrep -x "$1" >/dev/null; then
+        "${@:2}"
+    else
+        setsid -f "$1" >/dev/null 2>&1
+    fi
+}
+case $1 in
+    waybar) apply waybar pkill -SIGUSR2 -x waybar ;;
+    mako) apply mako makoctl reload ;;
+    lock) apply hypridle sh -c 'pkill -x hypridle; setsid -f hypridle >/dev/null 2>&1' ;;
+    rofi) ;;
+esac

@@ -881,7 +881,7 @@ fn cmd_move(window: Option<WindowSelector>, to: Option<(i64, i64)>, state: &mut 
     }
 }
 
-fn cmd_resize(
+pub(crate) fn cmd_resize(
     window: Option<WindowSelector>,
     to: Option<(i32, i32)>,
     state: &mut DriftWm,
@@ -947,17 +947,18 @@ fn cmd_resize(
     let (width, height) =
         crate::state::resize_constraints(&element, chrome).clamp(requested.w, requested.h);
     let current = state.requested_element_size(&element);
-    let loc = state.stage.position_of(&element).unwrap_or_default();
+    let from = state.stage.position_of(&element).unwrap_or_default();
     // Center-preserving: half the size delta off each axis. Chrome is a constant
     // offset across the resize, so holding the frame's center is the same
     // arithmetic as holding the content's and needs no term of its own.
-    let loc = loc + Point::from(((current.w - width) / 2, (current.h - height) / 2));
+    let loc = from + Point::from(((current.w - width) / 2, (current.h - height) / 2));
+    let (size, loc) = state.tile_resized(&element, from, current, Size::from((width, height)), loc);
     // Raise a client, as `move` does; leave a stand-in's z-order alone, as
     // `move` also does.
     let raise = matches!(element, StageWindow::Client(_));
     // Absolute: this rect is the whole answer, so there is no promise for a later
     // call to reconcile against.
-    let given = state.resize_element_to(&element, Size::from((width, height)), loc, raise, None);
+    let given = state.resize_element_to(&element, size, loc, raise, None);
     if let StageWindow::Client(window) = &element {
         state.pointer_follows(window);
     }

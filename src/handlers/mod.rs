@@ -137,6 +137,15 @@ impl SeatHandler for DriftWm {
 impl SelectionHandler for DriftWm {
     type SelectionUserData = ();
 
+    fn new_selection(
+        &mut self,
+        ty: smithay::wayland::selection::SelectionTarget,
+        source: Option<smithay::wayland::selection::SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+        self.annotation_selection_changed(ty, source);
+    }
+
     fn send_selection(
         &mut self,
         _ty: smithay::wayland::selection::SelectionTarget,

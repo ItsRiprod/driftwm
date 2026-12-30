@@ -894,6 +894,9 @@ impl DriftWm {
             );
             return (canvas, window.geometry().size);
         }
+        if let Some(cell) = self.tile_filled_rect(window) {
+            return cell;
+        }
         let loc = self.stage.position_of(window).unwrap_or_default();
         (loc, window.geometry().size)
     }

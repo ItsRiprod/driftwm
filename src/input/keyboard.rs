@@ -213,7 +213,8 @@ impl DriftWm {
                     return FilterResult::Intercept(None);
                 }
 
-                if state.annotation_key(modifiers, sym, keycode_u32) {
+                let raw_sym = handle.raw_latin_sym_or_raw_current_sym();
+                if state.annotation_key(modifiers, sym, raw_sym, keycode_u32) {
                     state.suppressed_keys.insert(keycode_u32);
                     return FilterResult::Intercept(None);
                 }
@@ -291,7 +292,9 @@ impl DriftWm {
                 // Non-repeatable action pressed — cancel any active repeat
                 self.held_action = None;
             }
-            self.execute_action(action);
+            if self.driftly_key_confirmed(action) {
+                self.execute_action(action);
+            }
         }
 
         // Run the tap action after the modifier events were forwarded above.

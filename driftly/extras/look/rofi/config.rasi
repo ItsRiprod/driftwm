@@ -1,0 +1,20 @@
+configuration {
+    modi:                "drun,run,window";
+    show-icons:          true;
+    terminal:            "foot";
+    drun-display-format: "{name}";
+    display-drun:        "Apps";
+    display-run:         "Run";
+    display-window:      "Windows";
+    display-calc:        "Calc";
+    matching:            "fuzzy";
+    sort:                true;
+    sorting-method:      "fzf";
+    case-sensitive:      false;
+    hover-select:        true;
+    me-select-entry:     "";
+    me-accept-entry:     "MousePrimary";
+    kb-cancel:           "Escape,Super+space";
+}
+
+@theme "theme.rasi"

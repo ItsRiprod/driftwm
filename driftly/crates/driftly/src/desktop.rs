@@ -14,7 +14,27 @@ use crate::daemon::{Msg, Responder};
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
-const DIALOG_TITLE: &str = "Link a note to a Markdown file";
+
+pub struct Dialog {
+    title: &'static str,
+    filter: &'static str,
+    globs: &'static [&'static str],
+    types: &'static [&'static str],
+}
+
+const MARKDOWN: Dialog = Dialog {
+    title: "Link a note to a Markdown file",
+    filter: "Markdown",
+    globs: &["*.md", "*.markdown"],
+    types: &["text/markdown"],
+};
+
+pub const PICTURE: Dialog = Dialog {
+    title: "Choose a wallpaper",
+    filter: "Pictures",
+    globs: &["*.png", "*.jpg", "*.jpeg"],
+    types: &["image/png", "image/jpeg"],
+};
 
 pub fn launch(mut command: Command) -> std::io::Result<()> {
     let mut child = command
@@ -85,7 +105,11 @@ pub fn answer(code: u32, uris: Option<Vec<String>>) -> Result<Option<String>, St
     }
 }
 
-fn choose(token: &str, folder: Option<&str>) -> Result<Option<String>, String> {
+pub fn choose(
+    token: &str,
+    folder: Option<&str>,
+    dialog: &Dialog,
+) -> Result<Option<String>, String> {
     let fail = |e: zbus::Error| format!("the file dialog is not available: {e}");
     let connection = Connection::session().map_err(fail)?;
     let unique = connection
@@ -100,14 +124,13 @@ fn choose(token: &str, folder: Option<&str>) -> Result<Option<String>, String> {
         .map_err(fail)?
         .build();
     let mut responses = MessageIterator::for_match_rule(rule, &connection, None).map_err(fail)?;
-    let filters = vec![(
-        "Markdown",
-        vec![
-            (0u32, "*.md"),
-            (0u32, "*.markdown"),
-            (1u32, "text/markdown"),
-        ],
-    )];
+    let patterns: Vec<(u32, &str)> = dialog
+        .globs
+        .iter()
+        .map(|glob| (0u32, *glob))
+        .chain(dialog.types.iter().map(|kind| (1u32, *kind)))
+        .collect();
+    let filters = vec![(dialog.filter, patterns)];
     let mut options: HashMap<&str, Value> = HashMap::from([
         ("handle_token", Value::from(token)),
         ("multiple", Value::from(false)),
@@ -124,7 +147,7 @@ fn choose(token: &str, folder: Option<&str>) -> Result<Option<String>, String> {
             PORTAL_PATH,
             Some("org.freedesktop.portal.FileChooser"),
             "OpenFile",
-            &("", DIALOG_TITLE, options),
+            &("", dialog.title, options),
         )
         .map_err(fail)?;
     let message = responses
@@ -142,7 +165,7 @@ fn choose(token: &str, folder: Option<&str>) -> Result<Option<String>, String> {
 
 pub fn choose_markdown(token: u64, folder: Option<String>, tx: Sender<Msg>) {
     std::thread::spawn(move || {
-        let chosen = choose(&format!("driftly{token}"), folder.as_deref());
+        let chosen = choose(&format!("driftly{token}"), folder.as_deref(), &MARKDOWN);
         let _ = tx.send(Msg::Portal(token, chosen));
     });
 }

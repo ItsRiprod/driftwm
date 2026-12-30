@@ -29,17 +29,17 @@ pub fn from_drag(tool: Tool, a: Point, b: Point, fill: bool) -> Option<Shape> {
         Tool::Rect => (dragged.w >= MIN_SIZE || dragged.h >= MIN_SIZE).then(|| Shape::Rect {
             rect: dragged.inflate(RECT_MARGIN, RECT_MARGIN),
             fill,
+            label: String::new(),
         }),
         Tool::Ellipse => (dragged.w >= MIN_SIZE || dragged.h >= MIN_SIZE).then(|| Shape::Ellipse {
             rect: dragged.inflate(ELLIPSE_MARGIN[0], ELLIPSE_MARGIN[1]),
             fill,
+            label: String::new(),
         }),
         Tool::Frame => (dragged.w >= MIN_SIZE && dragged.h >= MIN_SIZE).then(|| Shape::Frame {
             rect: dragged,
             title: String::new(),
             fill,
-            around: Vec::new(),
-            pad: 0.0,
             slot: None,
         }),
         Tool::Underline => (dragged.w.hypot(dragged.h) >= MIN_SIZE).then(|| Shape::Underline {

@@ -908,6 +908,9 @@ impl DriftWm {
                 self.clear_all_close_hovered();
             }
         }
+        if self.annotation_cursor(canvas_pos) {
+            return;
+        }
         if self.pointer_over.is_layer() {
             return;
         }

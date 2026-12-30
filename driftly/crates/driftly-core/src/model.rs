@@ -14,7 +14,6 @@ pub const MAX_TITLE: usize = 256;
 pub const MAX_TEXT: usize = 4000;
 pub const MAX_FILE_TEXT: usize = 64 * 1024;
 pub const MAX_PATH: usize = 4096;
-pub const MAX_AROUND: usize = 64;
 pub const MIN_SIZE: f64 = 4.0;
 pub const MIN_NOTE: f64 = 48.0;
 pub const MAX_NOTE: f64 = 4000.0;
@@ -243,11 +242,15 @@ pub enum Shape {
         rect: Rect,
         #[serde(default)]
         fill: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        label: String,
     },
     Ellipse {
         rect: Rect,
         #[serde(default)]
         fill: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        label: String,
     },
     Underline {
         from: Point,
@@ -262,10 +265,6 @@ pub enum Shape {
         title: String,
         #[serde(default)]
         fill: bool,
-        #[serde(default)]
-        around: Vec<u64>,
-        #[serde(default)]
-        pad: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         slot: Option<u8>,
     },
@@ -302,7 +301,9 @@ impl Shape {
     pub fn has_caption(&self) -> bool {
         match self {
             Shape::Frame { title, slot, .. } => !title.is_empty() || slot.is_some(),
-            Shape::Connector { label, .. } => !label.is_empty(),
+            Shape::Rect { label, .. }
+            | Shape::Ellipse { label, .. }
+            | Shape::Connector { label, .. } => !label.is_empty(),
             _ => false,
         }
     }
@@ -369,11 +370,10 @@ impl Shape {
         match self {
             Shape::Note { text, .. } => Some(text),
             Shape::Frame { title, .. } => Some(title),
-            Shape::Connector { label, .. } => Some(label),
-            Shape::Rect { .. }
-            | Shape::Ellipse { .. }
-            | Shape::Underline { .. }
-            | Shape::Freehand { .. } => None,
+            Shape::Rect { label, .. }
+            | Shape::Ellipse { label, .. }
+            | Shape::Connector { label, .. } => Some(label),
+            Shape::Underline { .. } | Shape::Freehand { .. } => None,
         }
     }
 
@@ -381,11 +381,10 @@ impl Shape {
         match self {
             Shape::Note { text, .. } => *text = value,
             Shape::Frame { title, .. } => *title = value,
-            Shape::Connector { label, .. } => *label = value,
-            Shape::Rect { .. }
-            | Shape::Ellipse { .. }
-            | Shape::Underline { .. }
-            | Shape::Freehand { .. } => return false,
+            Shape::Rect { label, .. }
+            | Shape::Ellipse { label, .. }
+            | Shape::Connector { label, .. } => *label = value,
+            Shape::Underline { .. } | Shape::Freehand { .. } => return false,
         }
         true
     }
@@ -449,7 +448,12 @@ impl Shape {
 
     fn validate(&self) -> Result<(), String> {
         match self {
-            Shape::Rect { rect, .. } | Shape::Ellipse { rect, .. } => validate_rect(rect),
+            Shape::Rect { rect, label, .. } | Shape::Ellipse { rect, label, .. } => {
+                if label.chars().count() > MAX_TITLE {
+                    return Err(format!("a label is at most {MAX_TITLE} characters"));
+                }
+                validate_rect(rect)
+            }
             Shape::Underline { from, to } => {
                 if point_in_range(from) && point_in_range(to) {
                     Ok(())
@@ -467,29 +471,14 @@ impl Shape {
                 Ok(())
             }
             Shape::Frame {
-                rect,
-                title,
-                around,
-                pad,
-                slot,
-                ..
+                rect, title, slot, ..
             } => {
                 if slot.is_some_and(|slot| !(1..=SLOTS).contains(&slot)) {
                     return Err(format!("a frame number is 1 to {SLOTS}"));
                 }
-                if around.is_empty() {
-                    validate_rect(rect)?;
-                } else if !rect.in_range() {
-                    return Err("the rectangle is out of range".into());
-                }
+                validate_rect(rect)?;
                 if title.chars().count() > MAX_TITLE {
                     return Err(format!("a title is at most {MAX_TITLE} characters"));
-                }
-                if around.len() > MAX_AROUND {
-                    return Err(format!("a frame fits at most {MAX_AROUND} windows"));
-                }
-                if !pad.is_finite() || !(0.0..=1000.0).contains(pad) {
-                    return Err("the frame padding must be 0 to 1000".into());
                 }
                 Ok(())
             }
@@ -701,13 +690,11 @@ mod tests {
     }
 
     #[test]
-    fn only_titled_or_numbered_frames_and_labeled_arrows_carry_a_caption() {
+    fn titled_or_numbered_frames_and_labeled_arrows_boxes_and_ellipses_carry_a_caption() {
         let frame = |title: &str, slot| Shape::Frame {
             rect: Rect::new(0.0, 0.0, 10.0, 10.0),
             title: title.into(),
             fill: false,
-            around: Vec::new(),
-            pad: 0.0,
             slot,
         };
         let arrow = |label: &str| Shape::Connector {
@@ -723,13 +710,21 @@ mod tests {
         assert!(!frame("", None).has_caption());
         assert!(arrow("calls").has_caption());
         assert!(!arrow("").has_caption());
-        assert!(
-            !Shape::Rect {
-                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
-                fill: true
-            }
-            .has_caption()
-        );
+        let boxed = |label: &str| Shape::Rect {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            fill: true,
+            label: label.into(),
+        };
+        assert!(!boxed("").has_caption());
+        assert!(boxed("db").has_caption());
+        let mut oval = Shape::Ellipse {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            fill: false,
+            label: String::new(),
+        };
+        assert!(oval.set_text("start".into()));
+        assert_eq!(oval.text(), Some("start"));
+        assert!(oval.has_caption());
     }
 
     #[test]
@@ -737,11 +732,13 @@ mod tests {
         let ok = item(Shape::Rect {
             rect: Rect::new(0.0, 0.0, 10.0, 10.0),
             fill: false,
+            label: String::new(),
         });
         assert!(ok.validate().is_ok());
         let infinite = item(Shape::Rect {
             rect: Rect::new(0.0, 0.0, f64::INFINITY, 10.0),
             fill: false,
+            label: String::new(),
         });
         assert!(infinite.validate().is_err());
         let nan = item(Shape::Underline {

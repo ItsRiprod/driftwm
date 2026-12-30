@@ -185,6 +185,9 @@ impl DriftWm {
         let Some(wl_surface) = window.wl_surface() else {
             return;
         };
+        if self.driftly_lock_refused(window) {
+            return;
+        }
         // A widget or pinned window has no free canvas space to grow into.
         if self.is_pinned(window)
             || config::applied_rule(&wl_surface).is_some_and(|r| r.is_widget())

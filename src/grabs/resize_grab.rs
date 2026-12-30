@@ -18,6 +18,7 @@ use smithay::{
 
 use smithay::input::pointer::CursorImageStatus;
 
+use crate::driftly::tiling::TileResize;
 use crate::state::{ClusterMember, ClusterResizeSnapshot, DriftWm, StageWindow, output_state};
 use driftwm::canvas::{self, CanvasLoc, CanvasPos, Chrome, canvas_to_screen};
 use driftwm::layout::snap::{SnapState, snap_resize_edges};
@@ -138,7 +139,9 @@ pub fn locked_ratio_for(window: &Window, initial_window_size: Size<i32, Logical>
     let surface = window.wl_surface()?;
     if initial_window_size.w > 0
         && initial_window_size.h > 0
-        && driftwm::config::applied_rule(&surface).is_some_and(|r| r.preserve_aspect_ratio)
+        && (driftwm::config::applied_rule(&surface).is_some_and(|r| r.preserve_aspect_ratio)
+            || crate::driftly::window::size_lock(window)
+                == Some(driftly_core::protocol::SizeLock::Ratio))
     {
         Some(initial_window_size.w as f64 / initial_window_size.h as f64)
     } else {
@@ -224,6 +227,7 @@ pub struct ResizeGrab {
     /// Snapshotted from the window's size at grab start. Always `None` for a
     /// stand-in (the rule lookup needs a surface).
     locked_ratio: Option<f64>,
+    tile: TileResize,
 }
 
 /// Project a canvas-space grab origin onto `output`'s screen space, returning it
@@ -253,6 +257,65 @@ pub fn has_left(edges: xdg_toplevel::ResizeEdge) -> bool {
 }
 pub fn has_right(edges: xdg_toplevel::ResizeEdge) -> bool {
     edges as u32 & 8 != 0
+}
+
+pub(crate) fn finish_client_resize(
+    data: &mut DriftWm,
+    window: &Window,
+    edges: xdg_toplevel::ResizeEdge,
+    initial_window_size: Size<i32, Logical>,
+    last_window_size: Size<i32, Logical>,
+    pinned_initial_screen_pos: Option<Point<i32, Logical>>,
+) {
+    // From the release, not the client's answer: a fit, fill or fullscreen
+    // in between would otherwise hand back the size from before the resize.
+    if last_window_size != initial_window_size && !data.placement_owns_size(window) {
+        data.stage.set_restore_size(window, last_window_size);
+    }
+    if let Some(toplevel) = window.toplevel() {
+        toplevel.with_pending_state(|state| {
+            state.states.unset(xdg_toplevel::State::Resizing);
+        });
+        toplevel.send_pending_configure();
+    }
+
+    if let Some(surface) = window.wl_surface().map(|s| s.into_owned()) {
+        with_states(&surface, |states| {
+            let cell = states
+                .data_map
+                .get_or_insert(|| RefCell::new(ResizeState::Idle));
+            // Carry the size the resize actually last committed at into the
+            // waiting state, so the settle commit still bumps blur even for
+            // a drag that ended back at its exact initial size (re-seeding
+            // from `initial_window_size` would miss that bump).
+            let last_committed_size = match *cell.borrow() {
+                ResizeState::Resizing {
+                    last_committed_size,
+                    ..
+                }
+                | ResizeState::WaitingForLastCommit {
+                    last_committed_size,
+                    ..
+                } => last_committed_size,
+                ResizeState::Idle => initial_window_size,
+            };
+            cell.replace(ResizeState::WaitingForLastCommit {
+                edges,
+                initial_screen_pos: pinned_initial_screen_pos,
+                last_committed_size,
+            });
+        });
+    }
+}
+
+pub(crate) fn send_resizing_configure(window: &Window, size: Size<i32, Logical>) {
+    if let Some(toplevel) = window.toplevel() {
+        toplevel.with_pending_state(|state| {
+            state.size = Some(size);
+            state.states.set(xdg_toplevel::State::Resizing);
+        });
+        toplevel.send_pending_configure();
+    }
 }
 
 impl PointerGrab<DriftWm> for ResizeGrab {
@@ -400,45 +463,15 @@ impl ResizeGrab {
         let ClusterMember::Client(window) = &self.target else {
             return;
         };
-        // From the release, not the client's answer: a fit, fill or fullscreen
-        // in between would otherwise hand back the size from before the resize.
-        if self.last_window_size != self.initial_window_size && !data.placement_owns_size(window) {
-            data.stage.set_restore_size(window, self.last_window_size);
-        }
-        if let Some(toplevel) = window.toplevel() {
-            toplevel.with_pending_state(|state| {
-                state.states.unset(xdg_toplevel::State::Resizing);
-            });
-            toplevel.send_pending_configure();
-        }
-
-        if let Some(surface) = window.wl_surface().map(|s| s.into_owned()) {
-            with_states(&surface, |states| {
-                let cell = states
-                    .data_map
-                    .get_or_insert(|| RefCell::new(ResizeState::Idle));
-                // Carry the size the resize actually last committed at into the
-                // waiting state, so the settle commit still bumps blur even for
-                // a drag that ended back at its exact initial size (re-seeding
-                // from `initial_window_size` would miss that bump).
-                let last_committed_size = match *cell.borrow() {
-                    ResizeState::Resizing {
-                        last_committed_size,
-                        ..
-                    }
-                    | ResizeState::WaitingForLastCommit {
-                        last_committed_size,
-                        ..
-                    } => last_committed_size,
-                    ResizeState::Idle => self.initial_window_size,
-                };
-                cell.replace(ResizeState::WaitingForLastCommit {
-                    edges: self.edges,
-                    initial_screen_pos: self.pinned_initial_screen_pos,
-                    last_committed_size,
-                });
-            });
-        }
+        finish_client_resize(
+            data,
+            window,
+            self.edges,
+            self.initial_window_size,
+            self.last_window_size,
+            self.pinned_initial_screen_pos,
+        );
+        data.tile_resize_end(&self.tile);
     }
 
     /// Pointer resize grab. The screen anchor reads `output`'s live camera and
@@ -479,6 +512,7 @@ impl ResizeGrab {
             touch_start: None,
             touch_slots: 0,
             locked_ratio,
+            tile: TileResize::default(),
         }
     }
 
@@ -568,13 +602,7 @@ impl ResizeGrab {
         let resized = new_size != self.last_window_size;
         if resized {
             self.last_window_size = new_size;
-            if let Some(toplevel) = window.toplevel() {
-                toplevel.with_pending_state(|state| {
-                    state.size = Some(new_size);
-                    state.states.set(xdg_toplevel::State::Resizing);
-                });
-                toplevel.send_pending_configure();
-            }
+            send_resizing_configure(window, new_size);
         }
         (self.last_clamped_location, resized)
     }
@@ -757,6 +785,13 @@ impl ResizeGrab {
         }
 
         (new_w, new_h) = self.bend_to_locked_ratio(new_w, new_h);
+        let tiled = data.tile_resize_begin(
+            &mut self.tile,
+            element,
+            (self.edges, self.locked_ratio.is_some()),
+            self.initial_window_location,
+            self.initial_window_size,
+        );
 
         // Clamp to declared min/max (also enforces the per-axis floor; the
         // stand-in arm's constraints fold `MIN_SUSPENDED_SIZE` in here).
@@ -770,7 +805,7 @@ impl ResizeGrab {
 
         // Snap active resize edges to nearby windows. Skipped under a locked
         // ratio: snapping one axis would fight the ratio-derived axis.
-        if data.config.snap_enabled && self.locked_ratio.is_none() {
+        if data.config.snap_enabled && self.locked_ratio.is_none() && !tiled {
             #[allow(clippy::mutable_key_type)]
             let excludes = self.cluster_resize.exclude_set(&data.stage);
             let (others, self_bar, self_bw) = data.snap_targets(element, &excludes);
@@ -802,6 +837,7 @@ impl ResizeGrab {
         if self.locked_ratio.is_none() {
             (new_w, new_h) = self.fence_cascade(data, new_w, new_h);
         }
+        (new_w, new_h) = data.tile_resize_step(&mut self.tile, new_w, new_h);
 
         // A locked ratio drives the non-dragged axis geometrically; the cluster
         // snapshot only classified members against the dragged edges, so
@@ -843,15 +879,7 @@ impl ResizeGrab {
             data.end_element_animation(element);
             self.last_window_size = new_size;
             match element {
-                StageWindow::Client(window) => {
-                    if let Some(toplevel) = window.toplevel() {
-                        toplevel.with_pending_state(|state| {
-                            state.size = Some(new_size);
-                            state.states.set(xdg_toplevel::State::Resizing);
-                        });
-                        toplevel.send_pending_configure();
-                    }
-                }
+                StageWindow::Client(window) => send_resizing_configure(window, new_size),
                 // A stand-in has no client to configure: write the size `Cell`
                 // and reposition so a left/top drag keeps the opposite edge
                 // fixed; the render pass rebuilds its chrome from the new size.

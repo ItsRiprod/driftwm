@@ -1,0 +1,23 @@
+* {
+    font-family: "Hack", "Noto Sans", sans-serif;
+    font-size: 12px;
+    border: none;
+    border-radius: 0;
+    min-height: 0;
+}
+window#waybar { background: rgba(20, 20, 24, 0.85); color: #d8d8d8; }
+#workspaces button { padding: 0 6px; color: #888; background: transparent; }
+#workspaces button.active { color: #33ccff; border-bottom: 2px solid #33ccff; }
+#workspaces button.urgent { color: #ff6633; }
+#custom-window { padding-left: 8px; color: #aaa; }
+#taskbar button { padding: 0 4px; background: transparent; }
+#taskbar button.active { border-bottom: 2px solid #33ccff; }
+#clock, #idle_inhibitor, #pulseaudio, #backlight, #network, #battery, #tray { padding: 0 8px; }
+#idle_inhibitor.activated { color: #00ff99; }
+#battery.warning  { color: #ffcc33; }
+#battery.critical { color: #ff3355; }
+#battery.charging { color: #00ff99; }
+#pulseaudio.muted, #network.disconnected { color: #777; }
+#custom-power { padding: 0 10px; color: #ff6680; }
+#custom-rec.recording { color: #ffffff; background: #e0243f; padding: 0 10px; border-radius: 6px; margin: 3px 4px; }
+#custom-rec.muted { color: #ffcc33; padding: 0 8px; }

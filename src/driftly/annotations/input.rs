@@ -1,9 +1,10 @@
-use std::borrow::Cow;
-
 use driftly_core::edit::{self, Handle};
-use driftly_core::model::{Anchor, Id, Point, Rect, Shape};
-use driftly_core::protocol::{Change, Event, Pick, PickMode, Picked, SelectMode, WindowRef};
-use driftly_core::tools;
+use driftly_core::model::{Anchor, Id, Layer, Point, Rect, Shape};
+use driftly_core::protocol::{
+    Carried, CarriedWindow, Change, Event, Pick, PickMode, Picked, SelectMode, WindowRef,
+};
+use driftly_core::tiling;
+use driftly_core::tools::{self, Tool};
 use smithay::backend::input::{ButtonState, InputTime};
 use smithay::input::SeatHandler;
 use smithay::input::keyboard::{Keysym, ModifiersState, keysyms};
@@ -16,7 +17,7 @@ use smithay::utils::{Logical, Point as SmithayPoint, SERIAL_COUNTER};
 use super::{Candidate, Drag, PickState};
 use crate::state::DriftWm;
 use driftwm::canvas::{CanvasPos, canvas_to_screen};
-use driftwm::config::{BTN_LEFT, BTN_RIGHT, ModKey, Modifiers};
+use driftwm::config::{BTN_LEFT, BTN_RIGHT, Modifiers};
 
 const DRAG_THRESHOLD: f64 = 3.0;
 const CONNECT_DRAG: f64 = 6.0;
@@ -26,11 +27,17 @@ fn canvas_point(location: SmithayPoint<f64, Logical>) -> Point {
     [location.x, location.y]
 }
 
+struct Carry {
+    windows: Vec<CarriedWindow>,
+    by: SmithayPoint<i32, Logical>,
+}
+
 enum GrabMode {
     Move {
         originals: Vec<Drag>,
         handle: Option<(Handle, Point)>,
         link: Option<(Id, usize, usize)>,
+        carry: Option<Carry>,
     },
     Marquee {
         mode: SelectMode,
@@ -44,14 +51,22 @@ pub struct ItemGrab {
     moved: bool,
 }
 
+fn part_icon(held: Option<Handle>, note: bool, pressed: bool) -> CursorIcon {
+    match held {
+        Some(Handle::Right) => CursorIcon::EwResize,
+        Some(Handle::Bottom) => CursorIcon::NsResize,
+        Some(Handle::BottomRight) if note => CursorIcon::NwseResize,
+        Some(_) => CursorIcon::Crosshair,
+        None if pressed => CursorIcon::Grabbing,
+        None => CursorIcon::Grab,
+    }
+}
+
 fn moved_shape(original: &Shape, handle: Option<(Handle, Point)>, dx: f64, dy: f64) -> Shape {
     match handle {
         Some((handle, at)) => edit::reshape(original, handle, [at[0] + dx, at[1] + dy]),
         None => {
             let mut shape = original.clone();
-            if let Shape::Frame { around, .. } = &mut shape {
-                around.clear();
-            }
             shape.translate(dx, dy);
             shape
         }
@@ -64,6 +79,7 @@ impl ItemGrab {
         data: &mut DriftWm,
         originals: &[Drag],
         handle: Option<(Handle, Point)>,
+        carry: Option<Carry>,
         at: SmithayPoint<f64, Logical>,
     ) {
         let mut dragged = std::mem::take(&mut data.annotations.drag);
@@ -91,7 +107,19 @@ impl ItemGrab {
                 shape: drag.shape,
             })
             .collect();
-        data.commit_annotation_changes(changes);
+        if !changes.is_empty() {
+            data.annotations.last_click = None;
+        }
+        let carried = carry
+            .filter(|carry| carry.by != SmithayPoint::from((0, 0)) && !carry.windows.is_empty())
+            .map(|carry| Carried {
+                windows: carry.windows,
+                by: [f64::from(carry.by.x), f64::from(carry.by.y)],
+            });
+        if let Some(carried) = &carried {
+            data.tile_carried(&carried.windows);
+        }
+        data.commit_annotation_changes(changes, carried);
     }
 
     fn finish_marquee(
@@ -102,11 +130,15 @@ impl ItemGrab {
         at: SmithayPoint<f64, Logical>,
     ) {
         if !self.moved {
-            if let Some(id) = under {
-                data.emit_annotation(&Event::Selected {
-                    ids: vec![id],
-                    mode: SelectMode::Toggle,
-                });
+            let ids = match (under, mode) {
+                (Some(id), _) => Some((vec![id], SelectMode::Toggle)),
+                (None, SelectMode::Replace) if !data.annotations.selected.is_empty() => {
+                    Some((Vec::new(), SelectMode::Replace))
+                }
+                (None, _) => None,
+            };
+            if let Some((ids, mode)) = ids {
+                data.emit_annotation(&Event::Selected { ids, mode });
             }
             return;
         }
@@ -143,10 +175,22 @@ impl PointerGrab<DriftWm> for ItemGrab {
             return;
         }
         self.moved = true;
-        match &self.mode {
+        match &mut self.mode {
             GrabMode::Move {
-                originals, handle, ..
+                originals,
+                handle,
+                carry,
+                ..
             } => {
+                let (dx, dy) = match carry {
+                    Some(carry) => {
+                        let by = SmithayPoint::from((dx.round() as i32, dy.round() as i32));
+                        data.tile_carry(&carry.windows, by - carry.by);
+                        carry.by = by;
+                        (f64::from(by.x), f64::from(by.y))
+                    }
+                    None => (dx, dy),
+                };
                 data.annotations.drag = originals
                     .iter()
                     .map(|original| Drag {
@@ -176,25 +220,37 @@ impl PointerGrab<DriftWm> for ItemGrab {
             return;
         }
         let at = handle.current_location();
-        match &self.mode {
+        match &mut self.mode {
             GrabMode::Move {
                 originals,
                 handle,
                 link,
+                carry,
             } => {
-                self.drop_moved(data, originals, *handle, at);
+                let (originals, handle, link) = (std::mem::take(originals), *handle, *link);
+                let carry = carry.take();
+                self.drop_moved(data, &originals, handle, carry, at);
                 if !self.moved
-                    && let Some((id, line, index)) = *link
+                    && let Some((id, line, index)) = link
                 {
                     data.emit_annotation(&Event::LinkWanted { id, line, index });
                 }
             }
-            GrabMode::Marquee { mode, under } => self.finish_marquee(data, *mode, *under, at),
+            GrabMode::Marquee { mode, under } => {
+                let (mode, under) = (*mode, *under);
+                self.finish_marquee(data, mode, under, at);
+            }
         }
         handle.unset_grab(self, data, event.serial, event.time, true);
     }
 
     fn unset(&mut self, data: &mut DriftWm) {
+        if let GrabMode::Move {
+            carry: Some(carry), ..
+        } = &mut self.mode
+        {
+            data.tile_carry(&carry.windows, SmithayPoint::from((0, 0)) - carry.by);
+        }
         data.annotations.grab_active = false;
         data.annotations.drag.clear();
         data.annotations.marquee = None;
@@ -270,10 +326,11 @@ impl PointerGrab<DriftWm> for PickGrab {
 }
 
 impl DriftWm {
-    fn commit_annotation_changes(&mut self, changes: Vec<Change>) {
+    fn commit_annotation_changes(&mut self, changes: Vec<Change>, carried: Option<Carried>) {
         if changes.is_empty() {
             return;
         }
+        let layouts = self.tile_layouts();
         for change in &changes {
             if let Some(item) = self
                 .annotations
@@ -285,7 +342,12 @@ impl DriftWm {
             }
         }
         let revision = self.annotations.revise();
-        self.emit_annotation(&Event::Changed { changes, revision });
+        self.tile_reshaped(layouts);
+        self.emit_annotation(&Event::Changed {
+            changes,
+            revision,
+            carried,
+        });
     }
 
     pub(super) fn screen_of(
@@ -372,21 +434,29 @@ impl DriftWm {
         if button == BTN_RIGHT {
             return !typing && self.annotation_context(canvas, &modifiers);
         }
-        if button != BTN_LEFT || self.annotations.locked || self.annotations.shown().is_empty() {
+        if button != BTN_LEFT || self.annotations.locked {
             return false;
         }
         let screen = self.screen_of(canvas);
-        if let Some(mode) = self.marquee_mode(&modifiers) {
-            let under = self.annotation_under(screen, canvas);
+        let alone = modifiers.alt;
+        let under = match alone {
+            true => self.annotation_frame_grip_under(screen, canvas),
+            false => self.annotation_under(screen, canvas),
+        };
+        if let Some(mode) = self.marquee_mode(&modifiers, canvas, under) {
             let grab = GrabMode::Marquee { mode, under };
             self.start_item_grab(grab, CursorIcon::Crosshair, canvas, button, state, time);
             return true;
         }
-        if modifiers.ctrl || modifiers.alt || modifiers.logo {
+        if self.annotations.shown().is_empty() {
             return false;
         }
-        let handled = self
-            .annotation_handle_under(screen, canvas)
+        if modifiers.ctrl || modifiers.logo || (alone && under.is_none()) {
+            return false;
+        }
+        let handled = (!alone)
+            .then(|| self.annotation_handle_under(screen, canvas))
+            .flatten()
             .filter(|(id, ..)| {
                 !typing
                     || self
@@ -396,7 +466,7 @@ impl DriftWm {
             });
         let (id, handle) = match handled {
             Some((id, handle, at)) => (id, Some((handle, at))),
-            None => match self.annotation_under(screen, canvas) {
+            None => match under {
                 Some(id) => (id, None),
                 None => {
                     if !modifiers.shift && !self.annotations.selected.is_empty() {
@@ -416,8 +486,7 @@ impl DriftWm {
         let Some(clicked) = self
             .annotations
             .item(id)
-            .and_then(|item| self.annotation_shape(item))
-            .map(Cow::into_owned)
+            .map(|item| self.annotations.local_shape(item).clone())
         else {
             return false;
         };
@@ -444,46 +513,128 @@ impl DriftWm {
             && note
         {
             self.annotations.last_click = None;
-            self.commit_annotation_changes(vec![Change {
-                id,
-                shape: edit::auto(&clicked, handle),
-            }]);
+            self.commit_annotation_changes(
+                vec![Change {
+                    id,
+                    shape: edit::auto(&clicked, handle),
+                }],
+                None,
+            );
             self.swallowed_buttons.insert(button);
             return true;
         }
         if again && handle.is_none() && clicked.text().is_some() {
             self.annotations.last_click = None;
-            self.emit_annotation(&Event::EditWanted { id });
+            self.emit_annotation(&Event::EditWanted {
+                id,
+                at: Some(canvas_point(canvas)),
+            });
+            self.swallowed_buttons.insert(button);
+            return true;
         }
         let selected = &self.annotations.selected;
-        let originals = if handle.is_none() && selected.len() > 1 && selected.contains(&id) {
+        let group = handle.is_none() && selected.len() > 1 && selected.contains(&id);
+        let carries = matches!(clicked, Shape::Frame { .. })
+            && self
+                .annotations
+                .item(id)
+                .is_some_and(|item| !matches!(item.layer, Layer::Attached(_)));
+        let (marks, carry) = match !group && !alone && handle.is_none() && carries {
+            true => {
+                let (marks, windows) = self.frame_load(id, &clicked);
+                let by = SmithayPoint::from((0, 0));
+                (marks, Some(Carry { windows, by }))
+            }
+            false => (Vec::new(), None),
+        };
+        let originals = if group {
             selected
                 .iter()
                 .filter_map(|id| {
                     let item = self.annotations.item(*id)?;
                     Some(Drag {
                         id: *id,
-                        shape: self.annotation_shape(item)?.into_owned(),
+                        shape: self.annotations.local_shape(item).clone(),
                     })
                 })
                 .collect()
         } else {
-            vec![Drag { id, shape: clicked }]
+            std::iter::once(Drag { id, shape: clicked })
+                .chain(marks)
+                .collect()
         };
-        let icon = match held {
-            Some(Handle::Right) => CursorIcon::EwResize,
-            Some(Handle::Bottom) => CursorIcon::NsResize,
-            Some(Handle::BottomRight) if note => CursorIcon::NwseResize,
-            Some(_) => CursorIcon::Crosshair,
-            None => CursorIcon::Grabbing,
-        };
+        let icon = part_icon(held, note, true);
         let grab = GrabMode::Move {
             originals,
             handle,
             link,
+            carry,
         };
         self.start_item_grab(grab, icon, canvas, button, state, time);
         true
+    }
+
+    fn frame_load(&self, frame: Id, shape: &Shape) -> (Vec<Drag>, Vec<CarriedWindow>) {
+        let rect = shape.bounds();
+        let marks = self
+            .annotation_query()
+            .into_iter()
+            .filter(|resolved| resolved.id != frame)
+            .filter(|resolved| {
+                resolved
+                    .bounds
+                    .is_some_and(|bounds| tiling::majority(&rect, &bounds))
+            })
+            .filter_map(|resolved| {
+                let item = self.annotations.item(resolved.id)?;
+                (!matches!(item.layer, Layer::Attached(_))).then(|| Drag {
+                    id: item.id,
+                    shape: self.annotations.local_shape(item).clone(),
+                })
+            })
+            .collect();
+        (marks, self.tile_inside(&rect))
+    }
+
+    fn annotation_cursor_icon(&self, canvas: SmithayPoint<f64, Logical>) -> Option<CursorIcon> {
+        if self.annotations.locked || self.annotations.shown().is_empty() {
+            return None;
+        }
+        let point = canvas_point(canvas);
+        if self
+            .annotation_edit_rect()
+            .is_some_and(|rect| rect.contains(point))
+        {
+            return Some(CursorIcon::Text);
+        }
+        let screen = self.screen_of(canvas);
+        if let Some((id, handle, _)) = self.annotation_handle_under(screen, canvas) {
+            let note = self
+                .annotations
+                .item(id)
+                .is_some_and(|item| matches!(item.shape, Shape::Note { .. }));
+            return Some(part_icon(Some(handle), note, false));
+        }
+        self.annotation_under(screen, canvas)
+            .map(|_| part_icon(None, false, false))
+    }
+
+    pub(crate) fn annotation_cursor(&mut self, canvas: SmithayPoint<f64, Logical>) -> bool {
+        match self.annotation_cursor_icon(canvas) {
+            Some(icon) => {
+                self.annotations.hovering = true;
+                self.cursor.decoration_cursor = true;
+                self.cursor.cursor_status = CursorImageStatus::Named(icon);
+                true
+            }
+            None => {
+                if std::mem::take(&mut self.annotations.hovering) {
+                    self.cursor.decoration_cursor = false;
+                    self.cursor.cursor_status = CursorImageStatus::default_named();
+                }
+                false
+            }
+        }
     }
 
     fn annotation_context(
@@ -529,26 +680,25 @@ impl DriftWm {
         true
     }
 
-    fn marquee_mode(&self, modifiers: &ModifiersState) -> Option<SelectMode> {
-        let mod_key = self.config.mod_key;
-        let gesture = Modifiers {
-            alt: true,
-            logo: mod_key == ModKey::Super,
-            mod3: mod_key == ModKey::Mod3,
+    fn marquee_mode(
+        &self,
+        modifiers: &ModifiersState,
+        canvas: SmithayPoint<f64, Logical>,
+        under: Option<Id>,
+    ) -> Option<SelectMode> {
+        if self.annotations.mode.is_none() || self.annotations.editing.is_some() {
+            return None;
+        }
+        let held = Modifiers::from_state(modifiers);
+        let shift = Modifiers {
+            shift: true,
             ..Modifiers::EMPTY
         };
-        let held = Modifiers::from_state(modifiers);
-        if held == gesture {
-            Some(SelectMode::Replace)
-        } else if held
-            == (Modifiers {
-                shift: true,
-                ..gesture
-            })
-        {
-            Some(SelectMode::Add)
-        } else {
-            None
+        let open = || under.is_none() && self.window_ref_under(canvas).is_none();
+        match () {
+            () if held == Modifiers::EMPTY && open() => Some(SelectMode::Replace),
+            () if held == shift && (under.is_some() || open()) => Some(SelectMode::Add),
+            () => None,
         }
     }
 
@@ -591,6 +741,15 @@ impl DriftWm {
     pub(crate) fn begin_annotation_pick(&mut self, pick: Pick) -> Result<(), String> {
         self.finish_annotation_edit();
         self.close_annotation_menu();
+        if let Some(armed) = self.annotations.pick.as_mut().filter(|armed| {
+            armed.pick.tool == pick.tool
+                && std::mem::discriminant(&armed.pick.mode) == std::mem::discriminant(&pick.mode)
+        }) {
+            let token = std::mem::replace(&mut armed.pick, pick).token;
+            self.emit_annotation(&Event::PickCancelled { token });
+            self.mark_all_dirty();
+            return Ok(());
+        }
         let pointer = self.seat.get_pointer().unwrap();
         if self.annotations.grab_active {
             self.cancel_annotation_pick();
@@ -599,6 +758,7 @@ impl DriftWm {
             return Err("the pointer is busy with another drag".into());
         }
         let location = pointer.current_location();
+        self.annotation_notice_clear();
         self.annotations.pick = Some(PickState {
             pick,
             cursor: canvas_point(location),
@@ -607,7 +767,6 @@ impl DriftWm {
             stroke: Vec::new(),
             from: None,
             candidate: None,
-            chosen: Vec::new(),
         });
         self.annotations.grab_active = true;
         self.cursor.grab_cursor = true;
@@ -650,27 +809,29 @@ impl DriftWm {
         &mut self,
         modifiers: &ModifiersState,
         sym: Keysym,
+        raw: Option<Keysym>,
         keycode: u32,
     ) -> bool {
         if self.annotations.menu.is_some() {
             return self.annotation_menu_key(modifiers, sym);
         }
+        if self.annotations.pick.is_some() {
+            if self.annotation_pick_key(sym) {
+                return true;
+            }
+        } else if self.annotations.editing.is_some() {
+            return self.annotation_edit_key(modifiers, sym, keycode);
+        }
+        self.annotation_mode_key(modifiers, sym, raw)
+    }
+
+    fn annotation_pick_key(&mut self, sym: Keysym) -> bool {
         let Some(pick) = &self.annotations.pick else {
-            return self.annotations.editing.is_some()
-                && self.annotation_edit_key(modifiers, sym, keycode);
+            return false;
         };
         match (sym.raw(), &pick.pick.mode) {
             (keysyms::KEY_Escape, _) => {
                 self.cancel_annotation_pick();
-                true
-            }
-            (keysyms::KEY_Return | keysyms::KEY_KP_Enter, PickMode::Windows) => {
-                if pick.chosen.is_empty() {
-                    self.cancel_annotation_pick();
-                } else {
-                    let windows = pick.chosen.clone();
-                    self.finish_annotation_pick(Picked::Windows { windows });
-                }
                 true
             }
             (keysyms::KEY_Return | keysyms::KEY_KP_Enter, PickMode::Place { size }) => {
@@ -685,7 +846,6 @@ impl DriftWm {
     fn pick_candidate(&self, canvas: SmithayPoint<f64, Logical>) -> Option<Candidate> {
         let (items, windows) = match self.annotations.pick.as_ref()?.pick.mode {
             PickMode::Target { items, windows } => (items, windows),
-            PickMode::Windows => (false, true),
             PickMode::Connect { .. } => {
                 return match self.anchor_under(canvas, u64::MAX) {
                     Anchor::Item(id) => Some(Candidate::Item(id)),
@@ -749,17 +909,6 @@ impl DriftWm {
                 Candidate::Item(id) => Some(Picked::Item { id }),
                 Candidate::Window(window) => Some(Picked::Window { window }),
             },
-            PickMode::Windows => {
-                if let Some(Candidate::Window(window)) = pick.candidate.clone() {
-                    match pick.chosen.iter().position(|chosen| chosen.id == window.id) {
-                        Some(index) => {
-                            pick.chosen.remove(index);
-                        }
-                        None => pick.chosen.push(window),
-                    }
-                }
-                None
-            }
         }
     }
 
@@ -785,7 +934,11 @@ impl DriftWm {
             tools::from_stroke(&stroke)
         } else {
             tools::from_drag(tool, from, canvas_point(location), fill)
-        }?;
-        Some(Picked::Drawn { shape, window })
+        };
+        match (shape, window) {
+            (Some(shape), window) => Some(Picked::Drawn { shape, window }),
+            (None, Some(window)) if tool == Tool::Frame => Some(Picked::Window { window }),
+            (None, _) => None,
+        }
     }
 }

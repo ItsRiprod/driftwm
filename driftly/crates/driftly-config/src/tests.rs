@@ -217,8 +217,19 @@ fn the_whiteboard_module_starts_the_daemon_and_binds_its_keys() {
         json!("spawn driftly --notify note")
     );
     assert_eq!(
-        config["keybindings"]["mod+alt+Return"],
-        json!("spawn driftly --notify run")
+        config["keybindings"]["mod+alt+space"],
+        json!("spawn driftly --notify mode toggle")
+    );
+    let whiteboard: Vec<&str> = loaded
+        .binds
+        .iter()
+        .filter(|b| b.site.starts_with("driftly.whiteboard"))
+        .map(|b| b.trigger.as_str())
+        .collect();
+    assert_eq!(
+        whiteboard,
+        ["mod+alt+space", "mod+alt+n", "mod+alt+shift+n", "mod+alt+f"],
+        "everything else is a key of the whiteboard mode"
     );
     assert_eq!(
         config["keybindings"]["mod+1"],

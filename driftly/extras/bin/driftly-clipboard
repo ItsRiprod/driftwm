@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+command -v cliphist >/dev/null || {
+    notify-send "Clipboard" "cliphist is not installed"
+    exit 1
+}
+sel=$(cliphist list | rofi -dmenu -i -p "Clipboard" -display-columns 2 \
+    -kb-custom-1 "Alt+d" -kb-custom-2 "Alt+w" \
+    -mesg "Enter: copy · Alt+D: delete · Alt+W: clear all")
+rc=$?
+case $rc in
+    0) [[ -n $sel ]] && cliphist decode <<<"$sel" | wl-copy ;;
+    10) [[ -n $sel ]] && cliphist delete <<<"$sel" && exec "$0" ;;
+    11) cliphist wipe && notify-send "Clipboard" "History cleared" ;;
+esac

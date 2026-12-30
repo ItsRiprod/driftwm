@@ -1,6 +1,8 @@
 mod actions;
+mod clipboard;
 mod links;
 mod runs;
+mod welcome;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -11,7 +13,8 @@ use driftly_core::model::{
     SLOTS, Shape, Style,
 };
 use driftly_core::protocol::{
-    Change, Event, Menu, Pick, PickMode, Picked, Request, Resolved, Response, SelectMode, WindowRef,
+    Carried, Change, Event, Menu, Pick, PickMode, Picked, Request, Resolved, Response, SelectMode,
+    WindowRef,
 };
 use driftly_core::tiling::{self, Direction};
 use driftly_core::tools::Tool;
@@ -20,15 +23,15 @@ use serde_json::{Value, json};
 
 use crate::board::{Binding, Board, Object, Placement, SavedWindow, Snapshot, Store, valid_name};
 use crate::command::{
-    ArrowArgs, BoardAction, Command, FitTarget, Flag, FrameAction, FrameTarget, Geometry, LayerArg,
-    MarkArgs, NoteArgs, Reply, SetArgs, Switch, Target, flip,
+    ArrowArgs, BoardAction, Bound, Command, FitTarget, Flag, FrameAction, FrameTarget, Geometry,
+    LayerArg, MarkArgs, NoteArgs, Reply, SetArgs, Switch, Target, flip,
 };
 use crate::compositor::{Compositor, StateInfo, WindowInfo};
 use crate::config::Config;
 use crate::daemon::{Msg, Responder};
 use crate::frame::{self, Frame, View};
 use crate::history::{History, Placeholder};
-use crate::paths::Places;
+use crate::paths::{Places, Welcome};
 use crate::published::Published;
 use crate::snapshot::{self, Resolution};
 
@@ -36,6 +39,7 @@ const DUPLICATE_OFFSET: f64 = 24.0;
 const FIT_MARGIN: f64 = 80.0;
 const DEFAULT_BOARD: &str = "default";
 const FRAME_SPACING: f64 = 200.0;
+const NO_FRAME: &str = "No frame in view";
 
 #[derive(Default)]
 struct Pen {
@@ -53,6 +57,7 @@ struct Saved {
 }
 
 struct NewMark {
+    select: bool,
     tool: Tool,
     layer: Option<LayerArg>,
     fill: bool,
@@ -62,6 +67,7 @@ struct NewMark {
 }
 
 struct NewArrow {
+    select: bool,
     route: Route,
     heads: Heads,
     dashed: bool,
@@ -74,7 +80,6 @@ struct NewArrow {
 enum Action {
     Draw(NewMark),
     Connect(NewArrow),
-    Around(NewMark),
     Select,
     Remove,
     Attach(Vec<Id>),
@@ -82,10 +87,29 @@ enum Action {
     Actions,
 }
 
+impl Action {
+    fn chosen(mut self, select: bool) -> Self {
+        match &mut self {
+            Action::Draw(mark) => mark.select = select,
+            Action::Connect(arrow) => arrow.select = select,
+            _ => {}
+        }
+        self
+    }
+}
+
 struct Pending {
     token: u64,
     action: Action,
     reply: Responder,
+    again: Option<Command>,
+    stay: bool,
+}
+
+impl Pending {
+    fn armed(&self) -> bool {
+        matches!(self.action, Action::Draw(_) | Action::Connect(_))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -115,6 +139,8 @@ pub struct Session {
     files: links::Files,
     runs: runs::Ledger,
     state: PathBuf,
+    welcome: Welcome,
+    message: PathBuf,
     next_token: u64,
     windows: Vec<WindowInfo>,
     dirty: bool,
@@ -123,8 +149,10 @@ pub struct Session {
     locked: bool,
     hide: bool,
     laser: bool,
+    mode: bool,
     jumps: HashMap<String, Jump>,
     mirrored: [Option<[i64; 2]>; SLOTS as usize],
+    clipboard: clipboard::Clipboard,
     pub quit: bool,
 }
 
@@ -283,10 +311,6 @@ fn attach_to(object: &mut Object, from: Point, window: &WindowRef) {
         .shape
         .translate(from[0] - window.rect.x, from[1] - window.rect.y);
     object.placement = Placement::Attached(binding_of(window));
-    object.around.clear();
-    if let Shape::Frame { pad, .. } = &mut object.shape {
-        *pad = 0.0;
-    }
 }
 
 fn binding_of(window: &WindowRef) -> Binding {
@@ -349,15 +373,36 @@ fn hint(action: &Action) -> &'static str {
             Tool::Ellipse => "Drag over what to circle  ·  Esc cancels",
             Tool::Underline => "Drag along what to underline  ·  Esc cancels",
             Tool::Freehand => "Hold the button and draw  ·  Esc cancels",
-            Tool::Frame => "Drag out the frame  ·  Esc cancels",
+            Tool::Frame => "Drag out the frame, or click a window to frame it  ·  Esc cancels",
         },
         Action::Connect(_) => "Click or drag from the start to the end  ·  Esc cancels",
-        Action::Around(_) => "Click each window to frame, then press Enter  ·  Esc cancels",
         Action::Select => "Click an annotation to select it  ·  Esc cancels",
         Action::Remove => "Click an annotation to delete it  ·  Esc cancels",
         Action::Attach(_) => "Click the window to attach to  ·  Esc cancels",
         Action::Paste(_) => "Click where the frame goes, or press Enter  ·  Esc cancels",
         Action::Actions => "Click an annotation for its actions  ·  Esc cancels",
+    }
+}
+
+fn tool(action: &Action) -> &'static str {
+    match action {
+        Action::Draw(mark) => match mark.tool {
+            Tool::Rect => "Box",
+            Tool::Ellipse => "Ellipse",
+            Tool::Underline => "Underline",
+            Tool::Freehand => "Highlighter",
+            Tool::Frame => "Frame",
+        },
+        Action::Connect(arrow) => match arrow.route {
+            Route::Straight => "Arrow",
+            Route::Elbow => "Right-angle arrow",
+            Route::Curve => "Curved arrow",
+        },
+        Action::Select => "Select",
+        Action::Remove => "Delete",
+        Action::Attach(_) => "Attach",
+        Action::Paste(_) => "Paste frame",
+        Action::Actions => "Actions",
     }
 }
 
@@ -380,10 +425,12 @@ impl Session {
             .unwrap_or_else(|| DEFAULT_BOARD.to_string());
         let mirrored = bookmarks(&mut compositor)?;
         let mut session = Self::new(config, config_error, tx, compositor, places, saved);
+        let no_board = session.store.list().is_empty();
         session.mirrored = mirrored;
         session.present(session.scale())?;
         session.open(&name);
         session.sync()?;
+        session.greet(no_board);
         Ok(session)
     }
 
@@ -415,6 +462,8 @@ impl Session {
             typing: None,
             runs: runs::Ledger::new(crate::runs::Runs::new(places.runs, tx.clone())),
             state: places.state,
+            welcome: places.welcome,
+            message: places.message,
             files: links::Files::new(tx, saved.unsaved),
             next_token: 1,
             windows: Vec::new(),
@@ -424,8 +473,10 @@ impl Session {
             locked: false,
             hide: false,
             laser: false,
+            mode: false,
             jumps: HashMap::new(),
             mirrored: [None; SLOTS as usize],
+            clipboard: clipboard::Clipboard::default(),
             quit: false,
         }
     }
@@ -435,11 +486,21 @@ impl Session {
     }
 
     fn present(&mut self, scale: f64) -> Result<(), String> {
-        self.compositor.request(&Request::Ui {
+        let ui = |config: &Config| Request::Ui {
             scale,
-            code_theme: self.config.code_theme,
-            runners: crate::runs::languages(&self.config.runners),
-        })?;
+            code_theme: config.code_theme,
+            runners: crate::runs::languages(&config.runners),
+            keys: config.keys.keys().cloned().collect(),
+        };
+        if let Err(error) = self.compositor.request(&ui(&self.config)) {
+            let builtin = Config::builtin().keys;
+            if self.config.keys == builtin {
+                return Err(error);
+            }
+            self.config.keys = builtin;
+            self.config_error = Some(format!("whiteboard.{error}"));
+            self.compositor.request(&ui(&self.config))?;
+        }
         let defaults = &self.config.defaults;
         self.compositor.request(&Request::Tiling {
             auto: defaults.auto_tile,
@@ -469,6 +530,7 @@ impl Session {
         self.warnings.extend(warning);
         self.board = board;
         self.name = name.to_string();
+        self.published = Published::default();
         self.selection.clear();
         self.history.clear();
         self.dirty = false;
@@ -541,19 +603,6 @@ impl Session {
             Placement::Attached(binding) => Layer::Attached(binding.window?),
         };
         let mut shape = object.shape.clone();
-        if !object.around.is_empty() {
-            let bound: Vec<u64> = object
-                .around
-                .iter()
-                .filter_map(|binding| binding.window)
-                .collect();
-            if bound.is_empty() {
-                return None;
-            }
-            if let Shape::Frame { around, .. } = &mut shape {
-                *around = bound;
-            }
-        }
         if let Shape::Connector { from, to, .. } = &mut shape {
             for (anchor, binding) in [from, to].into_iter().zip(&object.anchors) {
                 if let Anchor::Window(window) = anchor {
@@ -748,8 +797,6 @@ impl Session {
 
     fn check(&self, object: &Object) -> Result<(), String> {
         let probe = Object {
-            id: self.board.next_id,
-            around: Vec::new(),
             placement: match object.placement {
                 Placement::Above => Placement::Above,
                 Placement::Below | Placement::Attached(_) => Placement::Below,
@@ -763,8 +810,8 @@ impl Session {
     }
 
     fn insert(&mut self, mut object: Object) -> Result<Id, String> {
-        self.check(&object)?;
         object.id = self.board.next_id;
+        self.check(&object)?;
         self.checkpoint();
         self.board.next_id += 1;
         let id = object.id;
@@ -773,16 +820,18 @@ impl Session {
         Ok(id)
     }
 
-    fn add(&mut self, object: Object) -> Result<Id, String> {
+    fn add(&mut self, object: Object, select: bool) -> Result<Id, String> {
         let id = self.insert(object)?;
-        self.selection = vec![id];
+        if select {
+            self.selection = vec![id];
+        }
         self.sync()?;
         Ok(id)
     }
 
     fn pick(&mut self, action: Action, mode: PickMode, reply: Responder) {
         if let Some(old) = self.pending.take() {
-            respond(&old.reply, Err("cancelled".into()));
+            respond(&old.reply, Ok(cancelled()));
         }
         let token = self.next_token;
         self.next_token += 1;
@@ -790,6 +839,7 @@ impl Session {
             token,
             mode,
             hint: hint(&action).to_string(),
+            tool: tool(&action).to_string(),
         };
         match self.compositor.request(&Request::Pick { pick }) {
             Ok(_) => {
@@ -797,6 +847,8 @@ impl Session {
                     token,
                     action,
                     reply,
+                    again: None,
+                    stay: false,
                 })
             }
             Err(error) => respond(&reply, Err(error)),
@@ -805,6 +857,7 @@ impl Session {
 
     fn mark(&mut self, args: MarkArgs, reply: Responder) -> Result<Option<Value>, String> {
         let new = NewMark {
+            select: true,
             tool: args.tool,
             layer: args.layer,
             fill: args.fill,
@@ -833,18 +886,6 @@ impl Session {
                 );
                 return Ok(None);
             }
-            (Some(Geometry::Around(ids)), Tool::Frame) if ids.is_empty() => {
-                self.pick(Action::Around(new), PickMode::Windows, reply);
-                return Ok(None);
-            }
-            (Some(Geometry::Around(ids)), Tool::Frame) => {
-                let windows = ids
-                    .into_iter()
-                    .map(|id| self.window(id))
-                    .collect::<Result<Vec<_>, _>>()?;
-                return self.frame_around(new, &windows).map(Some);
-            }
-            (Some(Geometry::Around(_)), _) => return Err("only a frame fits around windows".into()),
             (Some(Geometry::Points(points)), Tool::Freehand) => Shape::Freehand { points },
             (Some(Geometry::Points(_)), _) => return Err("only freehand takes --points".into()),
             (Some(Geometry::Drag { .. }), Tool::Freehand) => {
@@ -857,18 +898,18 @@ impl Session {
                     Tool::Ellipse => Shape::Ellipse {
                         rect,
                         fill: new.fill,
+                        label: String::new(),
                     },
                     Tool::Frame => Shape::Frame {
                         rect,
                         title: new.title.clone(),
                         fill: new.fill,
-                        around: Vec::new(),
-                        pad: 0.0,
                         slot: None,
                     },
                     _ => Shape::Rect {
                         rect,
                         fill: new.fill,
+                        label: String::new(),
                     },
                 }
             }
@@ -906,44 +947,41 @@ impl Session {
         if let Shape::Frame { title, .. } = &mut shape {
             title.clone_from(&new.title);
         }
-        let id = self.add(Object {
-            id: 0,
-            shape,
-            color: new.color,
-            width: new.width,
-            placement,
-            around: Vec::new(),
-            anchors: [None, None],
-            font: None,
-        })?;
+        let id = self.add(
+            Object {
+                id: 0,
+                shape,
+                color: new.color,
+                width: new.width,
+                placement,
+                anchors: [None, None],
+                font: None,
+            },
+            new.select,
+        )?;
         Ok(json!({ "id": id }))
     }
 
-    fn frame_around(&mut self, new: NewMark, windows: &[WindowRef]) -> Result<Value, String> {
+    fn frame_around(&mut self, new: NewMark, window: &WindowRef) -> Result<Value, String> {
         let pad = self.config.defaults.frame_padding;
-        let rect = windows
-            .iter()
-            .map(|window| window.rect)
-            .reduce(|a, b| a.union(&b))
-            .ok_or_else(|| "a frame needs at least one window".to_string())?
-            .inflate(pad, pad);
-        let id = self.add(Object {
-            id: 0,
-            shape: Shape::Frame {
-                rect,
-                title: new.title,
-                fill: new.fill,
-                around: Vec::new(),
-                pad,
-                slot: None,
+        let rect = window.rect.inflate(pad, pad);
+        let id = self.add(
+            Object {
+                id: 0,
+                shape: Shape::Frame {
+                    rect,
+                    title: new.title,
+                    fill: new.fill,
+                    slot: None,
+                },
+                color: new.color,
+                width: new.width,
+                placement: Placement::Below,
+                anchors: [None, None],
+                font: None,
             },
-            color: new.color,
-            width: new.width,
-            placement: Placement::Below,
-            around: windows.iter().map(binding_of).collect(),
-            anchors: [None, None],
-            font: None,
-        })?;
+            new.select,
+        )?;
         Ok(json!({ "id": id }))
     }
 
@@ -961,25 +999,27 @@ impl Session {
     fn duplicate(&mut self, ids: Vec<Id>) -> Result<Value, String> {
         let mut copies = Vec::new();
         for id in ids {
-            let mut copy = self
-                .board
-                .object(id)
-                .cloned()
-                .ok_or("the annotation is gone")?;
-            if !copy.around.is_empty() {
-                let origin_rect = self.bounds(id)?;
-                copy.around.clear();
-                if let Shape::Frame { rect, pad, .. } = &mut copy.shape {
-                    *rect = origin_rect;
-                    *pad = 0.0;
-                }
-            }
+            let mut copy = self.cloned(id)?;
             copy.shape.translate(DUPLICATE_OFFSET, DUPLICATE_OFFSET);
-            self.check(&copy)?;
             copies.push(copy);
         }
+        self.insert_group(copies)
+    }
+
+    fn cloned(&self, id: Id) -> Result<Object, String> {
+        self.board
+            .object(id)
+            .cloned()
+            .ok_or_else(|| "the annotation is gone".to_string())
+    }
+
+    fn insert_group(&mut self, copies: Vec<Object>) -> Result<Value, String> {
+        let copies = self.board.renumbered(copies);
+        for copy in &copies {
+            self.check(copy)?;
+        }
         self.checkpoint();
-        self.selection = self.board.insert_copies(copies);
+        self.selection = self.board.push_renumbered(copies);
         self.sync()?;
         Ok(json!({ "ids": self.selection }))
     }
@@ -1025,24 +1065,37 @@ impl Session {
             label: new.label,
         };
         let anchors = self.anchors(&shape, &[None, None])?;
-        let id = self.add(Object {
-            id: 0,
-            shape,
-            color: new.color,
-            width: new.width,
-            placement: if new.above {
-                Placement::Above
-            } else {
-                Placement::Below
+        let id = self.add(
+            Object {
+                id: 0,
+                shape,
+                color: new.color,
+                width: new.width,
+                placement: if new.above {
+                    Placement::Above
+                } else {
+                    Placement::Below
+                },
+                anchors,
+                font: None,
             },
-            around: Vec::new(),
-            anchors,
-            font: None,
-        })?;
+            new.select,
+        )?;
         Ok(json!({ "id": id }))
     }
 
     fn note(&mut self, args: NoteArgs) -> Result<Value, String> {
+        let edit = args.text.is_none();
+        let note = self.note_object(args)?;
+        let id = self.add(note, true)?;
+        if edit {
+            self.fresh = Some(id);
+            self.type_into(id, None)?;
+        }
+        Ok(json!({ "id": id }))
+    }
+
+    fn note_object(&mut self, args: NoteArgs) -> Result<Object, String> {
         let defaults = &self.config.defaults;
         let role = match args.style {
             NoteStyle::Plain => &defaults.note,
@@ -1081,7 +1134,6 @@ impl Session {
             (None, None) => (Placement::Below, [0.0, 0.0]),
         };
 
-        let edit = args.text.is_none();
         let (wrap, max_height) = match args.file {
             Some(_) => self.config.file_note_fit(),
             None => (None, None),
@@ -1103,21 +1155,15 @@ impl Session {
         if let Some(text) = args.text {
             shape.set_text(text);
         }
-        let id = self.add(Object {
+        Ok(Object {
             id: 0,
             shape,
             color,
             width,
             placement,
-            around: Vec::new(),
             anchors: [None, None],
             font: Some(font),
-        })?;
-        if edit {
-            self.fresh = Some(id);
-            self.type_into(id)?;
-        }
-        Ok(json!({ "id": id }))
+        })
     }
 
     fn edited(&mut self, id: Id, text: String) -> Result<(), String> {
@@ -1290,6 +1336,7 @@ impl Session {
             return Err("that label is too long".into());
         }
         let new = NewArrow {
+            select: true,
             route: args.route.or(self.pen.route).unwrap_or(defaults.route),
             heads: args.heads.unwrap_or(Heads::End),
             dashed: args.dashed,
@@ -1495,26 +1542,38 @@ impl Session {
             .as_deref()
             .map(|text| self.config.width(text))
             .transpose()?;
-        if reset {
-            self.pen = Pen::default();
-        }
-        self.pen.color = color.or(self.pen.color);
-        self.pen.width = width.or(self.pen.width);
-        self.pen.route = route.or(self.pen.route);
+        let armed = self.pending.as_ref().is_some_and(Pending::armed);
         let restyle = Restyle {
             color,
             width,
             route,
             ..Restyle::default()
         };
+        let restyling = !armed && !reset && !self.selection.is_empty();
+        if !restyling {
+            if reset {
+                self.pen = Pen::default();
+            }
+            self.pen.color = color.or(self.pen.color);
+            self.pen.width = width.or(self.pen.width);
+            self.pen.route = route.or(self.pen.route);
+            if self.mode {
+                self.show_mode(true)?;
+            }
+            if armed {
+                self.rearm();
+            }
+        }
         let fitting: Vec<Id> = self
             .selection
             .iter()
             .copied()
             .filter(|id| {
-                self.board
-                    .object(*id)
-                    .is_some_and(|object| restyle.fits(&object.shape))
+                restyling
+                    && self
+                        .board
+                        .object(*id)
+                        .is_some_and(|object| restyle.fits(&object.shape))
             })
             .collect();
         if !fitting.is_empty() {
@@ -1530,6 +1589,94 @@ impl Session {
         let mut answer = self.pen_json();
         answer["restyled"] = json!(fitting.len());
         Ok(answer)
+    }
+
+    fn armed_with(&mut self, command: Command, answer: Option<Value>) -> Option<Value> {
+        if answer.is_none()
+            && let Some(pending) = self.pending.as_mut().filter(|pending| pending.armed())
+        {
+            pending.again = Some(command);
+        }
+        answer
+    }
+
+    fn rearm(&mut self) {
+        if let Some(Pending {
+            reply,
+            again: Some(again),
+            stay,
+            ..
+        }) = self.pending.take_if(|pending| pending.again.is_some())
+        {
+            self.arm(again, reply, stay);
+            if self.pending.is_none() {
+                let _ = self.compositor.request(&Request::CancelPick);
+            }
+        }
+    }
+
+    fn arm(&mut self, again: Command, reply: Responder, stay: bool) {
+        self.command(again, reply);
+        if let Some(pending) = &mut self.pending {
+            pending.stay = stay;
+        }
+    }
+
+    fn pen_label(&self) -> String {
+        let config = &self.config;
+        let color = self.pen.color.map(|color| {
+            config
+                .palette_names()
+                .find(|name| config.palette.get(*name) == Some(&color))
+                .map_or_else(|| color.to_string(), str::to_string)
+        });
+        let width = self.pen.width.map(|width| {
+            config
+                .widths
+                .iter()
+                .find(|(_, value)| **value == width)
+                .map_or_else(|| width.to_string(), |(name, _)| name.clone())
+        });
+        match [color, width] {
+            [None, None] => "default pen".into(),
+            parts => format!(
+                "pen {}",
+                parts.into_iter().flatten().collect::<Vec<_>>().join(" ")
+            ),
+        }
+    }
+
+    fn show_mode(&mut self, on: bool) -> Result<(), String> {
+        let pen = self.pen_label();
+        self.compositor.request(&Request::Mode { on, pen })?;
+        self.mode = on;
+        Ok(())
+    }
+
+    fn mode_key(&mut self, key: &str) -> Result<(), String> {
+        let Some(bound) = self.config.keys.get(key).map(|key| key.bound.clone()) else {
+            return Ok(());
+        };
+        match bound {
+            Bound::Command(command) => {
+                let first = self.next_token;
+                self.command(command, Responder::Notify);
+                if let Some(pending) = self
+                    .pending
+                    .as_mut()
+                    .filter(|pending| self.mode && pending.token >= first)
+                {
+                    pending.stay = pending.again.is_some();
+                }
+            }
+            Bound::Program(words) => {
+                let own = std::env::current_exe().map_err(|e| e.to_string())?;
+                let mut program = std::process::Command::new(own);
+                program.args(words);
+                crate::desktop::launch(program).map_err(|e| format!("cannot run driftly: {e}"))?;
+            }
+        }
+        Ok(())
     }
 
     fn pen_json(&self) -> Value {
@@ -1633,7 +1780,6 @@ impl Session {
                     "kind": object.shape.kind(),
                     "layer": layer,
                     "window": window,
-                    "around": object.around.iter().map(|binding| binding.window).collect::<Vec<_>>(),
                     "color": object.color.to_string(),
                     "width": object.width,
                     "size": object.font,
@@ -1659,6 +1805,7 @@ impl Session {
             "locked": self.locked,
             "hide": self.hide,
             "laser": self.laser,
+            "mode": self.mode,
             "undo": self.history.depth().0,
             "redo": self.history.depth().1,
             "unsaved": self.dirty,
@@ -1669,20 +1816,27 @@ impl Session {
     fn run(&mut self, command: Command, reply: &Responder) -> Result<Option<Value>, String> {
         match command {
             Command::Status => Ok(Some(self.status())),
+            Command::Welcome => self.welcome().map(Some),
             Command::List => Ok(Some(self.list())),
             Command::Quit => {
                 self.quit = true;
                 Ok(Some(Value::Null))
             }
-            Command::Mark(args) => self.mark(args, reply.clone()),
-            Command::Arrow(args) => self.arrow(args, reply.clone()),
+            Command::Mark(ref args) => {
+                let picking = self.mark(args.clone(), reply.clone())?;
+                Ok(self.armed_with(command, picking))
+            }
+            Command::Arrow(ref args) => {
+                let picking = self.arrow(args.clone(), reply.clone())?;
+                Ok(self.armed_with(command, picking))
+            }
             Command::Note(args) if args.file.is_some() => {
                 self.note_file(args, links::Placed::Reply(reply.clone()))
             }
             Command::Note(args) => self.note(args).map(Some),
             Command::Edit { target } => {
                 let id = self.single(target, "edit")?;
-                self.begin_edit(id, reply.clone())
+                self.begin_edit(id, None, reply.clone())
             }
             Command::Link { file, target } => self.link(file, target, reply),
             Command::Unlink { target } => self.unlink(target).map(Some),
@@ -1735,18 +1889,15 @@ impl Session {
                 if text.chars().count() > driftly_core::model::MAX_TITLE {
                     return Err("that text is too long".into());
                 }
-                let labelled = matches!(
-                    self.board.object(id).map(|object| &object.shape),
-                    Some(Shape::Frame { .. } | Shape::Connector { .. })
-                );
+                let labelled = self.board.object(id).is_some_and(|object| {
+                    !matches!(object.shape, Shape::Note { .. }) && object.shape.text().is_some()
+                });
                 if !labelled {
-                    return Err("only a frame or an arrow has a label".into());
+                    return Err("only a frame, an arrow, a box or an ellipse has a label".into());
                 }
                 self.checkpoint();
-                match self.board.object_mut(id).map(|object| &mut object.shape) {
-                    Some(Shape::Frame { title, .. }) => *title = text,
-                    Some(Shape::Connector { label, .. }) => *label = text,
-                    _ => {}
+                if let Some(object) = self.board.object_mut(id) {
+                    object.shape.set_text(text);
                 }
                 self.sync()?;
                 Ok(Some(json!({ "id": id })))
@@ -1755,6 +1906,11 @@ impl Session {
                 let ids = self.targets(target)?;
                 self.duplicate(ids).map(Some)
             }
+            Command::Copy { target } => {
+                let ids = self.targets(target)?;
+                self.copy(ids).map(Some)
+            }
+            Command::Paste => self.paste_at_pointer(reply.clone()),
             Command::Actions { target } => self.actions(target, reply.clone()),
             Command::Undo => self.undo().map(Some),
             Command::Redo => self.redo().map(Some),
@@ -1789,10 +1945,20 @@ impl Session {
             Command::Run { block, term, yes } => self.run_command(block, term, yes, reply),
             Command::Stop { block, all } => self.stop_command(block, all).map(Some),
             Command::Runs => Ok(Some(self.runs_list())),
+            Command::Mode { switch } => {
+                let on = match switch {
+                    Switch::On => true,
+                    Switch::Off => false,
+                    Switch::Toggle => !self.mode,
+                };
+                self.show_mode(on)?;
+                Ok(Some(json!({ "mode": on })))
+            }
         }
     }
 
     fn undo(&mut self) -> Result<Value, String> {
+        let carry = self.history.next_carry(false);
         let compositor = &mut self.compositor;
         let (objects, closed) = self.history.undo(&self.board.objects, |ids| {
             match compositor.request(&Request::Dismiss { ids: ids.to_vec() })? {
@@ -1800,6 +1966,7 @@ impl Session {
                 _ => Err("bad reply from driftwm".into()),
             }
         })?;
+        self.carry(carry)?;
         self.restore(objects)?;
         let mut answer = json!({ "undo": self.history.depth().0 });
         if !closed.is_empty() {
@@ -1808,7 +1975,18 @@ impl Session {
         Ok(answer)
     }
 
+    fn carry(&mut self, carried: Option<Carried>) -> Result<(), String> {
+        match carried {
+            Some(carried) => self
+                .compositor
+                .request(&Request::Carry { carried })
+                .map(drop),
+            None => Ok(()),
+        }
+    }
+
     fn redo(&mut self) -> Result<Value, String> {
+        let carry = self.history.next_carry(true);
         let compositor = &mut self.compositor;
         let redone = self.history.redo(&self.board.objects, |placeholder| {
             match compositor.request(&Request::Standin {
@@ -1823,6 +2001,7 @@ impl Session {
         if !redone.reopened.is_empty() {
             self.windows = self.fetch_windows()?;
         }
+        self.carry(carry)?;
         self.restore(redone.objects)?;
         let mut answer = json!({ "redo": self.history.depth().1 });
         if !redone.reopened.is_empty() {
@@ -1892,9 +2071,9 @@ impl Session {
     fn save_frame(&mut self, id: Option<Id>, reply: &Responder) -> Result<Option<Value>, String> {
         let id = self.chosen_frame(id)?;
         if self.frame_title(id).trim().is_empty() {
-            self.type_into(id)?;
+            self.type_into(id, None)?;
             if let Some((_, waiting)) = self.naming.replace((id, reply.clone())) {
-                respond(&waiting, Err("cancelled".into()));
+                respond(&waiting, Ok(cancelled()));
             }
             return Ok(None);
         }
@@ -1916,7 +2095,7 @@ impl Session {
         }
         valid_name(&name, "saved frame")?;
         let area = self.frame_rect(id)?;
-        let windows = self.members(id, &area)?;
+        let windows = self.members(&area)?;
         let resolution = self.resolution()?;
         let snapshot = snapshot::capture(&self.board, id, area, &resolution, &windows);
         self.saved.save(&name, &snapshot)?;
@@ -1965,28 +2144,12 @@ impl Session {
         Ok(json!({ "renamed": from, "to": to }))
     }
 
-    fn members(&mut self, id: Id, area: &Rect) -> Result<Vec<SavedWindow>, String> {
-        let mut ids: Vec<u64> = self
+    fn members(&mut self, area: &Rect) -> Result<Vec<SavedWindow>, String> {
+        let ids: Vec<u64> = self
             .inside_of(area)
             .iter()
             .map(|window| window.id)
             .collect();
-        let around: Vec<u64> = self
-            .board
-            .object(id)
-            .map(|object| {
-                object
-                    .around
-                    .iter()
-                    .filter_map(|binding| binding.window)
-                    .collect()
-            })
-            .unwrap_or_default();
-        for window in around {
-            if !ids.contains(&window) {
-                ids.push(window);
-            }
-        }
         let mut saved = Vec::new();
         for id in ids {
             let Some(info) = self
@@ -2017,18 +2180,6 @@ impl Session {
 
     fn resolution(&mut self) -> Result<Resolution, String> {
         let mut resolution = Resolution::default();
-        let around: Vec<Id> = self
-            .board
-            .objects
-            .iter()
-            .filter(|object| !object.around.is_empty())
-            .map(|object| object.id)
-            .collect();
-        for id in around {
-            if let Ok(rect) = self.frame_rect(id) {
-                resolution.frames.insert(id, rect);
-            }
-        }
         let items = self.query()?;
         for item in items {
             if let Some(bounds) = item.bounds {
@@ -2120,7 +2271,9 @@ impl Session {
 
     fn launch(&mut self, target: Option<FrameTarget>) -> Result<Value, String> {
         self.refresh()?;
-        let frame = self.target_frame(target)?;
+        let Some(frame) = self.target_frame(target)? else {
+            return self.notice(NO_FRAME);
+        };
         let dormant: Vec<u64> = self
             .windows
             .iter()
@@ -2149,21 +2302,10 @@ impl Session {
             .board
             .object(id)
             .ok_or_else(|| format!("there is no annotation {id}"))?;
-        let Shape::Frame { rect, pad, .. } = &object.shape else {
+        let Shape::Frame { rect, .. } = &object.shape else {
             return Err(format!("annotation {id} is not a frame"));
         };
-        let (rect, pad) = (*rect, *pad);
-        if !object.around.is_empty() {
-            return object
-                .around
-                .iter()
-                .filter_map(|binding| binding.window)
-                .filter_map(|window| self.windows.iter().find(|open| open.id == window))
-                .map(WindowInfo::rect)
-                .reduce(|a, b| a.union(&b))
-                .map(|union| union.inflate(pad, pad))
-                .ok_or_else(|| format!("frame {id} is not shown: its windows are closed"));
-        }
+        let rect = *rect;
         match &object.placement {
             Placement::Below | Placement::Above => Ok(rect),
             Placement::Attached(binding) => {
@@ -2217,7 +2359,7 @@ impl Session {
         }
         let mut frames = self.frames();
         let last = self.jumps.get(&view.output).map(|jump| jump.frame);
-        let index = frame::current(&frames, last, view.center())?;
+        let index = frame::current(&frames, last, &view.area)?;
         Some(frames.swap_remove(index))
     }
 
@@ -2234,11 +2376,9 @@ impl Session {
         view: &View,
         window: Option<&Rect>,
         create: bool,
-    ) -> Result<Frame, String> {
+    ) -> Result<Option<Frame>, String> {
         match target {
-            FrameTarget::Here => self.home(view, window).ok_or_else(|| {
-                "there are no frames; draw one or run: frame number N --view".into()
-            }),
+            FrameTarget::Here => return Ok(self.home(view, window)),
             FrameTarget::Toward(direction) => {
                 let home = self.home(view, window);
                 let from = home
@@ -2277,13 +2417,14 @@ impl Session {
             FrameTarget::Next | FrameTarget::Prev => {
                 let mut frames = self.frames();
                 let last = self.jumps.get(&view.output).map(|jump| jump.frame);
-                let here = frame::current(&frames, last, view.center());
+                let here = frame::current(&frames, last, &view.area);
                 let forward = *target == FrameTarget::Next;
                 let index = frame::step(frames.len(), here, forward)
                     .ok_or("there are no frames; draw one or run: frame number N --view")?;
                 Ok(frames.swap_remove(index))
             }
         }
+        .map(Some)
     }
 
     fn occupied(&self) -> Vec<Rect> {
@@ -2292,9 +2433,7 @@ impl Session {
             .board
             .objects
             .iter()
-            .filter(|object| {
-                object.around.is_empty() && !matches!(object.placement, Placement::Attached(_))
-            })
+            .filter(|object| !matches!(object.placement, Placement::Attached(_)))
             .map(|object| object.shape.bounds());
         windows.chain(objects).collect()
     }
@@ -2306,14 +2445,11 @@ impl Session {
                 rect,
                 title,
                 fill: false,
-                around: Vec::new(),
-                pad: 0.0,
                 slot,
             },
             color: self.color_for(Tool::Frame, None)?,
             width: self.width_for(Tool::Frame, None)?,
             placement: Placement::Below,
-            around: Vec::new(),
             anchors: [None, None],
             font: None,
         })
@@ -2405,10 +2541,13 @@ impl Session {
             .find(|window| window.is_focused && !window.is_widget)
             .cloned()
             .ok_or("no window that can move is focused; a fullscreen, pinned or widget window cannot go into a frame")?;
-        let frame = self.find(&target, &view, Some(&window.rect()), create)?;
+        let frame = self
+            .find(&target, &view, Some(&window.rect()), create)?
+            .ok_or(NO_FRAME)?;
         let request = Request::Send {
             window: window.id,
             frame: frame.id,
+            follow,
         };
         let Response::Placed { rect } = self.compositor.request(&request)? else {
             return Err("bad reply from driftwm".into());
@@ -2424,36 +2563,49 @@ impl Session {
         Ok(answer)
     }
 
-    fn target_frame(&mut self, target: Option<FrameTarget>) -> Result<Frame, String> {
+    fn target_frame(&mut self, target: Option<FrameTarget>) -> Result<Option<Frame>, String> {
         let view = self.view()?;
         self.find(&target.unwrap_or(FrameTarget::Here), &view, None, false)
     }
 
-    fn shift(&mut self, direction: Direction) -> Result<Value, String> {
-        let window = self
-            .windows
-            .iter()
-            .find(|window| window.is_focused && window.tiles())
-            .map(|window| window.id)
-            .ok_or("no window that can move is focused")?;
-        let request = Request::Shove { window, direction };
-        let Response::Shoved { rect, others } = self.compositor.request(&request)? else {
-            return Err("bad reply from driftwm".into());
-        };
-        Ok(json!({
-            "window": window,
-            "rect": [rect.x, -rect.y, rect.w, rect.h],
-            "others": others,
-        }))
+    fn notice(&mut self, text: &str) -> Result<Value, String> {
+        self.compositor.request(&Request::Notice {
+            text: text.into(),
+            seconds: None,
+        })?;
+        Ok(noticed(text))
     }
 
     fn tile(&mut self, target: Option<FrameTarget>) -> Result<Value, String> {
-        let frame = self.target_frame(target)?;
+        let Some(frame) = self.target_frame(target)? else {
+            return self.notice(NO_FRAME);
+        };
         let request = Request::Grid { frame: frame.id };
         let Response::Gridded { windows, columns } = self.compositor.request(&request)? else {
             return Err("bad reply from driftwm".into());
         };
         Ok(json!({ "frame": frame.id, "windows": windows, "columns": columns }))
+    }
+
+    fn relayout(&mut self, redo: bool) -> Result<Value, String> {
+        let request = if redo {
+            Request::LayoutRedo
+        } else {
+            Request::LayoutUndo
+        };
+        match self.compositor.request(&request)? {
+            Response::Notice { text } => Ok(noticed(&text)),
+            Response::Restored { windows, view } => {
+                let mut answer = json!({ "windows": windows });
+                if let Some(back) = view {
+                    let now = self.view()?;
+                    answer["zoom"] = json!(self.look(&now, back.center, back.zoom)?);
+                    answer["center"] = json!([back.center[0], -back.center[1]]);
+                }
+                Ok(answer)
+            }
+            _ => Err("bad reply from driftwm".into()),
+        }
     }
 
     fn frame_here(&mut self, number: u8) -> Result<Id, String> {
@@ -2463,11 +2615,7 @@ impl Session {
             .board
             .numbered(number)
             .and_then(|object| match &object.shape {
-                Shape::Frame {
-                    title: known,
-                    around,
-                    ..
-                } if *known == title && around.is_empty() => Some(object.id),
+                Shape::Frame { title: known, .. } if *known == title => Some(object.id),
                 _ => None,
             });
         let Some(id) = kept else {
@@ -2558,10 +2706,13 @@ impl Session {
                     target,
                     FrameTarget::Number(_) | FrameTarget::Name(_) | FrameTarget::Item(_)
                 );
-                let frame = self.find(&target, &view, None, create)?;
-                self.visit(&view, &frame, toggle)
+                match self.find(&target, &view, None, create)? {
+                    Some(frame) => self.visit(&view, &frame, toggle),
+                    None => self.notice(NO_FRAME),
+                }
             }
-            FrameAction::Move { direction } => self.shift(direction),
+            FrameAction::Undo => self.relayout(false),
+            FrameAction::Redo => self.relayout(true),
             FrameAction::Send {
                 target,
                 follow,
@@ -2589,11 +2740,6 @@ impl Session {
         }
     }
 
-    fn bounds(&mut self, id: Id) -> Result<Rect, String> {
-        let items = self.query()?;
-        self.bounds_in(&items, id)
-    }
-
     fn bounds_in(&self, items: &[Resolved], id: Id) -> Result<Rect, String> {
         let half = self
             .board
@@ -2615,10 +2761,12 @@ impl Session {
         }
     }
 
-    fn picked(&mut self, action: Action, picked: Picked) -> Result<Value, String> {
-        match (action, picked) {
+    fn picked(&mut self, action: Action, picked: Picked, select: bool) -> Result<Value, String> {
+        match (action.chosen(select), picked) {
             (Action::Draw(new), Picked::Drawn { shape, window }) => self.place(new, shape, window),
-            (Action::Around(new), Picked::Windows { windows }) => self.frame_around(new, &windows),
+            (Action::Draw(new), Picked::Window { window }) if new.tool == Tool::Frame => {
+                self.frame_around(new, &window)
+            }
             (Action::Connect(new), Picked::Connected { from, to }) => self.connect(new, from, to),
             (Action::Select, Picked::Item { id }) => {
                 self.selection = vec![id];
@@ -2641,7 +2789,7 @@ impl Session {
     pub fn event(&mut self, event: Event) {
         let result = match event {
             Event::Clicked { id } => self.clicked(id),
-            Event::EditWanted { id } => self.begin_edit(id, Responder::Notify).map(drop),
+            Event::EditWanted { id, at } => self.begin_edit(id, at, Responder::Notify).map(drop),
             Event::ToggleWanted { id, line, index } => self.toggle(id, line, index),
             Event::RunWanted { id, block } => self.run_wanted(id, block),
             Event::LinkWanted { id, line, index } => {
@@ -2676,20 +2824,41 @@ impl Session {
             }
             Event::Workspace { name } => self.workspace(&name),
             Event::ConfigReloaded => self.reload_config(),
-            Event::Changed { changes, revision } => {
+            Event::Changed {
+                changes,
+                revision,
+                carried,
+            } => {
                 self.published.changed(&changes, revision);
-                self.changed(changes)
+                self.changed(changes, carried)
             }
             Event::Picked { token, picked } => {
                 if let Some(pending) = self.pending.take_if(|pending| pending.token == token) {
-                    let result = self.picked(pending.action, picked);
+                    let stay = pending.stay && self.mode;
+                    let result = self.picked(pending.action, picked, !stay);
                     respond(&pending.reply, result);
+                    if let Some(again) = pending.again.filter(|_| stay) {
+                        self.arm(again, Responder::Notify, true);
+                    }
                 }
+                Ok(())
+            }
+            Event::ModeKey { key } => self.mode_key(&key),
+            Event::ModeEnded => {
+                self.mode = false;
+                Ok(())
+            }
+            Event::ClipboardChanged => {
+                self.clipboard.changed();
+                Ok(())
+            }
+            Event::ClipboardText { text, at, window } => {
+                self.pasted(text, at, window);
                 Ok(())
             }
             Event::PickCancelled { token } => {
                 if let Some(pending) = self.pending.take_if(|pending| pending.token == token) {
-                    respond(&pending.reply, Err("cancelled".into()));
+                    respond(&pending.reply, Ok(cancelled()));
                 }
                 Ok(())
             }
@@ -2764,7 +2933,7 @@ impl Session {
         Ok(json!({ "selection": self.selection }))
     }
 
-    fn changed(&mut self, changes: Vec<Change>) -> Result<(), String> {
+    fn changed(&mut self, changes: Vec<Change>, carried: Option<Carried>) -> Result<(), String> {
         if !changes
             .iter()
             .any(|change| self.board.object(change.id).is_some())
@@ -2772,11 +2941,10 @@ impl Session {
             return Ok(());
         }
         self.checkpoint();
+        if let Some(carried) = carried {
+            self.history.carried(carried);
+        }
         for Change { id, mut shape } in changes {
-            if let Shape::Frame { around, pad, .. } = &mut shape {
-                around.clear();
-                *pad = 0.0;
-            }
             let Some((known, slot, text, file)) = self.board.object(id).map(|object| {
                 (
                     object.anchors.clone(),
@@ -2794,7 +2962,6 @@ impl Session {
             }
             let anchors = self.anchors(&shape, &known).unwrap_or_default();
             if let Some(object) = self.board.object_mut(id) {
-                object.around.clear();
                 object.anchors = anchors;
                 object.shape = shape;
             }
@@ -2822,9 +2989,15 @@ impl Session {
             respond(&pending.reply, Err("the daemon is stopping".into()));
             let _ = self.compositor.request(&Request::CancelPick);
         }
-        let _ = self.compositor.request(&Request::Edit { id: None });
+        let _ = self
+            .compositor
+            .request(&Request::Edit { id: None, at: None });
         let _ = self.compositor.request(&Request::Menu { menu: None });
         let _ = self.compositor.request(&Request::Laser { on: false });
+        let _ = self.compositor.request(&Request::Mode {
+            on: false,
+            pen: String::new(),
+        });
         let _ = self.compositor.request(&Request::Flags {
             locked: false,
             hidden: false,
@@ -2847,6 +3020,14 @@ fn article(tool: Tool) -> &'static str {
         Tool::Ellipse => "an ellipse",
         Tool::Frame => "a frame",
     }
+}
+
+fn cancelled() -> Value {
+    json!({ "cancelled": true })
+}
+
+fn noticed(text: &str) -> Value {
+    json!({ "cancelled": true, "notice": text })
 }
 
 fn beside(direction: Direction) -> &'static str {
@@ -2886,6 +3067,55 @@ fn article_of(shape: &Shape) -> &'static str {
 mod tests {
     use super::*;
     use crate::board::Binding;
+    use driftly_core::protocol::CarriedWindow;
+
+    #[test]
+    fn frame_tile_with_no_frame_in_view_shows_a_notice_instead_of_failing() {
+        let root = crate::board::tests::scratch("session-no-frame-in-view");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let (compositor, held) = crate::compositor::fake::fake();
+        let places = crate::paths::Places::scratch(&root);
+        let config = crate::config::Config::builtin();
+        let mut session = Session::new(config, None, tx, compositor, places, Saved::default());
+        session.open(DEFAULT_BOARD);
+        let far = Rect::new(5000.0, 0.0, 800.0, 600.0);
+        let far = session.frame_object(far, "far".into(), None).unwrap();
+        session.insert(far).unwrap();
+        assert_eq!(
+            session.tile(None),
+            Ok(json!({ "cancelled": true, "notice": "No frame in view" }))
+        );
+        assert!(held.lock().unwrap().heard.contains(&"notice"));
+        let near = Rect::new(1700.0, 0.0, 800.0, 600.0);
+        let near = session.frame_object(near, "near".into(), None).unwrap();
+        let near = session.insert(near).unwrap();
+        assert_eq!(
+            session.tile(None).unwrap()["frame"],
+            json!(near),
+            "a frame partly in view is the current one"
+        );
+    }
+
+    #[test]
+    fn switching_boards_replaces_the_items_instead_of_patching_them() {
+        let root = crate::board::tests::scratch("session-switch-sets");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let (compositor, held) = crate::compositor::fake::fake();
+        let places = crate::paths::Places::scratch(&root);
+        let config = crate::config::Config::builtin();
+        let mut session = Session::new(config, None, tx, compositor, places, Saved::default());
+        session.open(DEFAULT_BOARD);
+        let frame = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let frame = session.frame_object(frame, "here".into(), None).unwrap();
+        session.insert(frame).unwrap();
+        session.sync().unwrap();
+        session.switch("other").unwrap();
+        assert_eq!(
+            held.lock().unwrap().heard.last(),
+            Some(&"set"),
+            "a frame on the new board that shares an id is no reshape of the old one"
+        );
+    }
 
     #[test]
     fn a_marquee_replaces_or_adds_and_a_click_toggles() {
@@ -2910,7 +3140,6 @@ mod tests {
             color: Color([255, 214, 10, 255]),
             width: 4.0,
             placement: Placement::Below,
-            around: Vec::new(),
             anchors: [None, None],
             font: None,
         }
@@ -2921,6 +3150,7 @@ mod tests {
             Shape::Rect {
                 rect: Rect::new(0.0, 0.0, 10.0, 10.0),
                 fill: false,
+                label: String::new(),
             },
             Shape::Connector {
                 from: Anchor::Point([0.0, 0.0]),
@@ -3113,7 +3343,6 @@ mod tests {
             is_focused: false,
             is_widget: false,
             suspended,
-            is_dialog: false,
             pid: None,
         }
     }
@@ -3174,6 +3403,574 @@ mod tests {
         assert_eq!(
             binding.title, "draft.txt",
             "the launched window's title is kept"
+        );
+    }
+    fn mode_session(
+        name: &str,
+        config: Config,
+    ) -> (
+        Session,
+        std::sync::Arc<std::sync::Mutex<crate::compositor::fake::Held>>,
+    ) {
+        let root = crate::board::tests::scratch(name);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let (compositor, held) = crate::compositor::fake::fake();
+        let places = crate::paths::Places::scratch(&root);
+        let mut session = Session::new(config, None, tx, compositor, places, Saved::default());
+        session.open(DEFAULT_BOARD);
+        (session, held)
+    }
+
+    #[test]
+    fn a_board_saved_with_a_frame_that_followed_windows_loads_as_a_plain_frame_at_its_rect() {
+        let root = crate::board::tests::scratch("session-following-frame");
+        let places = crate::paths::Places::scratch(&root);
+        std::fs::create_dir_all(&places.boards).unwrap();
+        let path = places.boards.join(format!("{DEFAULT_BOARD}.json"));
+        std::fs::write(
+            &path,
+            r##"{"version":2,"next_id":2,"objects":[{"id":1,"shape":{"frame":{"rect":{"x":10.0,"y":20.0,"w":300.0,"h":200.0},"title":"Old","fill":false,"around":[7],"pad":32.0}},"color":"#8e8e93","width":4.0,"placement":"below","around":[{"app_id":"foot","title":"t"}]}]}"##,
+        )
+        .unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let (compositor, _held) = crate::compositor::fake::fake();
+        let mut session = Session::new(
+            Config::builtin(),
+            None,
+            tx,
+            compositor,
+            places,
+            Saved::default(),
+        );
+        session.open(DEFAULT_BOARD);
+        assert!(session.warnings.is_empty(), "{:?}", session.warnings);
+        let object = session.board.object(1).unwrap();
+        assert_eq!(
+            object.shape,
+            Shape::Frame {
+                rect: Rect::new(10.0, 20.0, 300.0, 200.0),
+                title: "Old".into(),
+                fill: false,
+                slot: None,
+            }
+        );
+        assert!(
+            session.item(object).is_some(),
+            "shown with none of its windows open"
+        );
+        session.dirty = true;
+        session.save();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !saved.contains("around") && !saved.contains("pad"),
+            "{saved}"
+        );
+    }
+
+    #[test]
+    fn the_mode_toggles_shows_the_pen_and_ends_when_the_compositor_says_so() {
+        let (mut session, held) = mode_session("session-mode-toggle", Config::builtin());
+        let toggle = || Command::Mode {
+            switch: Switch::Toggle,
+        };
+        assert_eq!(
+            session.run(toggle(), &Responder::Notify),
+            Ok(Some(json!({ "mode": true })))
+        );
+        assert_eq!(held.lock().unwrap().mode.as_deref(), Some("default pen"));
+        session
+            .pen(Some("yellow".into()), Some("l".into()), None, false)
+            .unwrap();
+        assert_eq!(held.lock().unwrap().mode.as_deref(), Some("pen yellow l"));
+        session.event(Event::ModeEnded);
+        assert_eq!(session.status()["mode"], json!(false));
+        assert_eq!(
+            session.run(toggle(), &Responder::Notify),
+            Ok(Some(json!({ "mode": true })))
+        );
+        session
+            .run(
+                Command::Mode {
+                    switch: Switch::Off,
+                },
+                &Responder::Notify,
+            )
+            .unwrap();
+        assert_eq!(held.lock().unwrap().mode, None);
+        session.pen(Some("red".into()), None, None, false).unwrap();
+        assert_eq!(
+            held.lock().unwrap().mode,
+            None,
+            "the pen redraws no marker outside the mode"
+        );
+    }
+
+    #[test]
+    fn a_mode_key_runs_its_command_inside_the_daemon_and_an_unknown_one_does_nothing() {
+        let (mut session, held) = mode_session("session-mode-key", Config::builtin());
+        session.event(Event::ModeKey { key: "b".into() });
+        let picks = held.lock().unwrap().picks.clone();
+        assert_eq!(picks.len(), 1);
+        assert_eq!(picks[0].tool, "Box");
+        assert!(matches!(
+            picks[0].mode,
+            PickMode::Draw {
+                tool: Tool::Rect,
+                ..
+            }
+        ));
+        session.event(Event::ModeKey {
+            key: "Ctrl+F13".into(),
+        });
+        assert_eq!(held.lock().unwrap().picks.len(), 1);
+        assert!(session.warnings.is_empty(), "{:?}", session.warnings);
+    }
+
+    #[test]
+    fn mode_keys_the_compositor_refuses_fall_back_to_the_built_in_table() {
+        let config = Config::parse(json!({ "keys": { "Ctrl+Nope": "undo" } })).unwrap();
+        let (mut session, held) = mode_session("session-mode-bad-key", config);
+        held.lock().unwrap().unknown_key = Some("Ctrl+Nope".into());
+        session.present(1.0).unwrap();
+        let sent = held.lock().unwrap().keys.clone();
+        assert_eq!(sent.len(), crate::config::Config::builtin().keys.len());
+        assert!(!sent.contains(&"Ctrl+Nope".to_string()));
+        assert!(
+            session
+                .config_error
+                .as_deref()
+                .is_some_and(|error| error.contains("Ctrl+Nope")),
+            "{:?}",
+            session.config_error
+        );
+    }
+
+    #[test]
+    fn a_frame_drawn_by_clicking_a_window_is_padded() {
+        let (mut session, _held) = mode_session("session-frame-click", Config::builtin());
+        let new = NewMark {
+            select: true,
+            tool: Tool::Frame,
+            layer: None,
+            fill: false,
+            title: String::new(),
+            color: session.config.color("gray").unwrap(),
+            width: 2.0,
+        };
+        let window = WindowRef {
+            id: 7,
+            app_id: "foot".into(),
+            title: "t".into(),
+            rect: Rect::new(100.0, 50.0, 400.0, 300.0),
+            csd: false,
+        };
+        let id = session
+            .picked(Action::Draw(new), Picked::Window { window }, true)
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let object = session.board.object(id).unwrap();
+        let pad = session.config.defaults.frame_padding;
+        assert_eq!(
+            object.shape,
+            Shape::Frame {
+                rect: Rect::new(
+                    100.0 - pad,
+                    50.0 - pad,
+                    400.0 + 2.0 * pad,
+                    300.0 + 2.0 * pad
+                ),
+                title: String::new(),
+                fill: false,
+                slot: None,
+            }
+        );
+    }
+
+    fn listening() -> (Responder, std::os::unix::net::UnixStream) {
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        (Responder::Client(std::sync::Arc::new(server)), client)
+    }
+
+    fn heard_back(client: &std::os::unix::net::UnixStream) -> Vec<String> {
+        use std::io::BufRead;
+        std::io::BufReader::new(client)
+            .lines()
+            .map_while(Result::ok)
+            .collect()
+    }
+
+    fn box_tool() -> Command {
+        Command::Mark(MarkArgs {
+            tool: Tool::Rect,
+            geometry: None,
+            window: None,
+            layer: None,
+            fill: false,
+            title: None,
+            color: None,
+            width: None,
+        })
+    }
+
+    fn drawn() -> Picked {
+        Picked::Drawn {
+            shape: Shape::Rect {
+                rect: Rect::new(0.0, 0.0, 50.0, 40.0),
+                fill: false,
+                label: String::new(),
+            },
+            window: None,
+        }
+    }
+
+    #[test]
+    fn a_cancelled_pick_answers_quietly_however_it_ends() {
+        let (mut session, held) = mode_session("session-quiet-cancel", Config::builtin());
+        let (first, client) = listening();
+        session.command(box_tool(), first);
+        let (second, later) = listening();
+        session.command(box_tool(), second);
+        assert_eq!(heard_back(&client), ["{\"ok\":{\"cancelled\":true}}"]);
+        let token = held.lock().unwrap().picks.last().unwrap().token;
+        session.event(Event::PickCancelled { token });
+        assert_eq!(heard_back(&later), ["{\"ok\":{\"cancelled\":true}}"]);
+        assert!(session.warnings.is_empty(), "{:?}", session.warnings);
+    }
+
+    #[test]
+    fn a_tool_from_a_mode_key_stays_armed_and_leaves_what_it_drew_unselected() {
+        let (mut session, held) = mode_session("session-armed-tool", Config::builtin());
+        session.show_mode(true).unwrap();
+        session.event(Event::ModeKey { key: "b".into() });
+        for drawn_so_far in 1..=2 {
+            let token = held.lock().unwrap().picks.last().unwrap().token;
+            session.event(Event::Picked {
+                token,
+                picked: drawn(),
+            });
+            assert_eq!(session.board.objects.len(), drawn_so_far);
+            assert!(session.selection.is_empty(), "the new box is not selected");
+            assert_eq!(held.lock().unwrap().picks.len(), drawn_so_far + 1);
+            assert!(session.pending.as_ref().is_some_and(|pending| pending.stay));
+        }
+        session.event(Event::ModeKey { key: "s".into() });
+        assert!(
+            session
+                .pending
+                .as_ref()
+                .is_some_and(|pending| !pending.stay),
+            "select drops the armed tool"
+        );
+        session.event(Event::ModeKey { key: "a".into() });
+        let token = held.lock().unwrap().picks.last().unwrap().token;
+        session.event(Event::PickCancelled { token });
+        assert!(session.pending.is_none(), "Escape ends the armed tool");
+        assert!(session.warnings.is_empty(), "{:?}", session.warnings);
+    }
+
+    #[test]
+    fn a_tool_started_outside_the_mode_is_one_shot_and_selects_what_it_drew() {
+        let (mut session, held) = mode_session("session-one-shot", Config::builtin());
+        session.command(box_tool(), Responder::Notify);
+        let token = held.lock().unwrap().picks[0].token;
+        session.event(Event::Picked {
+            token,
+            picked: drawn(),
+        });
+        assert!(session.pending.is_none());
+        assert_eq!(held.lock().unwrap().picks.len(), 1);
+        assert_eq!(session.selection.len(), 1);
+    }
+
+    #[test]
+    fn color_keys_change_the_pen_while_armed_the_selection_without_a_tool_else_the_pen() {
+        let (mut session, held) = mode_session("session-pen-keys", Config::builtin());
+        session.show_mode(true).unwrap();
+        let yellow = session.config.color("yellow").unwrap();
+        let red = session.config.color("red").unwrap();
+        let id = session
+            .insert(object(shapes()[0].clone()))
+            .expect("a box goes in");
+        session.selection = vec![id];
+        let color = |session: &Session| session.board.object(id).unwrap().color;
+        let before = color(&session);
+
+        session.event(Event::ModeKey { key: "b".into() });
+        session.event(Event::ModeKey { key: "4".into() });
+        assert_eq!(session.pen.color, Some(red), "an armed tool takes the pen");
+        assert_eq!(color(&session), before, "the selection keeps its color");
+        let picks = held.lock().unwrap().picks.clone();
+        assert!(
+            matches!(&picks.last().unwrap().mode, PickMode::Draw { style, .. } if style.color == red),
+            "the armed tool draws in the new color"
+        );
+        assert!(session.pending.as_ref().is_some_and(|pending| pending.stay));
+
+        let token = picks.last().unwrap().token;
+        session.event(Event::PickCancelled { token });
+        session.event(Event::ModeKey { key: "2".into() });
+        assert_eq!(color(&session), yellow, "no tool: the selection changes");
+        assert_eq!(session.pen.color, Some(red), "and the pen stays");
+
+        session.selection.clear();
+        session.event(Event::ModeKey { key: "2".into() });
+        assert_eq!(session.pen.color, Some(yellow), "neither: the pen changes");
+        assert!(session.warnings.is_empty(), "{:?}", session.warnings);
+    }
+
+    #[test]
+    fn undoing_a_carried_frame_moves_its_windows_back_before_the_frame() {
+        let (mut session, held) = mode_session("session-carry-undo", Config::builtin());
+        let frame = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let frame = session.frame_object(frame, "here".into(), None).unwrap();
+        let id = session.insert(frame).unwrap();
+        session.sync().unwrap();
+        let mut moved = session.board.object(id).unwrap().shape.clone();
+        moved.translate(100.0, 50.0);
+        let revision = held.lock().unwrap().local(id, moved.clone());
+        session.event(Event::Changed {
+            changes: vec![Change { id, shape: moved }],
+            revision,
+            carried: Some(Carried {
+                windows: vec![CarriedWindow {
+                    id: 9,
+                    at: [0.0, 0.0],
+                }],
+                by: [100.0, 50.0],
+            }),
+        });
+        held.lock().unwrap().heard.clear();
+        session.undo().unwrap();
+        let (heard, carried) = {
+            let held = held.lock().unwrap();
+            (held.heard.clone(), held.carried.clone())
+        };
+        assert_eq!(heard.first(), Some(&"carry"), "{heard:?}");
+        assert!(heard.contains(&"patch"), "{heard:?}");
+        assert_eq!(
+            carried,
+            vec![Carried {
+                windows: vec![CarriedWindow {
+                    id: 9,
+                    at: [100.0, 50.0],
+                }],
+                by: [-100.0, -50.0],
+            }]
+        );
+        session.redo().unwrap();
+        assert_eq!(held.lock().unwrap().carried[1].by, [100.0, 50.0]);
+        assert!(session.warnings.is_empty(), "{:?}", session.warnings);
+    }
+
+    fn boxed(rect: Rect) -> Object {
+        Object {
+            id: 0,
+            shape: Shape::Rect {
+                rect,
+                fill: false,
+                label: String::new(),
+            },
+            color: Color([255, 214, 10, 255]),
+            width: 4.0,
+            placement: Placement::Below,
+            anchors: [None, None],
+            font: None,
+        }
+    }
+
+    fn joining(from: Anchor, to: Anchor) -> Object {
+        Object {
+            shape: Shape::Connector {
+                from,
+                to,
+                route: Route::Straight,
+                heads: Heads::End,
+                dashed: false,
+                label: String::new(),
+            },
+            ..boxed(Rect::new(0.0, 0.0, 1.0, 1.0))
+        }
+    }
+
+    fn copy_of(ids: &[Id]) -> Command {
+        Command::Copy {
+            target: Target::Ids(ids.to_vec()),
+        }
+    }
+
+    #[test]
+    fn a_tool_that_cannot_rearm_ends_the_compositor_pick_instead_of_orphaning_it() {
+        let config = Config::parse(json!({
+            "palette": { "mine": "#123456" },
+            "keys": { "x": "mark rect --color mine" },
+        }))
+        .unwrap();
+        let (mut session, held) = mode_session("session-rearm-fails", config);
+        session.show_mode(true).unwrap();
+        session.event(Event::ModeKey { key: "x".into() });
+        assert!(session.pending.is_some());
+        session.config = Config::builtin();
+        held.lock().unwrap().heard.clear();
+        session.event(Event::ModeKey { key: "4".into() });
+        assert!(session.pending.is_none());
+        assert!(
+            held.lock().unwrap().heard.contains(&"cancel_pick"),
+            "the pick the daemon no longer tracks is ended"
+        );
+    }
+
+    #[test]
+    fn a_copy_pastes_at_the_pointer_on_another_board_with_arrows_joining_the_copies() {
+        let (mut session, held) = mode_session("session-copy-paste", Config::builtin());
+        let a = session
+            .insert(boxed(Rect::new(0.0, 0.0, 100.0, 50.0)))
+            .unwrap();
+        let b = session
+            .insert(boxed(Rect::new(300.0, 0.0, 100.0, 50.0)))
+            .unwrap();
+        let c = session
+            .insert(boxed(Rect::new(600.0, 0.0, 100.0, 50.0)))
+            .unwrap();
+        let inside = session
+            .insert(joining(Anchor::Item(a), Anchor::Item(b)))
+            .unwrap();
+        let outward = session
+            .insert(joining(Anchor::Item(b), Anchor::Item(c)))
+            .unwrap();
+        session.sync().unwrap();
+        let (reply, client) = listening();
+        session.command(copy_of(&[a, b, inside, outward]), reply);
+        assert_eq!(heard_back(&client).len(), 1);
+        session.open("elsewhere");
+        held.lock().unwrap().pointer = [2000.0, 1000.0];
+        let (reply, client) = listening();
+        session.command(Command::Paste, reply);
+        let answer = heard_back(&client);
+        assert!(answer[0].contains("\"ids\""), "{answer:?}");
+        let pasted: Vec<&Object> = session.board.objects.iter().collect();
+        assert_eq!(pasted.len(), 4, "the copy outlives the board switch");
+        let ids: Vec<Id> = pasted.iter().map(|object| object.id).collect();
+        assert_eq!(session.selection, ids);
+        assert_eq!(
+            pasted[0].shape.bounds(),
+            Rect::new(1800.0, 975.0, 100.0, 50.0),
+            "the group is centered on the pointer"
+        );
+        assert_eq!(
+            pasted[1].shape.bounds(),
+            Rect::new(2100.0, 975.0, 100.0, 50.0)
+        );
+        let ends = |object: &Object| match &object.shape {
+            Shape::Connector { from, to, .. } => (*from, *to),
+            _ => panic!("an arrow"),
+        };
+        assert_eq!(
+            ends(pasted[2]),
+            (Anchor::Item(ids[0]), Anchor::Item(ids[1])),
+            "an arrow between copies joins the copies"
+        );
+        assert_eq!(
+            ends(pasted[3]),
+            (Anchor::Item(ids[1]), Anchor::Point([2450.0, 1000.0])),
+            "an end on something left behind stays where it was drawn, moved with the group"
+        );
+        assert!(session.warnings.is_empty(), "{:?}", session.warnings);
+    }
+
+    #[test]
+    fn paste_takes_whichever_came_last_the_copy_or_the_clipboard_text() {
+        let (mut session, held) = mode_session("session-paste-newer", Config::builtin());
+        let a = session
+            .insert(boxed(Rect::new(0.0, 0.0, 100.0, 50.0)))
+            .unwrap();
+        session.sync().unwrap();
+        held.lock().unwrap().clipboard = true;
+        session.command(copy_of(&[a]), Responder::Notify);
+        session.event(Event::ClipboardChanged);
+        let (reply, client) = listening();
+        session.command(Command::Paste, reply);
+        assert!(
+            heard_back(&client).is_empty(),
+            "the answer waits for the text"
+        );
+        assert!(held.lock().unwrap().heard.contains(&"paste_text"));
+        session.event(Event::ClipboardText {
+            text: "from a browser\r\n".into(),
+            at: [40.0, 60.0],
+            window: None,
+        });
+        assert_eq!(heard_back(&client).len(), 1);
+        let note = session.board.objects.last().unwrap();
+        assert_eq!(note.shape.text(), Some("from a browser"));
+        assert_eq!(note.shape.bounds().x, 40.0);
+
+        session.command(copy_of(&[a]), Responder::Notify);
+        held.lock().unwrap().heard.clear();
+        let before = session.board.objects.len();
+        session.command(Command::Paste, Responder::Notify);
+        assert!(!held.lock().unwrap().heard.contains(&"paste_text"));
+        assert_eq!(session.board.objects.len(), before + 1, "a newer copy wins");
+        assert!(session.warnings.is_empty(), "{:?}", session.warnings);
+    }
+
+    #[test]
+    fn clipboard_text_that_cannot_be_read_falls_back_to_the_copy() {
+        let (mut session, held) = mode_session("session-paste-unreadable", Config::builtin());
+        let a = session
+            .insert(boxed(Rect::new(0.0, 0.0, 100.0, 50.0)))
+            .unwrap();
+        session.sync().unwrap();
+        held.lock().unwrap().clipboard = true;
+        session.command(copy_of(&[a]), Responder::Notify);
+        session.event(Event::ClipboardChanged);
+        let (reply, client) = listening();
+        session.command(Command::Paste, reply);
+        session.event(Event::ClipboardText {
+            text: "  \n".into(),
+            at: [40.0, 60.0],
+            window: None,
+        });
+        let answer = heard_back(&client);
+        assert!(answer[0].contains("\"ids\""), "{answer:?}");
+        assert_eq!(session.board.objects.len(), 2);
+        held.lock().unwrap().heard.clear();
+        session.command(Command::Paste, Responder::Notify);
+        assert!(
+            !held.lock().unwrap().heard.contains(&"paste_text"),
+            "the unreadable text is no longer the newer one"
+        );
+    }
+
+    #[test]
+    fn a_frame_save_waiting_for_a_title_that_is_replaced_answers_quietly() {
+        let (mut session, _held) = mode_session("session-naming-replaced", Config::builtin());
+        let untitled = |session: &mut Session, x: f64| {
+            let frame = Rect::new(x, 0.0, 400.0, 300.0);
+            let frame = session.frame_object(frame, String::new(), None).unwrap();
+            session.insert(frame).unwrap()
+        };
+        let first = untitled(&mut session, 0.0);
+        let second = untitled(&mut session, 1000.0);
+        session.sync().unwrap();
+        let save = |id| Command::Frame {
+            action: FrameAction::Save { id: Some(id) },
+        };
+        let (reply, client) = listening();
+        session.command(save(first), reply);
+        session.command(save(second), Responder::Notify);
+        assert_eq!(heard_back(&client), ["{\"ok\":{\"cancelled\":true}}"]);
+    }
+
+    #[test]
+    fn with_no_copy_paste_reads_the_clipboard_and_says_when_it_holds_no_text() {
+        let (mut session, _held) = mode_session("session-paste-empty", Config::builtin());
+        let (reply, client) = listening();
+        session.command(Command::Paste, reply);
+        assert_eq!(
+            heard_back(&client),
+            ["{\"err\":\"the clipboard holds no text\"}"]
         );
     }
 }

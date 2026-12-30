@@ -1,15 +1,24 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Anchor, Color, Heads, Id, Item, Point, Rect, Route, Shape, Style};
+use crate::monitor::Monitor;
 use crate::patch::Patch;
-use crate::tiling::Direction;
 use crate::tools::Tool;
 
 pub const MAX_HINT: usize = 200;
+pub const MAX_NOTICE_SECONDS: u32 = 60;
 pub const MAX_MENU_ROWS: usize = 16;
 pub const MAX_MENU_CHOICES: usize = 12;
 pub const MAX_MENU_LABEL: usize = 64;
 pub const MAX_REQUEST: usize = 1 << 20;
+
+pub fn split_mode_key(spec: &str) -> (&str, &str) {
+    match spec.strip_suffix('+') {
+        Some("") => ("", "+"),
+        Some(held) if held.ends_with('+') => (&held[..held.len() - 1], "+"),
+        _ => spec.rsplit_once('+').unwrap_or(("", spec)),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,6 +63,8 @@ pub enum Request {
         code_theme: CodeTheme,
         #[serde(default)]
         runners: Vec<String>,
+        #[serde(default)]
+        keys: Vec<String>,
     },
     Pick {
         pick: Pick,
@@ -61,6 +72,8 @@ pub enum Request {
     CancelPick,
     Edit {
         id: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Point>,
     },
     Flags {
         locked: bool,
@@ -75,6 +88,7 @@ pub enum Request {
         id: u64,
     },
     Pointer,
+    PasteText,
     View,
     Standin {
         app_id: String,
@@ -93,19 +107,50 @@ pub enum Request {
     Send {
         window: u64,
         frame: Id,
-    },
-    Shove {
-        window: u64,
-        direction: Direction,
+        #[serde(default)]
+        follow: bool,
     },
     Grid {
         frame: Id,
     },
+    LayoutUndo,
+    LayoutRedo,
+    Carry {
+        carried: Carried,
+    },
+    Notice {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seconds: Option<u32>,
+    },
     Menu {
         menu: Option<Menu>,
     },
+    Mode {
+        on: bool,
+        #[serde(default)]
+        pen: String,
+    },
     Typing,
+    Outputs,
+    WindowSize {
+        width: i32,
+        height: i32,
+    },
+    WindowLock {
+        #[serde(default)]
+        set: bool,
+        #[serde(default)]
+        lock: Option<SizeLock>,
+    },
     Subscribe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SizeLock {
+    Size,
+    Ratio,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -121,6 +166,8 @@ pub enum MenuRow {
     Action {
         id: u32,
         label: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        key: String,
     },
     Choices {
         label: String,
@@ -143,6 +190,8 @@ pub struct Pick {
     pub token: u64,
     pub mode: PickMode,
     pub hint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -165,7 +214,6 @@ pub enum PickMode {
         items: bool,
         windows: bool,
     },
-    Windows,
     Place {
         size: [f64; 2],
     },
@@ -204,10 +252,6 @@ pub enum Response {
     Placed {
         rect: Rect,
     },
-    Shoved {
-        rect: Rect,
-        others: Vec<u64>,
-    },
     Gridded {
         windows: Vec<u64>,
         columns: usize,
@@ -215,6 +259,30 @@ pub enum Response {
     Typing {
         typing: Option<Typed>,
     },
+    Restored {
+        windows: Vec<u64>,
+        view: Option<ViewAt>,
+    },
+    Notice {
+        text: String,
+    },
+    Outputs {
+        outputs: Vec<Monitor>,
+    },
+    WindowSize {
+        window: u64,
+        size: [i32; 2],
+    },
+    WindowLock {
+        window: u64,
+        lock: Option<SizeLock>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ViewAt {
+    pub center: Point,
+    pub zoom: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -260,9 +328,6 @@ pub enum Picked {
     Window {
         window: WindowRef,
     },
-    Windows {
-        windows: Vec<WindowRef>,
-    },
     Placed {
         at: Point,
     },
@@ -283,23 +348,110 @@ pub struct Change {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Carried {
+    pub windows: Vec<CarriedWindow>,
+    pub by: Point,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CarriedWindow {
+    pub id: u64,
+    pub at: Point,
+}
+
+impl Carried {
+    pub fn ids(&self) -> Vec<u64> {
+        self.windows.iter().map(|window| window.id).collect()
+    }
+
+    pub fn reversed(&self) -> Carried {
+        Carried {
+            windows: self
+                .windows
+                .iter()
+                .map(|window| CarriedWindow {
+                    id: window.id,
+                    at: [window.at[0] + self.by[0], window.at[1] + self.by[1]],
+                })
+                .collect(),
+            by: self.by.map(|value| -value),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
-    Picked { token: u64, picked: Picked },
-    PickCancelled { token: u64 },
-    Clicked { id: Id },
-    Selected { ids: Vec<Id>, mode: SelectMode },
-    Deleted { ids: Vec<Id> },
-    Changed { changes: Vec<Change>, revision: u64 },
-    Edited { id: Id, text: String, revision: u64 },
-    Workspace { name: String },
+    Picked {
+        token: u64,
+        picked: Picked,
+    },
+    PickCancelled {
+        token: u64,
+    },
+    Clicked {
+        id: Id,
+    },
+    Selected {
+        ids: Vec<Id>,
+        mode: SelectMode,
+    },
+    Deleted {
+        ids: Vec<Id>,
+    },
+    Changed {
+        changes: Vec<Change>,
+        revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        carried: Option<Carried>,
+    },
+    Edited {
+        id: Id,
+        text: String,
+        revision: u64,
+    },
+    Workspace {
+        name: String,
+    },
     ConfigReloaded,
-    Context { id: Id, at: Point },
-    Chosen { token: u64, id: u32 },
-    EditWanted { id: Id },
-    ToggleWanted { id: Id, line: usize, index: usize },
-    RunWanted { id: Id, block: usize },
-    LinkWanted { id: Id, line: usize, index: usize },
+    Context {
+        id: Id,
+        at: Point,
+    },
+    Chosen {
+        token: u64,
+        id: u32,
+    },
+    EditWanted {
+        id: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Point>,
+    },
+    ToggleWanted {
+        id: Id,
+        line: usize,
+        index: usize,
+    },
+    RunWanted {
+        id: Id,
+        block: usize,
+    },
+    LinkWanted {
+        id: Id,
+        line: usize,
+        index: usize,
+    },
+    ModeKey {
+        key: String,
+    },
+    ModeEnded,
+    ClipboardChanged,
+    ClipboardText {
+        text: String,
+        at: Point,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<WindowRef>,
+    },
 }
 
 #[cfg(test)]
@@ -380,6 +532,33 @@ mod tests {
     }
 
     #[test]
+    fn window_size_and_lock_requests_have_a_stable_wire_form() {
+        let size = Request::WindowSize {
+            width: 1280,
+            height: 720,
+        };
+        assert_eq!(
+            serde_json::to_string(&size).unwrap(),
+            "{\"window_size\":{\"width\":1280,\"height\":720}}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>("{\"window_lock\":{}}").unwrap(),
+            Request::WindowLock {
+                set: false,
+                lock: None
+            },
+            "no fields asks for the lock"
+        );
+        let lock = Request::WindowLock {
+            set: true,
+            lock: Some(SizeLock::Ratio),
+        };
+        let text = serde_json::to_string(&lock).unwrap();
+        assert_eq!(text, "{\"window_lock\":{\"set\":true,\"lock\":\"ratio\"}}");
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), lock);
+    }
+
+    #[test]
     fn tiling_requests_have_a_stable_wire_form() {
         let flags = Request::Flags {
             locked: false,
@@ -395,20 +574,56 @@ mod tests {
             },
             "a daemon from before the flag still locks"
         );
-        let shove = Request::Shove {
-            window: 4,
-            direction: Direction::Left,
-        };
-        let text = serde_json::to_string(&shove).unwrap();
-        assert_eq!(text, "{\"shove\":{\"window\":4,\"direction\":\"left\"}}");
-        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), shove);
         let send = Request::Send {
             window: 4,
             frame: 9,
+            follow: true,
         };
         let text = serde_json::to_string(&send).unwrap();
-        assert_eq!(text, "{\"send\":{\"window\":4,\"frame\":9}}");
+        assert_eq!(
+            text,
+            "{\"send\":{\"window\":4,\"frame\":9,\"follow\":true}}"
+        );
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), send);
+        assert_eq!(
+            serde_json::from_str::<Request>("{\"send\":{\"window\":4,\"frame\":9}}").unwrap(),
+            Request::Send {
+                window: 4,
+                frame: 9,
+                follow: false,
+            },
+            "a daemon from before follow still sends"
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::LayoutUndo).unwrap(),
+            "\"layout_undo\""
+        );
+        let notice = Request::Notice {
+            text: "No frame in view".into(),
+            seconds: None,
+        };
+        let text = serde_json::to_string(&notice).unwrap();
+        assert_eq!(text, "{\"notice\":{\"text\":\"No frame in view\"}}");
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), notice);
+        let held = Request::Notice {
+            text: "Build 2 could not start".into(),
+            seconds: Some(12),
+        };
+        let text = serde_json::to_string(&held).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), held);
+        let restored = Response::Restored {
+            windows: vec![3],
+            view: Some(ViewAt {
+                center: [1.0, 2.0],
+                zoom: 0.5,
+            }),
+        };
+        let text = serde_json::to_string(&restored).unwrap();
+        assert_eq!(
+            text,
+            "{\"restored\":{\"windows\":[3],\"view\":{\"center\":[1.0,2.0],\"zoom\":0.5}}}"
+        );
+        assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), restored);
         let gridded = Response::Gridded {
             windows: vec![3, 1],
             columns: 2,
@@ -428,6 +643,7 @@ mod tests {
                     MenuRow::Action {
                         id: 0,
                         label: "Delete".into(),
+                        key: String::new(),
                     },
                     MenuRow::Choices {
                         label: "Color".into(),
@@ -484,7 +700,7 @@ mod tests {
 
     #[test]
     fn typing_and_box_clicks_are_asked_of_the_daemon_in_a_stable_wire_form() {
-        let edit = Event::EditWanted { id: 4 };
+        let edit = Event::EditWanted { id: 4, at: None };
         let text = serde_json::to_string(&edit).unwrap();
         assert_eq!(text, "{\"edit_wanted\":{\"id\":4}}");
         assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), edit);
@@ -590,6 +806,7 @@ mod tests {
                 },
             ],
             revision: 6,
+            carried: None,
         };
         let text = serde_json::to_string(&changed).unwrap();
         assert!(
@@ -597,5 +814,96 @@ mod tests {
             "{text}"
         );
         assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), changed);
+    }
+
+    #[test]
+    fn a_carried_frame_names_its_windows_and_the_shift_on_the_wire() {
+        let carried = Carried {
+            windows: vec![CarriedWindow {
+                id: 3,
+                at: [10.0, 0.0],
+            }],
+            by: [40.0, -20.0],
+        };
+        let changed = Event::Changed {
+            changes: Vec::new(),
+            revision: 2,
+            carried: Some(carried.clone()),
+        };
+        let text = serde_json::to_string(&changed).unwrap();
+        assert_eq!(
+            text,
+            "{\"changed\":{\"changes\":[],\"revision\":2,\"carried\":{\"windows\":[{\"id\":3,\"at\":[10.0,0.0]}],\"by\":[40.0,-20.0]}}}"
+        );
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), changed);
+        let carry = Request::Carry { carried };
+        let text = serde_json::to_string(&carry).unwrap();
+        assert_eq!(
+            text,
+            "{\"carry\":{\"carried\":{\"windows\":[{\"id\":3,\"at\":[10.0,0.0]}],\"by\":[40.0,-20.0]}}}"
+        );
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), carry);
+        let edit = Request::Edit {
+            id: Some(4),
+            at: Some([10.0, 20.0]),
+        };
+        let text = serde_json::to_string(&edit).unwrap();
+        assert_eq!(text, "{\"edit\":{\"id\":4,\"at\":[10.0,20.0]}}");
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), edit);
+    }
+    #[test]
+    fn the_whiteboard_mode_has_a_stable_wire_form() {
+        let on = Request::Mode {
+            on: true,
+            pen: "pen yellow".into(),
+        };
+        let text = serde_json::to_string(&on).unwrap();
+        assert_eq!(text, "{\"mode\":{\"on\":true,\"pen\":\"pen yellow\"}}");
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), on);
+        let ui: Request = serde_json::from_str(
+            "{\"ui\":{\"scale\":1.0,\"code_theme\":\"nord\",\"keys\":[\"n\",\"Shift+n\"]}}",
+        )
+        .unwrap();
+        assert!(matches!(ui, Request::Ui { keys, .. } if keys == ["n", "Shift+n"]));
+        let key = Event::ModeKey {
+            key: "Ctrl+1".into(),
+        };
+        let text = serde_json::to_string(&key).unwrap();
+        assert_eq!(text, "{\"mode_key\":{\"key\":\"Ctrl+1\"}}");
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), key);
+        assert_eq!(
+            serde_json::to_string(&Event::ModeEnded).unwrap(),
+            "\"mode_ended\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::PasteText).unwrap(),
+            "\"paste_text\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Event::ClipboardChanged).unwrap(),
+            "\"clipboard_changed\""
+        );
+        let pasted = Event::ClipboardText {
+            text: "hi".into(),
+            at: [1.0, 2.0],
+            window: None,
+        };
+        let text = serde_json::to_string(&pasted).unwrap();
+        assert_eq!(
+            text,
+            "{\"clipboard_text\":{\"text\":\"hi\",\"at\":[1.0,2.0]}}"
+        );
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), pasted);
+        let hinted = MenuRow::Action {
+            id: 2,
+            label: "Duplicate".into(),
+            key: "d".into(),
+        };
+        let text = serde_json::to_string(&hinted).unwrap();
+        assert_eq!(
+            text,
+            "{\"action\":{\"id\":2,\"label\":\"Duplicate\",\"key\":\"d\"}}"
+        );
+        assert_eq!(serde_json::from_str::<MenuRow>(&text).unwrap(), hinted);
     }
 }

@@ -25,11 +25,15 @@ impl DriftWm {
         };
         line.push(b'\n');
         let deadline = Instant::now() + EVENT_TIMEOUT;
+        let before = self.annotations.subscribers.len();
         self.annotations.subscribers.retain(|(_, stream)| {
             crate::ipc::write_line(stream, &line, deadline)
                 .inspect_err(|e| tracing::debug!("annotations: dropping a subscriber: {e}"))
                 .is_ok()
         });
+        if self.annotations.subscribers.len() < before {
+            self.end_annotation_mode();
+        }
         if self.annotations.subscribers.is_empty() {
             self.cancel_annotation_pick();
         }
@@ -54,6 +58,9 @@ impl DriftWm {
         self.annotations
             .subscribers
             .retain(|(known, _)| *known != fd);
+        if self.annotations.subscribers.len() < before {
+            self.end_annotation_mode();
+        }
         if before > 0 && self.annotations.subscribers.is_empty() {
             self.close_annotation_menu();
             self.cancel_annotation_pick();
@@ -126,11 +133,14 @@ impl DriftWm {
         match request {
             Request::Set { items } => {
                 let revision = self.annotations.set(items)?;
+                self.tile_fill_check();
                 self.mark_all_dirty();
                 return Ok(Response::Revision { revision });
             }
             Request::Patch { base, patch } => {
+                let layouts = self.tile_layouts();
                 let revision = self.annotations.patch(base, patch)?;
+                self.tile_reshaped(layouts);
                 self.mark_all_dirty();
                 return Ok(Response::Revision { revision });
             }
@@ -139,10 +149,12 @@ impl DriftWm {
                 scale,
                 code_theme,
                 runners,
+                keys,
             } => {
                 if !(scale.is_finite() && (0.25..=8.0).contains(&scale)) {
                     return Err("the scale must be 0.25 to 8".into());
                 }
+                self.annotations.keys = super::mode::parse(&keys)?;
                 self.annotations.ui_scale = scale;
                 self.annotations.texts.get_mut().theme = code_theme;
                 self.annotations.runners(runners);
@@ -150,8 +162,8 @@ impl DriftWm {
             }
             Request::Pick { pick } => self.start_pick(pick)?,
             Request::CancelPick => self.cancel_annotation_pick(),
-            Request::Edit { id: Some(id) } => self.begin_annotation_edit(id)?,
-            Request::Edit { id: None } => self.finish_annotation_edit(),
+            Request::Edit { id: Some(id), at } => self.begin_annotation_edit(id, at)?,
+            Request::Edit { id: None, .. } => self.finish_annotation_edit(),
             Request::Flags { locked, hidden } => {
                 self.annotations.locked = locked;
                 self.annotations.hidden = hidden;
@@ -165,6 +177,7 @@ impl DriftWm {
                     window: self.window_ref_under(at),
                 });
             }
+            Request::PasteText => self.paste_annotation_text()?,
             Request::View => return self.annotation_view(),
             Request::Query => {
                 return Ok(Response::Items {
@@ -189,28 +202,44 @@ impl DriftWm {
             Request::Tiling { auto, gap, padding } => {
                 self.tiling.configure(auto, gap, padding)?;
             }
-            Request::Send { window, frame } => {
-                let placed = self.tile_send(window, frame)?;
+            Request::Send {
+                window,
+                frame,
+                follow,
+            } => {
+                let placed = self.tile_recorded(follow, |state| state.tile_send(window, frame))?;
                 self.mark_all_dirty();
                 return Ok(placed);
             }
-            Request::Shove { window, direction } => {
-                let shoved = self.tile_shove(window, direction)?;
-                self.mark_all_dirty();
-                return Ok(shoved);
-            }
             Request::Grid { frame } => {
-                let gridded = self.tile_grid(frame)?;
+                let gridded = self.tile_recorded(false, |state| state.tile_grid(frame))?;
                 self.mark_all_dirty();
                 return Ok(gridded);
             }
+            Request::Carry { carried } => self.tile_carry_back(&carried)?,
+            Request::LayoutUndo | Request::LayoutRedo => {
+                let restored = self.tile_undo(request == Request::LayoutRedo)?;
+                self.mark_all_dirty();
+                return Ok(restored);
+            }
+            Request::Notice { text, seconds } => self.annotation_notice_for(&text, seconds)?,
             Request::Menu { menu: Some(menu) } => self.open_annotation_menu(menu)?,
             Request::Menu { menu: None } => self.close_annotation_menu(),
+            Request::Mode { on, pen } => self.set_annotation_mode(on.then_some(pen))?,
             Request::Typing => {
                 return Ok(Response::Typing {
                     typing: self.annotation_typing(),
                 });
             }
+            Request::Outputs => {
+                return Ok(Response::Outputs {
+                    outputs: self.driftly_monitors(),
+                });
+            }
+            Request::WindowSize { width, height } => {
+                return self.driftly_window_size(width, height);
+            }
+            Request::WindowLock { set, lock } => return self.driftly_window_lock(set, lock),
             Request::Subscribe => unreachable!("Subscribe needs the stream"),
         }
         self.mark_all_dirty();

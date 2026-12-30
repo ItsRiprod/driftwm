@@ -80,7 +80,7 @@ fn ellipse(rect: &Rect) -> Vec<Point> {
 pub fn outline(shape: &Shape) -> Option<Outline> {
     Some(match shape {
         Shape::Connector { .. } | Shape::Note { .. } => return None,
-        Shape::Rect { rect, fill } | Shape::Frame { rect, fill, .. } => {
+        Shape::Rect { rect, fill, .. } | Shape::Frame { rect, fill, .. } => {
             let area = Fill {
                 rect: *rect,
                 radius: corner_radius(rect),
@@ -95,7 +95,7 @@ pub fn outline(shape: &Shape) -> Option<Outline> {
                 ring: Some(area),
             }
         }
-        Shape::Ellipse { rect, fill } => {
+        Shape::Ellipse { rect, fill, .. } => {
             let area = Fill {
                 rect: *rect,
                 radius: 0.0,
@@ -228,7 +228,12 @@ mod tests {
     #[test]
     fn a_rounded_rectangle_stays_inside_its_rect_and_closes() {
         let rect = Rect::new(10.0, 20.0, 100.0, 50.0);
-        let outline = outline(&Shape::Rect { rect, fill: true }).unwrap();
+        let outline = outline(&Shape::Rect {
+            rect,
+            fill: true,
+            label: String::new(),
+        })
+        .unwrap();
         assert!(outline.path.closed);
         assert!(
             outline
@@ -245,7 +250,12 @@ mod tests {
     #[test]
     fn closed_shapes_are_rings_around_their_area_and_strokes_are_not() {
         let rect = Rect::new(10.0, 20.0, 100.0, 50.0);
-        let boxed = outline(&Shape::Rect { rect, fill: false }).unwrap();
+        let boxed = outline(&Shape::Rect {
+            rect,
+            fill: false,
+            label: String::new(),
+        })
+        .unwrap();
         assert_eq!(boxed.fill, None);
         assert_eq!(
             boxed.ring,
@@ -255,7 +265,12 @@ mod tests {
                 ellipse: false
             })
         );
-        let oval = outline(&Shape::Ellipse { rect, fill: true }).unwrap();
+        let oval = outline(&Shape::Ellipse {
+            rect,
+            fill: true,
+            label: String::new(),
+        })
+        .unwrap();
         assert_eq!(oval.ring, oval.fill);
         assert!(oval.ring.is_some_and(|ring| ring.ellipse));
         let pen = outline(&Shape::Freehand {

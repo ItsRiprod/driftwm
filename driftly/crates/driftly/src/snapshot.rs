@@ -10,7 +10,6 @@ pub struct Resolution {
     pub bounds: HashMap<Id, Rect>,
     pub origins: HashMap<Id, Point>,
     pub ends: HashMap<Id, [Point; 2]>,
-    pub frames: HashMap<Id, Rect>,
 }
 
 fn joins(
@@ -106,53 +105,13 @@ pub fn capture(
                     Placement::Above => Placement::Above,
                     Placement::Below | Placement::Attached(_) => Placement::Below,
                 };
-                object.around.clear();
-                if let Shape::Frame {
-                    rect, around, pad, ..
-                } = &mut object.shape
-                {
+                if let Shape::Frame { rect, .. } = &mut object.shape {
                     *rect = Rect::new(0.0, 0.0, area.w, area.h);
-                    around.clear();
-                    *pad = 0.0;
                 }
                 return object;
             }
             if attached {
                 return object;
-            }
-            if let (
-                Shape::Frame {
-                    rect, around, pad, ..
-                },
-                Some(resolved),
-            ) = (
-                &mut object.shape,
-                resolution
-                    .frames
-                    .get(&original.id)
-                    .filter(|_| !original.around.is_empty()),
-            ) {
-                *rect = *resolved;
-                let kept: Option<Vec<u64>> = original
-                    .around
-                    .iter()
-                    .map(|binding| saved(binding.window))
-                    .collect();
-                match kept {
-                    Some(kept) => {
-                        for (binding, window) in object.around.iter_mut().zip(&kept) {
-                            binding.saved = Some(*window);
-                            binding.window = None;
-                            binding.at = None;
-                        }
-                        *around = kept;
-                    }
-                    None => {
-                        object.around.clear();
-                        around.clear();
-                        *pad = 0.0;
-                    }
-                }
             }
             object.shape.translate(-area.x, -area.y);
             let ends = resolution.ends.get(&original.id).copied();
@@ -233,30 +192,6 @@ pub fn copies(snapshot: &Snapshot, at: Point, created: &HashMap<u64, u64>) -> Ve
                 return copy;
             }
             copy.shape.translate(at[0], at[1]);
-            let reopened: Option<Vec<u64>> = copy
-                .around
-                .iter()
-                .map(|binding| open(binding.saved))
-                .collect();
-            if let Shape::Frame { around, pad, .. } = &mut copy.shape
-                && !copy.around.is_empty()
-            {
-                match reopened {
-                    Some(windows) => {
-                        for (binding, window) in copy.around.iter_mut().zip(&windows) {
-                            binding.at = saved(binding.saved).map(placed);
-                            binding.window = Some(*window);
-                            binding.saved = None;
-                        }
-                        *around = windows;
-                    }
-                    None => {
-                        copy.around.clear();
-                        around.clear();
-                        *pad = 0.0;
-                    }
-                }
-            }
             if let Shape::Connector { from, to, .. } = &mut copy.shape {
                 for (anchor, binding) in [from, to].into_iter().zip(copy.anchors.iter_mut()) {
                     let Some(known) = binding else {
@@ -294,7 +229,6 @@ mod tests {
             color: Color([255, 214, 10, 255]),
             width: 4.0,
             placement: Placement::Below,
-            around: Vec::new(),
             anchors: [None, None],
             font: None,
         }
@@ -306,6 +240,7 @@ mod tests {
             Shape::Rect {
                 rect: Rect::new(x, y, 50.0, 40.0),
                 fill: false,
+                label: String::new(),
             },
         )
     }
@@ -348,8 +283,6 @@ mod tests {
                 rect: AREA,
                 title: "Work".into(),
                 fill: false,
-                around: Vec::new(),
-                pad: 0.0,
                 slot: Some(2),
             },
         );
@@ -600,32 +533,5 @@ mod tests {
             _ => panic!("an arrow"),
         }
         assert!(skipped[3].anchors[0].is_none());
-    }
-
-    #[test]
-    fn a_frame_around_saved_windows_keeps_fitting_them() {
-        let mut around = frame(40);
-        around.shape.set_slot(None);
-        around.around = vec![binding(33)];
-        let original = board(vec![frame(7), around]);
-        let mut resolution = resolve(&original);
-        resolution
-            .bounds
-            .insert(40, Rect::new(1090.0, 550.0, 424.0, 350.0));
-        resolution
-            .frames
-            .insert(40, Rect::new(1092.0, 552.0, 420.0, 346.0));
-        let snapshot = capture(&original, 7, AREA, &resolution, &[editor()]);
-        let saved = &snapshot.board.objects[1];
-        assert_eq!(saved.around[0].saved, Some(1));
-        assert_eq!(saved.shape.bounds(), Rect::new(92.0, 52.0, 420.0, 346.0));
-        let pasted = copies(&snapshot, [0.0, 0.0], &HashMap::from([(1, 8)]));
-        assert_eq!(pasted[1].around[0].window, Some(8));
-        let left = copies(&snapshot, [0.0, 0.0], &HashMap::new());
-        assert!(
-            left[1].around.is_empty(),
-            "without its window it is a plain frame"
-        );
-        assert_eq!(left[1].shape.bounds(), Rect::new(92.0, 52.0, 420.0, 346.0));
     }
 }

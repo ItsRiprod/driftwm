@@ -1,0 +1,62 @@
+{
+    "layer": "top",
+    "position": "top",
+    "height": 26,
+    "spacing": 6,
+    "modules-left": ["ext/workspaces", "wlr/taskbar", "custom/window"],
+    "modules-center": ["clock"],
+    "modules-right": ["custom/rec", "idle_inhibitor", "pulseaudio", "backlight", "network", "battery", "tray", "custom/power"],
+
+    "ext/workspaces": { "format": "{name}", "on-click": "activate" },
+    "wlr/taskbar": {
+        "format": "{icon}",
+        "icon-size": 16,
+        "tooltip-format": "{title}",
+        "on-click": "activate",
+        "on-click-middle": "close"
+    },
+    "custom/window": {
+        "exec": "driftwm msg --json subscribe | jq --unbuffered -r '[.State.windows[] | select(.is_focused)][0].title // \"\"' | stdbuf -oL uniq",
+        "restart-interval": 5,
+        "escape": true,
+        "max-length": 60
+    },
+    "clock": {
+        "format": "{:%a %d %b  %H:%M}",
+        "tooltip-format": "<tt>{calendar}</tt>"
+    },
+    "idle_inhibitor": {
+        "format": "{icon}",
+        "format-icons": { "activated": "AWAKE", "deactivated": "idle" },
+        "tooltip-format-activated": "Auto-lock disabled (click to re-enable)",
+        "tooltip-format-deactivated": "Click to stop the screen locking/sleeping"
+    },
+    "pulseaudio": {
+        "format": "VOL {volume}%",
+        "format-muted": "MUTED",
+        "on-click": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
+    },
+    "backlight": { "format": "BRI {percent}%" },
+    "network": {
+        "format-wifi": "WIFI {essid}",
+        "format-ethernet": "ETH",
+        "format-disconnected": "OFFLINE",
+        "tooltip-format": "{ifname} {ipaddr} ({signalStrength}%)",
+        "on-click": "networkmanager_dmenu"
+    },
+    "battery": {
+        "states": { "warning": 25, "critical": 10 },
+        "format": "BAT {capacity}%",
+        "format-charging": "CHG {capacity}%"
+    },
+    "tray": { "spacing": 8 },
+    "custom/rec": {
+        "exec": "driftly-capture status",
+        "return-type": "json",
+        "interval": "once",
+        "signal": 8,
+        "on-click": "driftly-capture rec; pkill -RTMIN+8 -x waybar",
+        "on-click-right": "driftly-capture audio"
+    },
+    "custom/power": { "format": "⏻", "tooltip-format": "Power menu", "on-click": "driftly-power" }
+}

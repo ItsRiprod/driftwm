@@ -136,11 +136,25 @@ DRIFTWM_DRAG_ACTIONS = {
     "pan-viewport", "zoom", "center-nearest", "focus-nearest",
 }
 CATEGORY = re.compile(r"^([A-Z][a-z]+): (.+)$")
-CATEGORY_ORDER = ["Desktop", "Frame", "Whiteboard", "Recording", "Mouse"]
+CATEGORY_ORDER = ["Desktop", "Window", "Frame", "Whiteboard", "Mode", "Mouse"]
 KEYLESS = {
-    "Heads on both ends of the selected arrow": "set --heads both",
-    "One head on the selected arrow": "set --heads end",
+    "Heads on both ends of the selected arrow": ("Whiteboard", "set --heads both"),
+    "One head on the selected arrow": ("Whiteboard", "set --heads end"),
+    "Size the window to 1280x720 at zoom 1": ("Window", "window size 720p"),
+    "Size the window to 1920x1080 at zoom 1": ("Window", "window size 1080p"),
+    "Size the window to 1080x1080 at zoom 1": ("Window", "window size square"),
+    "Size the window to 1080x1920 at zoom 1": ("Window", "window size vertical"),
+    "Lock the window size{lock}": ("Window", "window lock size"),
+    "Lock the window aspect ratio{lock}": ("Window", "window lock ratio"),
+    "Unlock the window size{lock}": ("Window", "window lock off"),
 }
+
+
+def window_lock():
+    try:
+        return f" (now: {driftly('window', 'lock')['lock']})"
+    except Failure:
+        return ""
 
 
 def reference_entries():
@@ -218,10 +232,17 @@ def driftly_binds():
             category = "Desktop"
         description, category = categorized(description + context, category)
         binds.append(Bind(label, description, category, "" if is_menu(run) else run))
+    lock = window_lock()
     binds += [
-        Bind("", what, "Whiteboard", f"spawn {DRIFTLY} --notify {command}")
-        for what, command in KEYLESS.items()
+        Bind("", what.format(lock=lock), category, f"spawn {DRIFTLY} --notify {command}")
+        for what, (category, command) in KEYLESS.items()
     ]
+    for bound in listing.get("mode", []):
+        *mods, key = bound["key"].split("+")
+        label = display_key([m.lower() for m in mods], key_name(key))
+        run = "" if bound["command"].split()[:1] == ["menu"] else f"spawn {DRIFTLY} --notify {bound['command']}"
+        binds.append(Bind(label, bound["description"], "Mode", run))
+    binds.append(Bind("Esc", "Step back: end typing, drop the tool, clear the selection, leave the mode", "Mode"))
     return binds
 
 
@@ -266,9 +287,10 @@ def collapsed(binds):
     return rows
 
 
-def hotkeys_rows():
+def hotkeys_rows(only=None):
     rank = {name: index for index, name in enumerate(CATEGORY_ORDER)}
-    binds = sorted(collapsed(driftly_binds()), key=lambda b: rank.get(b.category, len(rank)))
+    binds = [b for b in driftly_binds() if only is None or b.category == only]
+    binds = sorted(collapsed(binds), key=lambda b: rank.get(b.category, len(rank)))
     width = min(KEY_COLUMN_MAX, max((len(b.key) for b in binds), default=0))
     rows = []
     for bind in binds:
@@ -319,9 +341,54 @@ def frames_act(info):
         run_later("frame", "paste", chosen["paste"])
 
 
+def first_line(text):
+    line = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    return re.sub(r"^#{1,6}\s+", "", line)
+
+
+def notes_rows():
+    board = driftly("list") or {}
+    rows = [
+        entry(escape(first_line(note["shape"]["note"].get("text", "")), quote=False), str(note["id"]))
+        for note in board.get("objects", [])
+        if note["kind"] == "note" and first_line(note["shape"]["note"].get("text", ""))
+    ]
+    if rows:
+        return rows
+    key = key_for("note")
+    return [notice("No notes on this board yet. " + (f"Make one with {key}." if key else "Make one with: driftly note"))]
+
+
+def notes_act(info):
+    try:
+        driftly("select", info)
+    except Failure:
+        pass
+    run_later("fit", info)
+
+
+def wallpaper_rows():
+    rows = [entry("Choose a picture...", json.dumps({"choose": True}))]
+    for shader in driftly("wallpaper", "--list") or []:
+        text = f'{escape(shader["name"], quote=False)}  {faint(shader["kind"])}'
+        rows.append(entry(text, json.dumps({"path": shader["path"]})))
+    return rows
+
+
+def wallpaper_act(info):
+    chosen = json.loads(info)
+    if chosen.get("choose"):
+        run_later("wallpaper", "--choose")
+    else:
+        run_later("wallpaper", chosen["path"])
+
+
 TABS = {
     "frames": ("Frames", frames_rows, frames_act),
     "hotkeys": ("Hotkeys", hotkeys_rows, hotkeys_act),
+    "mode": ("Mode", lambda: hotkeys_rows("Mode"), hotkeys_act),
+    "notes": ("Notes", notes_rows, notes_act),
+    "wallpaper": ("Wallpaper", wallpaper_rows, wallpaper_act),
 }
 
 

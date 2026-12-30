@@ -8,11 +8,12 @@ pub mod lists;
 pub mod markdown;
 pub mod marks;
 pub mod menu;
+pub mod mode;
+pub mod notice;
 pub mod rewrite;
 pub mod standins;
 pub mod text;
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::RawFd;
@@ -143,7 +144,6 @@ pub struct PickState {
     pub stroke: Vec<Point>,
     pub from: Option<Anchor>,
     pub candidate: Option<Candidate>,
-    pub chosen: Vec<WindowRef>,
 }
 
 pub struct Editing {
@@ -169,7 +169,12 @@ pub struct Annotations {
     pub editing: Option<Editing>,
     pub laser: Option<Laser>,
     pub menu: Option<menu::MenuState>,
+    pub notice: Option<notice::Notice>,
+    pub quit_asked: Option<Instant>,
+    pub mode: Option<String>,
+    pub keys: Vec<mode::ModeKey>,
     pub grab_active: bool,
+    pub hovering: bool,
     pub last_click: Option<(Id, Option<Handle>, Instant)>,
     pub clipboard: String,
     pub label_rects: HashMap<Id, Rect>,
@@ -195,7 +200,12 @@ impl Default for Annotations {
             editing: None,
             laser: None,
             menu: None,
+            notice: None,
+            quit_asked: None,
+            mode: None,
+            keys: Vec::new(),
             grab_active: false,
+            hovering: false,
             last_click: None,
             clipboard: String::new(),
             label_rects: HashMap::new(),
@@ -302,6 +312,10 @@ impl Annotations {
                 false => self.runnable.remove(&item.id),
             };
         }
+    }
+
+    pub fn daemon_connected(&self) -> bool {
+        !self.subscribers.is_empty()
     }
 
     fn runs_shown(&self) -> bool {
@@ -442,29 +456,9 @@ impl DriftWm {
         }
     }
 
-    pub(crate) fn annotation_shape<'a>(&'a self, item: &'a Item) -> Option<Cow<'a, Shape>> {
-        let shape = self.annotations.local_shape(item);
-        let Shape::Frame { around, pad, .. } = shape else {
-            return Some(Cow::Borrowed(shape));
-        };
-        if around.is_empty() {
-            return Some(Cow::Borrowed(shape));
-        }
-        let union = around
-            .iter()
-            .filter_map(|id| self.annotation_window_frame(*id))
-            .reduce(|a, b| a.union(&b))?
-            .inflate(*pad, *pad);
-        let mut resolved = shape.clone();
-        if let Shape::Frame { rect, .. } = &mut resolved {
-            *rect = union;
-        }
-        Some(Cow::Owned(resolved))
-    }
-
     pub(crate) fn annotation_canvas_shape(&self, item: &Item) -> Option<Shape> {
         let origin = self.annotation_origin(item)?;
-        let mut shape = self.annotation_shape(item)?.into_owned();
+        let mut shape = self.annotations.local_shape(item).clone();
         shape.translate(origin[0], origin[1]);
         Some(shape)
     }
@@ -716,15 +710,48 @@ impl DriftWm {
                     && self
                         .annotation_rect(item)
                         .is_some_and(|rect| rect.contains(point));
-                let on_label = self.annotation_origin(item).is_some_and(|origin| {
-                    self.annotations
-                        .label_rects
-                        .get(&item.id)
-                        .is_some_and(|rect| rect.translate(origin[0], origin[1]).contains(point))
-                });
-                (on_label || on_note || on_wire || edit::hit(&shape, &item.style, point, reach))
+                let on_ink = match shape {
+                    Shape::Frame { .. } => edit::on_line(&shape, &item.style, point, reach),
+                    _ => edit::hit(&shape, &item.style, point, reach),
+                };
+                (self.annotation_label_at(item, point) || on_note || on_wire || on_ink)
                     && self.annotation_layer_reachable(item.layer, screen, canvas)
             })
+            .map(|item| item.id)
+    }
+
+    pub(crate) fn annotation_label_at(&self, item: &Item, point: Point) -> bool {
+        self.annotation_origin(item).is_some_and(|origin| {
+            self.annotations
+                .label_rects
+                .get(&item.id)
+                .is_some_and(|rect| rect.translate(origin[0], origin[1]).contains(point))
+        })
+    }
+
+    fn annotation_frame_grip(&self, item: &Item, point: Point) -> bool {
+        let reach = HIT_REACH / self.zoom();
+        self.annotation_label_at(item, point)
+            || self
+                .annotation_canvas_shape(item)
+                .is_some_and(|shape| edit::on_line(&shape, &item.style, point, reach))
+    }
+
+    fn annotation_frame_grip_under(
+        &self,
+        screen: SmithayPoint<f64, Logical>,
+        canvas: SmithayPoint<f64, Logical>,
+    ) -> Option<Id> {
+        let point = [canvas.x, canvas.y];
+        self.annotation_paint_order()
+            .into_iter()
+            .rev()
+            .find(|item| {
+                matches!(item.shape, Shape::Frame { .. })
+                    && !matches!(item.layer, Layer::Attached(_))
+                    && self.annotation_frame_grip(item, point)
+            })
+            .filter(|_| self.annotation_layer_reachable(Layer::Above, screen, canvas))
             .map(|item| item.id)
     }
 
@@ -735,14 +762,18 @@ impl DriftWm {
         except: Id,
     ) -> Option<Id> {
         let reach = HIT_REACH / self.zoom();
+        let point = [canvas.x, canvas.y];
         self.annotations
             .shown()
             .iter()
             .filter(|item| item.id != except)
             .filter_map(|item| Some((item, self.annotation_rect(item)?.inflate(reach, reach))))
             .filter(|(item, rect)| {
-                rect.contains([canvas.x, canvas.y])
-                    && self.annotation_layer_reachable(item.layer, screen, canvas)
+                let held = match item.shape {
+                    Shape::Frame { .. } => self.annotation_frame_grip(item, point),
+                    _ => rect.contains(point),
+                };
+                held && self.annotation_layer_reachable(item.layer, screen, canvas)
             })
             .min_by(|a, b| (a.1.w * a.1.h).total_cmp(&(b.1.w * b.1.h)))
             .map(|(item, _)| item.id)
@@ -779,8 +810,7 @@ impl DriftWm {
             }
             None => {
                 let handle = edit::handle_at(&shape, point, reach)?;
-                let local = self.annotation_shape(item)?;
-                edit::handles(&local)
+                edit::handles(self.annotations.local_shape(item))
                     .into_iter()
                     .find(|(candidate, _)| *candidate == handle)?
             }

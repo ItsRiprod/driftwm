@@ -408,6 +408,7 @@ impl DriftWm {
         step: i32,
     ) {
         let StepStart { loc, size: current } = start;
+        let from = loc;
 
         // `to_unit_vec` is Y-down, the convention stage positions use, so a
         // negative component names the edge that sits lower in coordinate order:
@@ -432,6 +433,7 @@ impl DriftWm {
                 if ux < 0.0 { size.w - current.w } else { 0 },
                 if uy < 0.0 { size.h - current.h } else { 0 },
             ));
+        let (size, loc) = self.tile_resized(element, from, current, size, loc);
         self.resize_element_to(element, size, loc, true, Some((ux < 0.0, uy < 0.0)));
     }
 

@@ -16,23 +16,29 @@ struct Choice<T> {
     command: Command,
 }
 
-#[derive(Default)]
-struct Rows {
+struct Rows<'a> {
     rows: Vec<MenuRow>,
     commands: Vec<Command>,
+    config: &'a Config,
 }
 
-impl Rows {
+impl Rows<'_> {
     fn entry(&mut self, command: Command) -> u32 {
         self.commands.push(command);
         (self.commands.len() - 1) as u32
     }
 
     fn action(&mut self, label: &str, command: Command) {
+        let key = self
+            .config
+            .key_for(&command)
+            .unwrap_or_default()
+            .to_string();
         let id = self.entry(command);
         self.rows.push(MenuRow::Action {
             id,
             label: label.into(),
+            key,
         });
     }
 
@@ -132,7 +138,7 @@ fn shortened(verb: &str, body: &str) -> String {
     }
 }
 
-fn run_rows(rows: &mut Rows, note: &Object, config: &Config, running: &[usize]) {
+fn run_rows(rows: &mut Rows<'_>, note: &Object, config: &Config, running: &[usize]) {
     let Some(text) = note.shape.text() else {
         return;
     };
@@ -177,7 +183,11 @@ pub(super) fn build(
             .filter(|object| setting.fits(&object.shape))
             .collect()
     };
-    let mut rows = Rows::default();
+    let mut rows = Rows {
+        rows: Vec::new(),
+        commands: Vec::new(),
+        config,
+    };
     if let [only] = selected
         && only.shape.text().is_some()
     {
@@ -339,6 +349,12 @@ pub(super) fn build(
         },
     );
     rows.action(
+        "Copy",
+        Command::Copy {
+            target: Target::Selected,
+        },
+    );
+    rows.action(
         "Fit view",
         Command::Fit {
             what: FitTarget::Selected,
@@ -368,7 +384,6 @@ mod tests {
             color: Color([255, 214, 10, 255]),
             width: 4.0,
             placement: Placement::Below,
-            around: Vec::new(),
             anchors: [None, None],
             font: Some(18.0),
         }
@@ -380,6 +395,7 @@ mod tests {
             Shape::Rect {
                 rect: Rect::new(0.0, 0.0, 10.0, 10.0),
                 fill: false,
+                label: String::new(),
             },
         )
     }
@@ -427,8 +443,6 @@ mod tests {
                 rect: Rect::new(0.0, 0.0, 10.0, 10.0),
                 title: "Intro".into(),
                 fill: false,
-                around: Vec::new(),
-                pad: 0.0,
                 slot,
             },
         )
@@ -485,9 +499,19 @@ mod tests {
             self.rows
                 .iter()
                 .find_map(|row| match row {
-                    MenuRow::Action { id, label } if label == wanted => {
+                    MenuRow::Action { id, label, .. } if label == wanted => {
                         Some(&self.commands[*id as usize])
                     }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no action {wanted}"))
+        }
+
+        fn key(&self, wanted: &str) -> &str {
+            self.rows
+                .iter()
+                .find_map(|row| match row {
+                    MenuRow::Action { label, key, .. } if label == wanted => Some(key.as_str()),
                     _ => None,
                 })
                 .unwrap_or_else(|| panic!("no action {wanted}"))
@@ -504,6 +528,19 @@ mod tests {
     }
 
     #[test]
+    fn action_rows_show_the_mode_key_that_runs_the_same_command() {
+        let menu = built(&[note(1)], &Config::builtin());
+        assert_eq!(menu.key("Edit"), "t");
+        assert_eq!(menu.key("Duplicate"), "d");
+        assert_eq!(menu.key("Copy"), "Ctrl+c");
+        assert_eq!(menu.key("Fit view"), "Shift+Home");
+        assert_eq!(menu.key("Delete"), "Delete");
+        assert_eq!(menu.key("Link to file..."), "");
+        let config = Config::parse(json!({ "keys": { "d": "", "x": "dup" } })).unwrap();
+        assert_eq!(built(&[note(1)], &config).key("Duplicate"), "x");
+    }
+
+    #[test]
     fn an_arrow_offers_route_heads_and_line_but_no_fill_size_or_attached_layer() {
         let menu = built(&[arrow(1)], &Config::builtin());
         assert_eq!(
@@ -517,6 +554,7 @@ mod tests {
                 "Line",
                 "Layer",
                 "Duplicate",
+                "Copy",
                 "Fit view",
                 "Delete"
             ]
@@ -544,6 +582,7 @@ mod tests {
                 "Layer",
                 "Link to file...",
                 "Duplicate",
+                "Copy",
                 "Fit view",
                 "Delete"
             ]
@@ -597,6 +636,13 @@ mod tests {
     }
 
     #[test]
+    fn a_box_offers_edit_for_its_label() {
+        let menu = built(&[rect(1)], &Config::builtin());
+        assert_eq!(menu.labels().first(), Some(&"Edit"));
+        assert_eq!(menu.key("Edit"), "t");
+    }
+
+    #[test]
     fn a_mixed_selection_offers_what_fits_any_member_and_no_edit() {
         let menu = built(&[rect(1), arrow(2), note(3)], &Config::builtin());
         assert_eq!(
@@ -612,6 +658,7 @@ mod tests {
                 "Line",
                 "Layer",
                 "Duplicate",
+                "Copy",
                 "Fit view",
                 "Delete"
             ]

@@ -31,9 +31,11 @@ reference, at any z position.
 | `driftly-core` | Rust | `driftly/crates/driftly-core` in this repo, no smithay | item model, IPC types, anchor resolution, connector routing, hit-testing, reveal timing, the tiling geometry (`tiling`), the Markdown parse, code block finding and run fences (`markdown`, `code`, `fence`); text measurement is passed in by the caller |
 | `driftly-config` | Rust | `driftly/crates/driftly-config` in this repo, no smithay | evaluates `driftly.lua` (mlua, Lua 5.4 vendored), the `dl` API and the built-in `driftly.whiteboard` and `driftly.frames` modules |
 | annotation glue (bin crate) | Rust | the compositor (`src/driftly/annotations`, `src/driftly/render.rs`, `src/driftly/shaders`) | render elements, text layout, input hit-testing and grabs, keyboard intercept for note editing, pick sessions, IPC dispatch, effects |
-| tiling glue (bin crate) | Rust | the compositor (`src/driftly/tiling/`) | where windows sit inside a frame: the hole a closed one leaves, send, shove and grid (`mod.rs`); where a new window opens: the half of the window under the pointer, or the free spot nearest the pointer (`opening.rs`) |
+| tiling glue (bin crate) | Rust | the compositor (`src/driftly/tiling/`) | where windows sit inside a frame: the hole a closed one leaves, send and grid (`mod.rs`), layout undo and redo (`undo.rs`), the frame fill (`fill.rs`), the shared-edge resize (`resize.rs`), the frame reshape (`reshape.rs`); where a new window opens: the half of the window under the pointer, or the free spot nearest the pointer (`opening.rs`) |
 | config glue (lib and bin crate) | Rust | the compositor (`src/driftly/config.rs`, driftwm's `watch_config`) | turns `driftly.lua` into driftwm's config, hot reload |
 | `driftly` | Rust | `driftly/crates/driftly` in this repo | board, persistence, undo, selection, pen, whiteboard settings, run blocks, CLI |
+| session and builds | sh, bash | `driftly/dev/` (`session`, `install`, `update`, `rollback`, `lib.sh`) | the login session's `PATH` (`dist/current`, its `extras/bin`, `~/.local/bin`), the start-time check that falls back to the newest older build that runs and leaves the one-line `$XDG_RUNTIME_DIR/driftly/session-message` for the compositor, `dist/<stamp>` with `extras/` copied in |
+| extras | sh, Markdown, config files | `driftly/extras/` (`bin`, `welcome`, `look`), installed as `dist/current/extras` | helper scripts the starter config binds, the welcome notes `driftly welcome` places, the look configs `driftly-look` copies into `~/.config` |
 
 Both the fork and the daemon depend on `driftly-core`, so they share one definition of the
 protocol, and on `driftly-config`, so they read the same config file. VERIFIED: upstream driftwm
@@ -88,7 +90,7 @@ which is why the fork's part stays small and refuses bad input instead of panick
 | Element types | `src/render/elements.rs` `render_elements!` | VERIFIED. Decorations are `MemoryRenderBuffer` elements (CPU-drawn pixels, uploaded). There are custom GLES pixel shaders for shadows, borders and corner clipping in `src/render/shaders.rs` and `shaders/*.glsl`. Either route is available for strokes. Shadows and borders are `PixelShaderElement`s pushed through the existing `Background` and `AnimatedChrome` variants and cached per key in `state.render`, so shader strokes need no new element variant. `border.glsl` is already a signed-distance rounded-rectangle stroke. |
 | Text | `src/text.rs` | VERIFIED. cosmic-text 0.17 with a shared `FontSystem` and `SwashCache`, `measure`, `fit_text`, `rasterize_into`; fonts load off the render thread (`warm_fonts`, `fonts_ready`). |
 | Text editing | cosmic-text `src/edit` | VERIFIED. `Editor` with `Action::{Motion, Insert, Enter, Backspace, Delete, Click, DoubleClick, TripleClick, Drag, Scroll, ...}`. No input-method composition. |
-| Keyboard | `src/input/keyboard.rs` filter closure | VERIFIED. Every key passes through one `keyboard.input` filter that returns `FilterResult::Forward` or `Intercept`; bindings and the suspended-window Enter are intercepted there, with releases of intercepted presses suppressed. Note editing adds one more intercept branch after compositor bindings. |
+| Keyboard | `src/input/keyboard.rs` filter closure | VERIFIED. Every key passes through one `keyboard.input` filter that returns `FilterResult::Forward` or `Intercept`; bindings and the suspended-window Enter are intercepted there, with releases of intercepted presses suppressed. Note editing and whiteboard mode add one more intercept branch (`annotation_key`) before compositor bindings. |
 | Pointer | `src/input/mod.rs` `focus_cascade`, `src/grabs/` | VERIFIED. Hit-testing walks the same z-order as drawing. Compositor chrome (title bars, resize borders) returns no client focus and is handled by grabs (`move_grab`, `resize_grab`, `pan_grab`, ...). Annotation handles follow that pattern with a new grab. |
 | IPC | `src/ipc/protocol.rs` | VERIFIED. `Request` enum of JSON requests, `Response`, and `Event::State` as the only subscription event. Annotation interaction events need their own subscription so existing subscribers never meet an unknown event variant. |
 | Capture | `src/render/capture.rs`, `src/backend/udev.rs` line 1649 | VERIFIED in source: both backends pass the element list `compose_frame` returned to `render_screencopy` and `render_capture_frames`, so whole-output capture (grim, wf-recorder, OBS screen capture) includes annotations. `render_toplevel_captures` draws a single window on its own, so single-window capture (`driftwm msg screenshot window`, an OBS window source) does not. S1 confirms the first live. |
@@ -127,29 +129,35 @@ out-of-range input with a message and changes nothing.
 | `set { items }` | replace the whole list; caches of unchanged items are kept; answered with `revision { revision }` |
 | `patch { base, put, remove, order }` | change the list held at revision `base` (`driftly_core::patch::Patch`): `put` adds or replaces items by id, `remove` drops ids, `order` is the full id order and is required when an id is new, left out the order stays; refused whole when `base` is not the current revision or any part does not fit; answered with `revision { revision }` |
 | `select { ids }` | the selected items; one shows its outline and handles, several share one dashed outline and show no handles |
-| `ui { scale, code_theme, runners }` | size of handles and the pick hint; the theme of fenced code blocks; the languages that have a runner (lowercase), which decide with a `#!` first line which run blocks get a button |
-| `pick { pick: { token, mode, hint } }` | start a pick session; the result arrives as an event |
+| `ui { scale, code_theme, runners, keys }` | size of handles and the pick hint; the theme of fenced code blocks; the languages that have a runner (lowercase), which decide with a `#!` first line which run blocks get a button; the whiteboard mode keys (`Ctrl+1`, `Shift+minus`, `?`), parsed with driftwm's `parse_key_combo` and refused whole, with nothing applied, when one is unknown or holds Super |
+| `mode { on, pen }` | whiteboard mode on or off; `pen` is the pen text the mode chip shows (up to the hint length). Refused without a subscriber |
+| `pick { pick: { token, mode, hint, tool } }` | start a pick session; the result arrives as an event; `tool` is the name the mode chip shows while it lasts (may be empty) |
 | `cancel_pick` | end the pick session |
-| `edit { id }` | start typing into a note, a frame's title or an arrow's label; `null` ends it |
+| `edit { id, at }` | start typing into a note, a frame's title or the label of an arrow, a box or an ellipse; `null` ends it. `at` (canvas point, optional) puts the cursor at the character there, as `TextView::point` does for a click |
+| `carry { carried: { windows: [{ id, at }], by } }` | move the windows still within half a pixel of `at` by `by` through the stage (`tile_carry`, which also moves their fill records and an opening slot, and skips fullscreen and fit windows) and settle them (`tile_carried`); a window moved since is left alone, and a shift that is not finite or past the canvas extent is refused; board undo and redo send it with the reversed (`Carried::reversed`) or stored step |
 | `flags { locked, hidden }` | locked: items ignore the pointer, picks draw no dim and no hint, selection handles are not drawn; hidden: nothing is drawn or hit, `query` and the tiling still see every item |
 | `tiling { auto, gap, padding }` | the tiling settings from the `whiteboard` table (each length 0 to 1000); sent once when the daemon starts |
-| `send { window, frame }` | put the window into that frame (an item id): beside the largest tiling window there, else in a free spot; a window already more than half inside stays; answered with `placed { rect }` |
-| `shove { window, direction }` | give the window that half of its frame (of the view when it is in none) and stack the other tiling windows in the rest; answered with `shoved { rect, others }` |
+| `send { window, frame, follow }` | put the window into that frame (an item id): beside the largest tiling window there, else in a free spot; a window already more than half inside stays; answered with `placed { rect }`. `follow` (default false) says the daemon moves the view there next, so the layout undo step keeps the view from before |
 | `grid { frame }` | arrange the frame's tiling windows in an even grid, in reading order; answered with `gridded { windows, columns }` |
+| `layout_undo`, `layout_redo` | step the layout history back or forward (see Tiling); answered with `restored { windows, view }`, the windows put back and, for a step recorded with `follow`, `view { center, zoom }` (canvas, Y down) for the daemon to move the view to; an empty history shows its notice and answers `notice { text }` |
+| `notice { text, seconds? }` | show `text` (1 to 200 characters) in the chip at the top of the focused output for `seconds` (1 to 60, default 2.5 s), replacing a notice already shown |
+| `window_size { width, height }` | give the focused window that content size (the surface without the compositor's bar and border), then zoom 1 and centered on the active output; answered with `window_size { window, size }`, or `notice { text }` while the window is locked |
+| `window_lock { set, lock }` | with `set`, lock the focused window's size (`size`) or aspect ratio (`ratio`) until it closes, or unlock it (`lock` missing); answered with `window_lock { window, lock }`, the lock after the change |
+| `outputs` | answered with `outputs { outputs: [Monitor] }` (`driftly-core::monitor`): each output's name, `mode` (`preferred` when the current mode is the preferred one, `WxH` when it is the fastest at its size, else `WxH@Hz` rounded), layout `position`, fractional `scale` and a `transform` unless normal or render-only (winit), sorted by position. `Monitor::line` prints the `dl.monitor{...}` line `driftly monitors` shows |
 | `laser { on }` | the pointer dot and trail |
 | `pointer` | where the pointer is on the canvas and the window under it |
+| `paste_text` | read the seat's clipboard as text (a client's selection through a pipe on the event loop, given up after 3 s with empty text, or the text the compositor copied out of a note) and send it as `clipboard_text`; refused when the clipboard offers no text |
 | `query` | each item's canvas origin, resolved bounds and, for a connector, its two routed ends |
 | `window { id }` | a window's app id, title, content rectangle and `csd` (client-decorated); a stand-in answers with its app id, an empty title, its `csd` origin and the content rectangle the launched window will have |
 | `standin { app_id, rect, csd }` | a dormant stand-in (driftwm's suspended window) whose visual frame is `rect` (canvas, Y down, top-left corner); answered with `standin { id }`, its window id |
 | `dismiss { ids }` | close those of the windows that are still stand-ins; answered with `dismissed { ids }`, the ones it closed; a live window is never closed |
-| `menu { menu: { token, around, rows } }` | open the actions menu on the focused output beside `around` (canvas, Y down; a point is a rectangle of size 0); `null` closes it. A row is `action { id, label }` or `choices { label, choices: [{ id, label, swatch, current }] }`; the compositor draws them and reports the chosen `id`, it never learns what an entry does. Refused without a subscriber, while locked or hidden, on a fullscreen output, while the pointer is in another drag, and for 0 or more than 16 rows, 0 or more than 12 choices in a row, a label over 64 characters (empty only on a swatch) or an id used twice |
+| `menu { menu: { token, around, rows } }` | open the actions menu on the focused output beside `around` (canvas, Y down; a point is a rectangle of size 0); `null` closes it. A row is `action { id, label, key }` (`key`, the mode key that runs the same command, drawn on the right; may be empty) or `choices { label, choices: [{ id, label, swatch, current }] }`; the compositor draws them and reports the chosen `id`, it never learns what an entry does. Refused without a subscriber, while locked or hidden, on a fullscreen output, while the pointer is in another drag, and for 0 or more than 16 rows, 0 or more than 12 choices in a row, a label over 64 characters (empty only on a swatch) or an id used twice |
 | `typing` | answered with `typing { typing }`: `null`, or `{ id, text, cursor }` for the note being typed in, with the text as typed and the cursor as a byte offset into it; a title or label being typed answers `null` |
 | `view` | the focused output: name, logical `size`, `zoom`, `usable` (the output minus layer-shell exclusive zones, output-local px, what driftwm's own fit uses) and `area` (that rectangle on the canvas, Y down), at the view an animation in flight lands on |
 | `subscribe` | turn the connection into the event stream |
 
 An `Item` has an id, a layer (`below`, `{attached: WINDOW}`, `above`), a style (color, width, font
-size) and a shape: `rect`, `ellipse`, `underline`, `freehand`, `frame` (title, optional `around`
-window ids and padding, optional frame number `slot` 1 to 9, drawn as a badge), `connector` (two anchors, route, heads, dashed, label), `note` (top-left
+size) and a shape: `rect` and `ellipse` (fill, and a `label` drawn as a chip in the middle, left out when empty), `underline`, `freehand`, `frame` (title, fill, optional frame number `slot` 1 to 9, drawn as a badge), `connector` (two anchors, route, heads, dashed, label), `note` (top-left
 corner, text, style `plain` or `sticky`, optional `wrap` width and `max_height` cap, both measured
 from the top-left corner and absent when automatic, optional `file`, the absolute path of the
 file it is linked to; a note written before
@@ -163,29 +171,36 @@ are runtime only like `broken`, never saved and left out of the JSON when empty.
 `{point: [x, y]}`, `{window: ID}` or `{item: ID}`; a connector is below or above, never attached,
 and cannot anchor to a connector. A below or above item is in canvas coordinates (Y down, as inside
 driftwm); an attached one is relative to its window's content origin. The compositor resolves the
-origin, and a frame's rectangle around windows, every frame.
+origin every frame. A frame written by an older driftly that followed windows (`around` and `pad`
+in its shape, `around` bindings on its object) loads as a plain frame at its saved rect: serde
+drops the unknown fields.
 
 Pick modes: `draw { tool, style, fill }` (drag out a mark, or draw a freehand stroke, with a live
 preview), `connect { style, route, heads, dashed }` (drag, or click twice, from one end to the
-other; the result is `connected { from, to }` with anchors), `target { items, windows }` (click one, the candidate is outlined), `windows`
-(click to choose several, Enter finishes), `place { size }` (an outline of that size centered on
+other; the result is `connected { from, to }` with anchors), `target { items, windows }` (click one, the candidate is outlined), `place { size }` (an outline of that size centered on
 the pointer; a click or Enter answers `placed { at }`, the outline's top-left corner).
 
 Events, each a line `{"Annotation": ...}`: `picked { token, picked }`, `pick_cancelled { token }`,
 `clicked { id }` on a plain press on an item, `selected { ids, mode }` from the selection gestures
-(a plain click off every annotation sends `replace` with no ids), `deleted { ids }` when
+and from Escape in the mode (a plain click off every annotation sends `replace` with no ids), `deleted { ids }` when
 `close-window` runs with the pointer over an annotation,
-`changed { changes: [{ id, shape }], revision }` at the end of a drag or reshape (one event for every item
-the drag moved), `edited { id, text, revision }` when typing ends, `workspace { name }` when a bar
+`changed { changes: [{ id, shape }], revision, carried }` at the end of a drag or reshape (one event for every item
+the drag moved; `carried { windows: [{ id, at }], by }` (`at` the start position of each window), present only after a title-tab or border drag that moved windows, is kept on that board undo step), `edited { id, text, revision }` when typing ends, `workspace { name }` when a bar
 activates a workspace, `config_reloaded` when a changed `driftly.lua` has been applied,
 `context { id, at }` on a plain right-click on an item (canvas point), `chosen { token, id }`
-when an entry of the actions menu is chosen, `edit_wanted { id }` on a double-click on a note,
-title or label (the compositor never starts typing itself; the daemon answers with `edit`),
+when an entry of the actions menu is chosen, `edit_wanted { id, at }` on a double-click on a note,
+title or label (`at` the canvas point of the click) (the compositor never starts typing itself; the daemon answers with `edit`),
 `toggle_wanted { id, line, index }` on a click on a drawn checkbox outside typing (the daemon
 toggles the text with `driftly_core::edit::toggle_task` and patches), `run_wanted { id, block }`
 on a click on a run button, typing or not (the daemon starts the block, or stops it while it
 runs), `link_wanted { id, line, index }` on the release of a plain click on a link to a
-Markdown file outside typing (the daemon opens or finds the linked note).
+Markdown file outside typing (the daemon opens or finds the linked note), `mode_key { key }` when
+a key of the whiteboard mode table is pressed (the key as the daemon sent it in `ui`),
+`mode_ended` when the compositor ends the mode itself (Escape at the last level, a new window, the
+daemon gone), `clipboard_changed` when the seat's clipboard gets a selection offering text (a
+client's, through `SelectionHandler::new_selection`, or text copied out of a note), and
+`clipboard_text { text, at, window }` answering `paste_text` with the text read (empty when the
+read failed), the pointer's canvas point and the window under it at the request.
 The token lets the daemon ignore the cancellation of a pick it has already replaced.
 
 The revision counts every change to the item list: each `set` and `patch`, and the two changes
@@ -235,36 +250,216 @@ Tiling (`src/driftly/tiling/`, geometry in `driftly_core::tiling`):
   between the two commits. A tiled window is raised and focused without `navigate_to_window`, so
   camera and zoom stay. The focus at `new_toplevel` (`MapPending::anchor`) plays no part: it stays
   upstream's, for auto placement and the fullscreen tuck
+- first window (`tile_first`): when nothing tiled in a frame is under the pointer and the frame
+  under the pointer holds no tiled window and no reserved half, the new window is given the
+  frame's tile area the same way, capped at the active output's logical size (zoom 1) and centered
+  through `free_spot`; it records no `partners` entry
 - nothing is hovered while the session is locked, while `pointer_over` is not `Canvas` (a pinned
   window or a screen layer is under the pointer), or when the window under the pointer is under
   an interactive move or resize
 - not tiled on opening: a dialog, a widget, a window adopted into a stand-in, a fullscreen, fit or
-  pinned one, and a window whose rule sets `position`
+  pinned one, a window whose rule sets `position`, and a window under a size or ratio lock.
+  `tiles` is the one test of "a tiled window" everywhere (stored rule read through
+  `applied_rule`, the lock through `window::size_lock`)
 - spot on opening: with `window_placement = "cursor"` a window that does not split goes through
   `opening_spot` from `canvas_spawn`'s cursor branch, so rule positions, parents and the
   fullscreen tuck keep their precedence. The area is the frame under the cursor, then the usable
-  view (`tile_area`, the same frame-or-view area a shove uses); the obstacles are every placed
+  view (`tile_area`); the obstacles are every placed
   window and reserved half (`tile_occupied`); `nearest_free` picks the free spot nearest the
   cursor without resizing, and when no area has one the window stays at the cursor
 - closing: `tile_closing` in `toplevel_destroyed`, after the suspend conversion returned (a window
   that becomes a stand-in keeps its place) and before the window leaves the stage. The windows
   that border the closed one grow into it (`heirs`), the one it was split from first. A window
   that dies between its two opening commits gives its half back the same way. A fullscreen
-  window's close moves nothing
+  window's hole is its restore rect, which `toplevel_destroyed` captures before the teardown
+- leaving: `tile_moved(element, from, dropped)` from `keyboard_move_element` (nudge and
+  move-to-snap) and `MoveGrab::finish` (the dragged window and each cluster member, from the grab's
+  start): a tiled window whose rect at `from` was in a frame and whose rect now is not gives that
+  rect back through `tile_vacate`, as a close does; a move inside the frame changes nothing, and
+  nothing reflows while a drag lasts
+- drop (`tile_dropped`): `dropped` is the grab's last pointer motion point, only for a drag with no
+  cluster members (the pointer handle cannot be read inside `finish`: its mutex is held). With
+  `auto_tile` on and the window moved, the tiled window under that point in a frame (`hovered`,
+  skipping the dragged one) is split by `tiling::halve_toward` on `tiling::nearest_side` (smallest
+  distance to an edge). Everything is planned before anything moves: `tile_heirs` gives the reflow
+  of the dropped window's old cell, the target's rect is taken from it, and a minimum size
+  (`tile_fits`) that does not fit either half shows a notice and leaves a plain drop. Then the heirs
+  move, `tile_pair` records the partners, and the dropped window goes through `tile_place`
+  (not `tile_to`: it is still armed as under an interactive move until `finish` returns). One step
+  through `tile_recorded_from((id, was), ..)`, which records the window's old cell as its "before"
+  rect, so undo puts it back there and not where it was dropped
+- swap (`tile_move_to_snap`, first in upstream `move_to_snap_focused`): on a tiled window in a
+  frame the key is driftly's. The neighbor is `driftly_core::tiling::neighbor_on` (bordering that
+  side within `SLACK`, the longest shared edge, as `heirs_on` borders); the two exchange rects by
+  `tile_to` and every `partners` entry naming one names the other (`Tiling::swap`), inside one
+  `tile_recorded` step. A minimum size (`resize_constraints`) that does not fit the other cell
+  refuses with a notice before anything moves. Never-tiled windows and windows outside a frame fall
+  through to upstream
+- slot-in (`tile_slot_in`, geometry `tiling::slot_in`): with no neighbor that way and another tiled
+  window in the frame, the window gets the first or last cell of `stack(area, 2 or 3)` along the
+  axis (2 with exactly one other, else 3) and the rest is the union of the other cells. Others
+  already tidy inside the rest stay as they are, so a second press changes nothing. When the
+  window and the others are `tidy` (inside the tile area, no overlap), `heirs` reflows the window's
+  hole first (its partner preferred); then tidy others are mapped by `remap` from the area to the
+  rest (both edges of a span move by `(rest + gap) / (area + gap)` with the gap added before
+  scaling, so gaps stay exact), untidy ones are gridded into the rest in reading order. Only rects
+  that change are moved; any minimum size that does not fit refuses with a notice. The window's
+  `partners` entries are dropped (`Tiling::forget`) inside the step
 - every placement is one `resize_element_to` (size clamped to the client's own limits, position
   written with it, animated by driftwm), followed by `pointer_follows` and the session-store
-  write. A window under an interactive move or resize is left alone
+  write (`tile_place`). `tile_to` adds the guards: a window under an interactive move or resize is
+  left alone, and before it places anything it ends every fill in the frames of the window's old
+  and new rect (`tile_unfill_in`), which is how every layout change (opening, closing, swap,
+  send, grid, undo, redo) ends a fill first without code of its own
+- fill (`fill.rs`, `tile_fill(window, Option<bool>)`): first in upstream `toggle_fit_window`,
+  `toggle_fit_window_snapped` (so the title-bar double-click, `decoration_toggle_fit`, too) and,
+  after their fullscreen guard, `decoration_fit` / `decoration_unfit` (the client and foreign
+  toplevel maximize requests). On a tiled window in a frame that is not monitor-fit it places the
+  window at the frame's tile area through `tile_to`, remembers its cell in `Tiling.filled`
+  (element id to frame rect), sets the xdg `Maximized` state as upstream's fit does (so the CSD
+  button toggles and a taskbar sees it) and raises and focuses it; neighbors, camera and zoom are
+  untouched, and `Layer::Fit` / `is_fit` are not used. `None` toggles, `Some(true)` on a filled
+  window only answers the request with a configure, `Some(false)` on an unfilled one falls through
+  to upstream. While filled, `tile_rect` answers the cell, so the layout (`tile_occupied`,
+  neighbors, undo snapshots, the close-time hole) never sees the fill. Ending a fill
+  (`tile_unfill`) is `tile_place` at the cell; `tile_place` always clears `Maximized` (only a
+  change sends a configure). A hand move ends it at the move's end in `tile_moved` (a release with
+  no movement keeps it): dropped inside the frame the cell comes back, dropped outside the cell is
+  vacated and the window keeps its size. A resize ends it in place: `tile_shared` (below) drops the
+  entry before anything else, where upstream drops a fit; restoring there would break the grab,
+  whose start size the callers read before it. Every other path is caught without a hook of its
+  own: an entry (`fill::Filled`) keeps the position the fill put the window at and the tile area it
+  filled, and `tile_cell_at` answers the cell only while the window still sits there, the frame of
+  the cell still has that tile area (not deleted, moved or reshaped) and neither upstream fit nor
+  fill owns it, so `msg move`, `fill-window`, send-to-output and a cluster push all end it. `tile_moved` asks
+  at the move's start position, a fullscreen close at the restore rect's. A lapsed entry is dropped
+  (and `Maximized` cleared unless upstream fit took the window) by `tile_fill_lapsed`, from
+  `tile_fill` (so the restore button of a moved window answers) and `tile_fill_check`, which
+  `tile_unfill_in`, the daemon's `set` and `patch` and a frame drag or reshape
+  (`commit_annotation_changes`) run, so a fill whose frame changed ends at once.
+  `Tiling::forget` drops the entry with the window. The
+  session save writes the cell (`tile_filled_rect` in `live_window_rect`), so no restore brings a
+  frame-size window back over its neighbors; the fill itself is not a layout-undo step and not
+  persisted
+- shared-edge resize (`resize.rs`, geometry `driftly_core::tiling::resize_shared` and
+  `shared_edges`): resizing a tiled window in a frame moves the line it shares with the tiled
+  windows there. Per moved side, the windows across the line (bordering it within `SLACK` with a
+  shared span) and, transitively, the windows lined up with the resized one on the near side all
+  move that edge by the same amount; a corner runs both axes. Only the sides the resize moves count
+  (`shared_edges` takes them; for the grab `moved_sides` from its edges, plus the derived axis of a
+  locked ratio), so a neighbor's seeded edges, and with them the corner `handle_resize_commit`
+  holds, never include a side the drag leaves alone. A side with nobody across it moves freely,
+  inward or past the frame. Each side's growth is clamped to the neighbors' minimum and maximum
+  frame sizes (a window under another grab, fit, fill, fullscreen or owing a recenter counts as
+  fixed), never to the frame; growth one side cannot take
+  goes to the other only when both sides moved (the centered `msg resize`). `tile_shared` is the
+  common start: it ends the resized window's fill, ends other fills in the frame and snapshots the
+  frame's tiled windows with their limits. `step_resize` and `cmd_resize` call `tile_resized`
+  before `resize_element_to`: neighbors are placed by `tile_to`, the window gets the clamped rect.
+  The resize grab holds a `TileResize` (armed on its first `apply_resize` by `tile_resize_begin`,
+  which also turns off snapping in a frame, so the drag does not stick to a neighbor that has not
+  repainted). `tile_resize_step` runs after the fences on every tick, from the start rects, and
+  sends a neighbor `Resizing` and its size through `send_resizing_configure`, the configure the
+  resized window gets, only when that size changed. The first send seeds the neighbor with
+  `begin_client_resize` and the edges that move on it, so upstream's `handle_resize_commit` holds
+  its far edge while the client catches up, and `tile_resize_end` (from `ResizeGrab::finalize`)
+  winds each seeded neighbor down with `finish_client_resize`. `cluster_snapshot_for_resize` drops
+  the frame's other tiled windows from the rects it classifies (`tile_cluster_rects`), so the
+  cluster shift never moves them. Never-tiled windows and windows outside a frame keep upstream's
+  resize. A hand resize is no layout-undo step
 - `partners` (which window was split from which) is the only layout state; there is no tree
+- layout undo (`undo.rs`): `tile_recorded(follow, command)` is the one entry point a tiling
+  command runs through (`send` and `grid` from `ipc.rs`, the swap and the slot-in from
+  `tile_move_to_snap`, the frame reshape; the drop uses `tile_recorded_from`, the same recording
+  with one window's "before" rect replaced). It snapshots every placed window's rect
+  (`tile_occupied`), `partners` and, with `follow`, the focused output's view; after the command
+  the windows whose rect changed become one step `(id, before, after)` plus the `partners` entries
+  that changed, pushed on a 20-step undo stack, and redo is cleared. A command that moved nothing
+  records nothing. `tile_undo` puts back each window still within 1 px of its `after` corner and
+  16 px of its size (a client's own rounding, `tile_restorable`); a step with no such window is
+  dropped and the next older one tried, and with none left the notice shows. It restores a
+  `partners` entry only when every window it names was put back or was not moved by the step (and
+  still exists), and records its own changes the same way as the inverse step on the other stack. Opening,
+  closing, hand moves other than a drop and resizes never record; nothing is saved across a restart
+- frame reshape (`reshape.rs`): `tile_layouts` snapshots, for every frame, its rect and its tiled members (each window belongs to the smallest frame
+  holding most of it, as in `tile_frame_of`, so an outer frame never takes an inner frame's windows) before the daemon's `patch` and before a pointer
+  edit commits (`commit_annotation_changes`, a corner drag's end); `tile_reshaped` afterwards maps
+  the members of each frame whose size changed and whose members were `tidy` in the old tile area
+  with `tiling::remap` onto the new tile area, one `tile_recorded` step for all frames, or shows a
+  notice and moves nothing when a minimum size does not fit; it then runs `tile_fill_check`. A
+  frame that only moved is skipped (a title-tab or border drag carries instead, below). `set` does not reshape (it replaces the whole board, and ids are
+  per board), and the daemon publishes a board switch as `set`: `Session::open` resets `Published`
+- frame carry (`carry.rs`): a press on a frame's title tab or border (any hit on a frame not
+  attached to a window, not on a corner handle) without Alt, outside a group drag, collects `frame_load`: annotations whose bounds lie more than half inside
+  the frame (not attached ones) join the move as extra drags, and
+  windows from `tile_inside` (`tile_members`) are moved every motion step by `tile_carry`
+  (stage `set_position`, `Filled::carry` translates the fill record so the fill stays counted).
+  The release commits the frame and marks with `carried` and runs `tile_carried`; a grab torn
+  down before the release moves the windows back. Layout undo never records a carry; the board
+  history step holds it (`Step::carried`), and undo sends `carry` with the reversed step before
+  restoring the frame, which moves only the windows still where the carry left them. A double
+  click that opens a label or note editor swallows the button instead of starting a grab, and a
+  drag that moved clears `last_click` so a quick second drag is not a double click
+- window size and lock (`src/driftly/window.rs`): the target is the focused window, else the
+  newest client in the focus history, so the `mod+slash` menu (rofi holds the keyboard) still
+  reads it. The lock is a `Locked(Mutex<Option<SizeLock>>)` in the surface's `data_map`, so it
+  goes with the window and is never saved. Locking first gives a filled cell back
+  (`tile_release`: `tile_unfill`, then `Tiling::forget`); the window stays loose where it is and
+  nothing reflows. Refusals show the chip from the path that refused, once per attempt:
+  `tile_resized` (key grow and shrink, `msg resize`) returns the current size and position;
+  `tile_resize_arm` turns the grab to `TileResize::Locked(size)`, whose step returns the start
+  size every motion; `tile_fill` refuses entering fit and answers the client with a configure;
+  `fill_window` refuses fill. Leaving fit or fill is not refused. A ratio lock goes into upstream's
+  `locked_ratio_for` for hand resizes and through `ratio_kept` (`constrain_to_ratio`, the
+  derived axis centered) in `tile_resized`; fit and fill refuse it like a size lock.
+  `tile_place` keeps a locked window's size, so send and layout undo only move it.
+  `window_size` takes a content size, inflates it by the window's chrome
+  (`reported_chrome`) and goes through `cmd_resize`, so the clamp, the centering on the old
+  center and the shared-edge rule of a tiled window are `msg resize`'s; then
+  `set_camera_anchor` flies the active output to zoom 1 with the window's frame centered. The
+  answer is the size asked (after the client's min and max clamp), not the size the client
+  commits
+- hit-testing frames: a frame takes the pointer only on its outline (`edit::on_line`, filled or
+  not) and its title tab, in `annotation_under` and `annotation_containing`, so an arrow end
+  inside a frame stays a free point and a press inside a filled frame reaches the window or canvas
+- hover cursor: `annotation_cursor` (from `update_decoration_cursor`) sets the decoration cursor
+  to `Text` over the edited text, a resize icon over a handle, `Grab` over what a press would drag,
+  and lets the latch go when the pointer leaves (`Annotations::hovering`)
+- whiteboard mode (`annotations/mode.rs`): `Annotations::mode` is `Some(pen)` while on and
+  `keys` the parsed table from `ui`. `annotation_key` sends every key without Super (or the
+  configured `mod_key`) there while no note is typed and no menu is open, and only while keyboard
+  focus is none or a canvas window, so a layer surface such as rofi still types. Lookup order:
+  held modifiers with the shifted keysym, then without Shift when Shift produced another symbol
+  rather than another case (`?`, never `A` for `a`),
+  then the level-0 keysym (`raw_latin_sym_or_raw_current_sym`, so `Shift+n` and `Ctrl+1` match).
+  Escape steps back: a pick is cancelled first (the pick branch), then a selection is cleared,
+  then the mode ends. `end_annotation_mode` runs from Escape, from `tile_opening` (any new
+  window) and when any subscriber leaves or misses an event write (only the daemon subscribes, so
+  the keys never go to nobody), and sends `mode_ended`. Escape with a selection clears the
+  compositor's copy at once, so the next Escape ends the mode without waiting for the daemon. The chip reads
+  `Whiteboard`, the pick's `tool`, the pen text and the flags, on every output
+  (`annotation_top_chip` in `notice.rs` picks the chip text); the daemon resends `mode` after each
+  pen change. The daemon maps the key to a command (`config::KEYS` merged with
+  `whiteboard.keys`), runs it in-process through `bound` and the clap tree, and launches `menu`,
+  `binds` and `window` as a process
+- notices (`annotations/notice.rs`): `annotation_notice` keeps one text with the focused output's
+  name and a calloop timer that clears it after `notice_duration` (2.5 s, or the request's `seconds`
+  through `annotation_notice_for`), one redraw to show and one to clear; the
+  chip is drawn by `top_chip` in `render.rs` on that output only while no pick is active outside
+  the mode (a pick's hint has the same chip; in the mode the mode chip replaces the hint and a
+  notice replaces the mode chip while it lasts); `begin_annotation_pick` clears it (`annotation_notice_clear`), so a
+  notice never comes back when the pick ends
 
 Selection gestures, in `annotation_button` before the modifier check that hands other presses to
-driftwm (exactly the configured `mod_key` plus alt, left button, board not locked and not empty):
+driftwm (whiteboard mode on, left button, board not locked; `marquee_mode` decides):
 
-- the press becomes an `ItemGrab` in marquee mode; while it drags past `DRAG_THRESHOLD` the
-  compositor draws the rectangle
+- with no modifier on open canvas (no annotation and no window under the pointer), or with shift
+  on an annotation or open canvas, the press becomes an `ItemGrab` in marquee mode; while it drags
+  past `DRAG_THRESHOLD` the compositor draws the rectangle
 - released after a drag: `selected { ids, mode: replace }` (with shift `add`) listing the items
   whose `query` bounds lie fully inside the rectangle
-- released without a drag over an item: `selected { ids: [id], mode: toggle }`; over open canvas
-  nothing is sent
+- released without a drag over an item: `selected { ids: [id], mode: toggle }`; a plain click on
+  open canvas with a selection sends `selected { ids: [], mode: replace }`
 - a plain press on a member of a selection of several moves every selected item by the same
   canvas delta; the grab keeps the list of original shapes, and the compositor's own copies
   (`drag`) are what `local_shape` returns while it lasts, so attached arrows are routed against
@@ -522,7 +717,7 @@ Drawing notes from slice 2:
 
 Small hook calls in upstream files; everything else is in new files under `src/driftly/`
 (`activation.rs`, `annotations/`, `render.rs`, `tiling/`, three shaders in `shaders/`,
-`config.rs`, `virtual_pointer.rs`, and `tests/activation.rs`,
+`config.rs`, `virtual_pointer.rs`, `monitors.rs`, `safety.rs`, `window.rs`, and `tests/activation.rs`, `tests/safety.rs`,
 `tests/annotations.rs`, `tests/tiling.rs`, `tests/focus_warp.rs`, `tests/stalled_client.rs` and
 `tests/virtual_pointer.rs`).
 
@@ -534,7 +729,8 @@ Small hook calls in upstream files; everything else is in new files under `src/d
 | `src/canvas.rs` | `ZOOM_OUT_BEYOND_FIT` 0.1 instead of 0.5 and `ZOOM_MAX_LIMIT` 100 instead of 8; `src/driftly/config.rs` fills in a missing `zoom.max` with that limit |
 | `src/backend/udev.rs` | `is_intel_ccs` drops every Intel CCS modifier from scan-out, also those of Battlemage, which upstream's list lacks |
 | `src/render/mod.rs` | `mod annotations;` with `#[path = "../driftly/render.rs"]` |
-| `src/tests/mod.rs` | `mod activation;`, `mod annotations;`, `mod tiling;`, the focus warp, the virtual pointer, the stalled client and the `lua_types` generator tests, each with `#[path]` into `src/driftly/tests/` |
+| `src/tests/mod.rs` | `mod activation;`, `mod annotations;`, `mod tiling;`, `mod safety;`, the focus warp, the virtual pointer, the stalled client and the `lua_types` generator tests, each with `#[path]` into `src/driftly/tests/` |
+| `src/input/actions.rs` | `driftly_report_missing(action)` in `execute_action_as`, before the action runs: an `exec`, `spawn`, `spawn-locked`, `exec-terminal` or `exec-launcher` whose program is not on the child `PATH` shows "NAME is not installed" in the chip (`src/driftly/safety.rs`); the command still runs. Covers keys, mouse, gestures, hot corners and `msg action`, and needs no daemon |
 | `src/tests/client.rs` | binds `zwlr_virtual_pointer_manager_v1`; `create_virtual_pointer` |
 | `src/state/init.rs` | `virtual_pointer::create_global`, the `zwlr_virtual_pointer_v1` global wayvnc needs for input |
 | `src/input/motion.rs`, `src/input/mod.rs` | `on_pointer_motion_absolute` (`motion.rs`) maps a virtual pointer's motion through `virtual_pointer_target` (its own output, or the whole layout) instead of the active output; `native_screen_pos` split out of `event_screen_pos` (`mod.rs`) for it, since a virtual pointer sends the advertised transform's native orientation even where that transform is render-only |
@@ -542,16 +738,27 @@ Small hook calls in upstream files; everything else is in new files under `src/d
 | `src/config/toml.rs` | the default config path is `driftly.lua`, after `--config` and `DRIFTWM_CONFIG` |
 | `src/state/reload.rs` | a reload goes through `Config::reload_from`, which keeps the running config when the file is missing or broken; `watch_config` watches every file in `config_files` (`WatchedFile`, `watch_loaded_files`), not the config alone |
 | `src/state/mod.rs`, `src/state/init.rs` | the `annotations` and `tiling` fields; `session_env_for` names the desktop `driftly` |
-| `src/state/map_pending.rs` | `tile_opening` in `place_if_pending` after the window rules are resolved; `tiled` joins the cases that raise and focus without `navigate_to_window`; in `canvas_spawn` the cursor branch's position goes through `opening_spot` |
-| `src/handlers/xdg_shell.rs` | `tile_closing` in `toplevel_destroyed` |
+| `src/state/map_pending.rs` | `tile_opening` in `place_if_pending` after the window rules are resolved (it also ends whiteboard mode); `tiled` joins the cases that raise and focus without `navigate_to_window`; in `canvas_spawn` the cursor branch's position goes through `opening_spot` |
+| `src/handlers/xdg_shell.rs` | `tile_closing` in `toplevel_destroyed`, given `fullscreen_restore_rect` |
+| `src/state/keyboard_snap.rs` | `tile_move_to_snap` first in `move_to_snap_focused` (returns when driftly handled the key); `tile_moved` at the end of `keyboard_move_element` |
+| `src/grabs/move_grab.rs` | `tile_moved` in `MoveGrab::finish` for the dragged window and each cluster member; a `pointer_at` field, set at the top of the pointer `motion`, is passed as the drop point for a single-window drag (never for touch, which leaves it unset) |
+| `src/state/fit.rs` | `tile_fill(window, None)` first in `toggle_fit_window` and `toggle_fit_window_snapped`; `tile_fill(window, Some(true))` / `Some(false)` after the fullscreen guard in `decoration_fit` / `decoration_unfit` (each returns when driftly handled it) |
+| `src/state/resize.rs` | `tile_resized` in `step_resize`, before `resize_element_to` (the step's start position kept as `from`) |
+| `src/ipc/mod.rs` | `tile_resized` in `cmd_resize`, before `resize_element_to` (the start position kept as `from`); `cmd_resize` made `pub(crate)`, so `driftly window size` resizes through it |
+| `src/state/fill.rs` | `driftly_lock_refused` at the top of `fill_window`: a size- or ratio-locked window is not filled and the chip says so; unfill is not blocked |
+| `src/grabs/resize_grab.rs` | the `tile: TileResize` field; `tile_resize_begin` in `apply_resize` before the clamp, given the edges and whether a ratio is locked (its answer turns snapping off), `tile_resize_step` after the fences, `tile_resize_end` in `finalize`; `locked_ratio_for` also locks the ratio of a window under `driftly window lock ratio`; `constrain_to_ratio` re-exported `pub(crate)` from `src/grabs/mod.rs` for the key and message paths; `finalize`'s body split out as `finish_client_resize` and the `Resizing` configure as `send_resizing_configure` (both `pub(crate)`, re-exported from `src/grabs/mod.rs`), so a neighbor gets upstream's own configure and wind-down |
+| `src/state/cluster_snapshot.rs` | `tile_cluster_rects` in `cluster_snapshot_for_resize` drops the frame's other tiled windows before the classification |
+| `src/state/session_store.rs` | `tile_filled_rect` in `live_window_rect`: a filled window is saved at its cell |
 | `src/ipc/protocol.rs` | `Request::Annotate`, `Response::Annotations` |
 | `src/ipc/mod.rs` | route `Annotate` to `annotations::ipc::serve`; report a closed connection; `write_reply` and `write_line` made `pub(crate)` |
 | `src/ipc/client.rs` | print the new response |
 | `src/render/mod.rs` | compile shaders; push attached items before each window, and before each stand-in's chrome; the `above` and `below` buckets and the blur prefix |
-| `src/input/pointer.rs` | `annotation_button` first in `on_pointer_button`; `annotation_scroll` in `on_pointer_axis` once `recent_pan` and the context are known |
-| `src/input/keyboard.rs` | `annotation_key` in the key filter (Escape and Enter during a pick, every key while typing or while the actions menu is open) |
+| `src/input/pointer_focus.rs` | `annotation_cursor` in `update_decoration_cursor` before the layer check; it returns when an annotation set the cursor |
+| `src/input/pointer.rs` | `annotation_button` first in `on_pointer_button`, ahead of the mouse bindings, so an Alt press on a frame's tab or border (`annotation_frame_grip_under`, which ignores windows above the frame) moves the frame alone instead of upstream's `alt+left` move-window, never while the board is locked or hidden; `annotation_scroll` in `on_pointer_axis` once `recent_pan` and the context are known |
+| `src/input/keyboard.rs` | `execute_action` of a key binding goes through `driftly_key_confirmed` (`src/driftly/safety.rs`): while the daemon is connected (`Annotations::daemon_connected`, an annotation subscriber), a key bound to `quit` first shows "Press again to log out" and quits on a second press within 3 s, kept as an `Instant` in `annotations.quit_asked` so a test can age it; `msg action quit` (the power menu) is not asked |
+| `src/input/keyboard.rs` | `annotation_key` in the key filter with the level-0 keysym (`raw_latin_sym_or_raw_current_sym`) beside the shifted one (Escape and Enter during a pick, every key while typing or while the actions menu is open, every key without Super in whiteboard mode) |
 | `src/text.rs` | `with_text_engine`; the three buffer setters in `shape_line` without the font system argument, as cosmic-text 0.19 takes them |
-| `src/handlers/mod.rs` | `send_selection` for text copied out of a note; a foreign-toplevel `activate` (rofi's window switcher, a taskbar) goes through `activate_window_on_active_output`, which reveals the window on the pointer's output unless it is pinned or fullscreen, where it stays output-local |
+| `src/handlers/mod.rs` | `new_selection` calls `annotation_selection_changed`, which tells the daemon when the clipboard gets text; `send_selection` for text copied out of a note; a foreign-toplevel `activate` (rofi's window switcher, a taskbar) goes through `activate_window_on_active_output`, which reveals the window on the pointer's output unless it is pinned or fullscreen, where it stays output-local |
 | `src/state/navigation.rs` | the body of `activate_window_output_local` split out as `activate_window_on(window, output)` |
 | `src/state/session_store.rs` | `materialize_entry` and `valid_entry_geometry` made `pub(crate)` |
 | `src/state/mod.rs` | `valid_entry_geometry` added to the existing `pub(crate) use session_store::{..}` |
@@ -562,15 +769,57 @@ Small hook calls in upstream files; everything else is in new files under `src/d
 
 ## Daemon
 
+- failures on screen: `daemon::report` sends `notice` over a fresh connection to driftwm (no
+  daemon needed, so `driftly --notify` uses it in the CLI too, and `Responder::Notify` in the
+  daemon), cut to 200 characters; only when driftwm cannot be reached does it run `notify-send`
+- start (`Session::greet`): with no saved board yet (`Store::list` empty) and no welcome copies
+  (`Welcome::copied` absent) the daemon runs `welcome` itself, and a failure there is a start
+  warning; then a non-empty `$XDG_RUNTIME_DIR/driftly/session-message` (written by `dev/session`
+  when it fell back to an older build) shows as a `notice` with `seconds: 12`, and the file is
+  deleted once driftwm accepted it
+- `welcome` (`session/welcome.rs`): copies each `*.md` of `<driftly binary's folder>/extras/welcome`
+  to `$XDG_DATA_HOME/driftly/welcome/` when that copy is absent (ticks survive), reuses the first
+  frame titled `Welcome` or makes one centered on `navigation.home` (read by `Config::read`, Y
+  flipped), moved right of everything when that spot is taken, and places each copy no note on the
+  board links to yet, as a linked `below` note in a four-column grid (cell = the file-note wrap and
+  height cap plus 80); one undo step (`insert_group`), then `join_links` and a view fit
+- commands that need no daemon run in the CLI: `doctor` (`doctor.rs`: the live `Bindings` from
+  driftwm, or the file's binds when driftwm is not running; `exec`/`spawn`/`spawn-locked` programs
+  through `driftly-core::program` (a quote-aware split on `;`, `&&`, `||`, `|`, `&` that leaves
+  redirections such as `2>&1` and `&>file` whole), the helper scripts' own programs (`NEEDS`),
+  portal files, any polkit agent (`POLKIT_AGENTS` files or a `polkit` agent in `/proc/*/cmdline`), a D-Bus service owning `org.freedesktop.Notifications`, `xwayland-satellite`
+  and, for binds that run `loginctl lock-session`, hypridle, hyprlock and a hypridle config;
+  read-only), `monitors` (`outputs`), `wallpaper` (`wallpaper.rs`: writes
+  `$XDG_CONFIG_HOME/driftly/wallpaper`, then `{"Action":"reload-config"}`; no path opens the rofi
+  menu's Wallpaper tab, which lists `wallpaper --list` (the upstream shaders `dev/install` copies to
+  `extras/wallpapers`, `textured/` left out) and runs `wallpaper --choose`, the portal file dialog
+  `desktop::choose` with the `PICTURE` filter)
 - one thread owns the board and takes messages from a channel: commands from the control socket,
   events from driftwm, window lists from driftwm's state feed, and a 300 ms autosave tick; std
   Unix sockets, `serde_json`, `clap`, and `driftly-config` for the settings
 - a command that needs the pointer starts a pick and its reply is held until the pick's event
-  arrives; `frame save` of an untitled frame holds its reply the same way (`naming`) until the
-  title edit it started ends with `edited`, then saves under the typed title or fails on an
+  arrives; a pick that ends without a result (`pick_cancelled`, or replaced by a new pick) answers
+  `Ok({"cancelled": true})`, so nothing is notified. A `mark` or `arrow` run from a mode key keeps
+  its command in `Pending::again` and `stay`: after the item is made (with `select: false`) the
+  same pick is armed again with `Responder::Notify`, and the compositor swaps a pick of the same
+  tool and mode in place (`begin_annotation_pick`), so a stroke being drawn survives the re-arm;
+  a re-arm that fails before its pick sends `cancel_pick`, so no compositor pick outlives the record.
+  `pen` while a tool pick (draw, connect) is armed changes only the pen, and a mode tool's pick is armed again with the new pen; with none it restyles the
+  selection and leaves the pen; `frame save` of an untitled frame holds its reply the same way (`naming`) until the
+  title edit it started ends with `edited` (a second save replacing the wait answers the first `cancelled`), then saves under the typed title or fails on an
   empty one
 - marks attach by window id at run time and by app id and title in the saved board; when the
   window list changes the daemon rebinds, and an unbound mark is left out of the list it sends
+- copy and paste (`session/clipboard.rs`): `copy` keeps, on the session and not the board (so it
+  outlives a board switch), the objects as `dup` takes them, turned absolute (an attached object moves by its window origin
+  and goes below) and with arrow ends on items outside the copy made free points at their routed
+  ends, plus the group's shown bounds. `paste` reads clipboard text with `paste_text` when a
+  `clipboard_changed` arrived after the copy (or nothing was copied) and answers when
+  `clipboard_text` makes the note (empty text clears `newer` and pastes the copy instead, when
+  there is one); otherwise it centers the group on the pointer, attaches notes
+  and marks to the window under it, and inserts through `insert_group`, the tail `dup` shares:
+  `Board::renumbered` gives fresh ids and joins arrows between copies before `check`, so a copy
+  pasted on another board never validates against old ids
 - the actions menu is built in `session/actions.rs` from the selected objects: every row is a
   `Command` exactly as the CLI parses it, on `Target::Selected`. Which rows show uses
   `Setting::fits`, the same rule `set` uses for its skips and errors (and `Restyle` for what it
@@ -739,15 +988,21 @@ windows sit inside a frame (see Tiling above), draws the badge and answers `view
   loading and saving byte for byte); `Board::number` and `Board::claim` keep one frame per number,
   `insert_copies` clears it, `checkpoint` snapshots cover it, and a `changed` event keeps the
   daemon's number whatever the compositor sends back
-- a frame's rectangle comes from the board and driftwm's window list (a frame around windows from
-  their visual frames, an attached one from `window`)
+- a frame's rectangle comes from the board (an attached one offset by its window from `window`)
 - `fit` and `frame go` share one path: `view`, then IPC `Zoom` (capped at 1, the reply is the
   zoom driftwm applied) and `Camera`, offset so the target sits in the middle of the usable area;
   `frame go` remembers per output the view it left and where it landed, so a second press while
   the view is still there goes back (driftwm's own go-back is cleared by an IPC zoom)
-- `frame send`, `frame move` and `frame tile` resolve the frame and the focused window here and
-  forward as `send`, `shove` and `grid`; the daemon places no window itself and keeps no layout
-  state. It sends the `whiteboard` table's `auto_tile`, `space_gap` and `frame_padding` as
+- `frame send` and `frame tile` resolve the frame and the focused window here and forward as
+  `send` (with `--follow` as `follow`) and `grid`; `frame undo` and `frame redo` forward as
+  `layout_undo` and `layout_redo` and move the view with `look` when the answer carries one. The
+  daemon places no window itself and keeps no layout state.
+- the current frame (`frame::current`) is the frame the view's center is in (the last one gone
+  to first, else the smallest), else the frame nearest that center among those overlapping the
+  view area, else none. `frame tile`, `frame go here` and `frame launch` without a current frame
+  send `notice { "No frame in view" }` and answer `{"cancelled": true, "notice": ...}` instead of
+  an error, so `--notify` sends no desktop notification; a `notice` answer from the compositor
+  becomes the same reply. `frame send here` keeps an error. It sends the `whiteboard` table's `auto_tile`, `space_gap` and `frame_padding` as
   `tiling` at startup and after each config reload, together with `ui`
 - with `focus_warps_pointer` the compositor moves the pointer to the focused window after an IPC
   `Move` or `Resize` of it and after a tiling placement, so the pointer stays with a window the
@@ -788,7 +1043,9 @@ A saved frame (`driftly frame save|paste|rename|forget`) is not driftwm's own se
 - paste: one `standin` request per saved window (a refused one is skipped and its marks go to the
   canvas), `snapshot::copies` translates and binds, `Board::insert_copies` gives fresh ids, joins
   arrows and clears the frame number, all in one `checkpoint`
-- undo (`history.rs`): a step is the board snapshot plus the placeholders the step created. Undo
+- undo (`history.rs`): a step is the board snapshot plus the placeholders the step created and
+  the windows a title-tab or border drag carried (`carried`, set by `History::carried` right after the
+  `changed` checkpoint; `next_carry` hands undo `Carried::reversed`). Undo
   sends `dismiss` with them and keeps for redo only those driftwm closed (still dormant); redo
   creates those again with `standin` and rewires their new ids in that step and in every later
   redo step

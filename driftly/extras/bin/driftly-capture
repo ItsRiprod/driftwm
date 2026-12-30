@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+
+pictures=$(xdg-user-dir PICTURES 2>/dev/null) || pictures=$HOME/Pictures
+videos=$(xdg-user-dir VIDEOS 2>/dev/null) || videos=$HOME/Videos
+SHOTS=$pictures/Screenshots
+VIDS=$videos/Captures
+stamp=$(date +%Y-%m-%d_%H-%M-%S)
+pidf=${XDG_RUNTIME_DIR:-/tmp}/driftly-capture-rec.pid
+recl=${XDG_RUNTIME_DIR:-/tmp}/driftly-capture-rec.log
+have() { command -v "$1" >/dev/null 2>&1; }
+short() { sed "s|^$HOME/|~/|" <<<"$1"; }
+
+run() { setsid -f "$@" >/dev/null 2>&1; }
+
+trash() { gio trash "$1" 2>/dev/null || rm -f "$1"; notify-send -a Capture -t 3000 "Moved to trash" "$(basename "$1")"; }
+
+notify() {
+    local icon=$1 title=$2 body=$3
+    shift 3
+    local args=()
+    for a in "$@"; do args+=(-A "$a"); done
+    notify-send -a Capture -i "$icon" -t 20000 "${args[@]}" "$title" "$body" 2>/dev/null
+}
+
+image_menu() {
+    local f=$1 act
+    act=$(notify "$f" "Screenshot saved and copied" \
+        "$(short "$f")"$'\n'"<i>Click to edit, right-click for more</i>" \
+        "default=Edit in Satty" "open=Open" "folder=Show in folder" "delete=Delete")
+    case "$act" in
+        default) run satty -f "$f" ;;
+        open) run xdg-open "$f" ;;
+        folder) run xdg-open "${f%/*}" ;;
+        delete) trash "$f" ;;
+    esac
+}
+
+video_menu() {
+    local f=$1 thumb act dur
+    thumb=$(mktemp --suffix=.png)
+    ffmpeg -loglevel error -y -ss 0.5 -i "$f" -frames:v 1 -vf scale=320:-1 "$thumb" 2>/dev/null || thumb="video-x-generic"
+    dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$f" 2>/dev/null | awk '{printf "%d:%02d", $1/60, $1%60}')
+
+    local actions=("default=Play")
+    have losslesscut && actions+=("trim=Trim (LosslessCut)")
+    have kdenlive && actions+=("edit=Edit (Kdenlive)")
+    actions+=("folder=Show in folder" "delete=Delete")
+
+    act=$(notify "$thumb" "Recording saved and copied${dur:+ ($dur)}" \
+        "$(short "$f")"$'\n'"<i>Click to play, right-click for more</i>" "${actions[@]}")
+    [[ $thumb == /* ]] && rm -f "$thumb"
+    case "$act" in
+        default) if have mpv; then run mpv --force-window --wayland-app-id=capture-player --autofit-larger=80%x80% "$f"; else run xdg-open "$f"; fi ;;
+        trim) run losslesscut "$f" ;;
+        edit) run kdenlive "$f" ;;
+        folder) run xdg-open "${f%/*}" ;;
+        delete) trash "$f" ;;
+    esac
+}
+
+copy_video() { printf 'file://%s\n' "$1" | wl-copy --type text/uri-list; }
+
+audio_muted() { pactl get-source-mute @DEFAULT_MONITOR@ 2>/dev/null | grep -q yes; }
+
+toggle_audio() {
+    pactl set-source-mute @DEFAULT_MONITOR@ toggle || return
+    pkill -RTMIN+8 -x waybar
+    if audio_muted; then
+        notify-send -a Capture -i audio-volume-muted -t 4000 -h string:x-canonical-private-synchronous:capture-audio \
+            "Recording audio off" "You still hear everything; recordings and screen shares get no desktop sound"
+    else
+        notify-send -a Capture -i audio-volume-high -t 4000 -h string:x-canonical-private-synchronous:capture-audio \
+            "Recording audio on" "Recordings include desktop sound"
+    fi
+}
+
+status() {
+    local muted=false
+    audio_muted && muted=true
+    if [[ -r $pidf ]] && kill -0 "$(<"$pidf")" 2>/dev/null; then
+        if $muted; then
+            printf '{"text":"● REC (no audio)","class":"recording","tooltip":"Recording without desktop audio. Click or SUPER+SHIFT+R to stop, SUPER+SHIFT+M for audio"}\n'
+        else
+            printf '{"text":"● REC","class":"recording","tooltip":"Recording. Click or SUPER+SHIFT+R to stop, SUPER+SHIFT+M to drop desktop audio"}\n'
+        fi
+    elif $muted; then
+        printf '{"text":"rec audio off","class":"muted","tooltip":"Recordings and screen shares get no desktop sound. SUPER+SHIFT+M or right-click to turn it back on"}\n'
+    else
+        printf '{"text":"","class":"idle"}\n'
+    fi
+}
+
+active_output() { driftwm msg --json state | jq -r '.Ok.State.outputs[] | select(.active) | .name'; }
+
+output_origins() {
+    wayland-info -i zxdg_output_manager_v1 | awk '
+        BEGIN { printf "{" }
+        $1 == "name:" { n = $2; gsub("\047", "", n) }
+        $1 == "logical_x:" { sub(",", "", $2); printf "%s\"%s\":[%s,%s]", sep, n, $2, $4; sep = "," }
+        END { print "}" }'
+}
+
+window_geometry() {
+    driftwm msg --json state | jq -r --argjson origins "$(output_origins)" '
+        .Ok.State as $s
+        | ($s.windows[] | select(.is_focused)) as $w
+        | [ $s.outputs[] | . as $o | $origins[$o.name] as $p | select($p)
+            | ($p[0] + $o.size[0] / 2 + ($w.position[0] - $o.camera[0]) * $o.zoom - $w.size[0] * $o.zoom / 2) as $x
+            | ($p[1] + $o.size[1] / 2 - ($w.position[1] - $o.camera[1]) * $o.zoom - $w.size[1] * $o.zoom / 2) as $y
+            | { x1: ([$x, $p[0]] | max), y1: ([$y, $p[1]] | max),
+                x2: ([$x + $w.size[0] * $o.zoom, $p[0] + $o.size[0]] | min),
+                y2: ([$y + $w.size[1] * $o.zoom, $p[1] + $o.size[1]] | min) }
+            | select(.x2 > .x1 and .y2 > .y1) ]
+        | max_by((.x2 - .x1) * (.y2 - .y1)) // empty
+        | "\(.x1 | round),\(.y1 | round) \(.x2 - .x1 | round)x\(.y2 - .y1 | round)"'
+}
+
+shot_raw() {
+    local picker geo
+    case $sel in
+        region)
+            if have hyprpicker; then
+                hyprpicker -rzq >/dev/null 2>&1 &
+                picker=$!
+                sleep 0.2
+            fi
+            geo=$(slurp -d 2>/dev/null) && grim -g "$geo" -
+            [[ -n $picker ]] && kill "$picker" 2>/dev/null
+            ;;
+        window:active) driftwm msg screenshot window -o - 2>/dev/null ;;
+        monitor:active) grim -o "$(active_output)" - ;;
+    esac
+}
+
+shot_file() {
+    shot_raw >"$1"
+    [[ -s $1 ]] && wl-copy --type image/png <"$1"
+}
+
+render_node() { wayland-info -i zwp_linux_dmabuf_v1 | grep -m1 -oE '/dev/dri/renderD[0-9]+'; }
+
+hardware_encoder() {
+    local node
+    have vainfo || return 1
+    node=$(render_node) || return 1
+    vainfo --display drm --device "$node" 2>/dev/null | grep -q 'VAProfileH264.*VAEntrypointEncSlice' || return 1
+    encoder=(-c h264_vaapi -d "$node" -F scale_vaapi=format=nv12:out_range=limited -p color_range=tv)
+}
+
+even_size() { awk '{ split($2, s, "x"); printf "%s %dx%d", $1, s[1] - s[1] % 2, s[2] - s[2] % 2 }' <<<"$1"; }
+
+rec_start() {
+    local target geo rc encoder=()
+    case $sel in
+        monitor:active) target=(-o "$(active_output)") ;;
+        window:active) geo=$(window_geometry) ;;
+        region) geo=$(slurp -d 2>/dev/null) ;;
+    esac
+    [[ -n $geo ]] && target=(-g "$(even_size "$geo")")
+    ((${#target[@]})) || return
+    hardware_encoder
+    wf-recorder "${target[@]}" -f "$1" --overwrite -r 60 "${encoder[@]}" \
+        --audio=@DEFAULT_MONITOR@ >"$recl" 2>&1 &
+    echo $! >"$pidf"
+    wait $!
+    rc=$?
+    rm -f "$pidf"
+    ((rc == 0)) || notify-send -a Capture -u critical "Recording failed" "$(tr '\r' '\n' <"$recl" | grep -v '^$' | tail -3)"
+}
+
+rec_stop() { kill -INT "$(<"$pidf")" 2>/dev/null || rm -f "$pidf"; }
+
+cmd=${1:-edit}
+sel=${2:-region}
+
+case "$cmd" in
+    edit)
+        tmp=$(mktemp --suffix=.png)
+        trap 'rm -f "$tmp"' EXIT
+        shot_raw >"$tmp"
+        [[ -s $tmp ]] || exit 0
+        wl-copy --type image/png <"$tmp"
+        satty -f "$tmp"
+        ;;
+    shot)
+        mkdir -p "$SHOTS"
+        f="$SHOTS/$stamp.png"
+        shot_file "$f"
+        [[ -s $f ]] || {
+            rm -f "$f"
+            exit 0
+        }
+        image_menu "$f"
+        ;;
+    rec)
+        if [[ -r $pidf ]]; then
+            rec_stop
+            exit 0
+        fi
+        mkdir -p "$VIDS"
+        f="$VIDS/$stamp.mp4"
+        rec_start "$f" &
+        rec=$!
+        while kill -0 "$rec" 2>/dev/null && [[ ! -r $pidf ]]; do sleep 0.3; done
+        pkill -RTMIN+8 -x waybar
+        wait "$rec"
+        pkill -RTMIN+8 -x waybar
+        sleep 0.5
+        [[ -s $f ]] || exit 0
+        copy_video "$f"
+        video_menu "$f"
+        ;;
+    audio)
+        toggle_audio
+        ;;
+    status)
+        status
+        ;;
+    *)
+        echo "usage: driftly-capture {edit|shot|rec} [region|window:active|monitor:active] | driftly-capture audio|status" >&2
+        exit 1
+        ;;
+esac
